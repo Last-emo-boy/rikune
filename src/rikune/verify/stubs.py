@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import struct
 from collections.abc import Callable
@@ -36,14 +37,18 @@ from unicorn.x86_const import (
 
 from rikune.core.models import BinaryMetadata
 from rikune.verify.peb import (
+    BCRYPT_EXPORTS,
     DEFAULT_IMAGE_BASE_32,
     DEFAULT_IMAGE_BASE_64,
     KERNEL32_EXPORTS,
+    KUSER_SHARED_DATA_ADDR,
     NTDLL_EXPORTS,
     PAGE_SIZE,
     PEB_BASE_32,
     PEB_BASE_64,
     PEB_REGION_SIZE,
+    SYNTHETIC_BCRYPT_BASE_32,
+    SYNTHETIC_BCRYPT_BASE_64,
     SYNTHETIC_DLL_IMAGE_SIZE,
     SYNTHETIC_DYNAMIC_MOD_BASE_32,
     SYNTHETIC_DYNAMIC_MOD_BASE_64,
@@ -52,6 +57,8 @@ from rikune.verify.peb import (
     SYNTHETIC_MOD_STRIDE,
     SYNTHETIC_NTDLL_BASE_32,
     SYNTHETIC_NTDLL_BASE_64,
+    SYNTHETIC_TRAMPOLINE_RVA,
+    SYNTHETIC_TRAMPOLINE_STRIDE,
     WINAPI_STUBS,
     SyntheticModuleRegistry,
     WindowsPebLayout,
@@ -69,6 +76,7 @@ MAX_MEM_OP = 4 * 1024 * 1024
 
 _STDCALL_SUFFIX_RE = re.compile(r"@\d+$")
 _DOLLAR_SUFFIX_RE = re.compile(r"\$[A-Za-z0-9_]+$")
+_ATOI_RE = re.compile(r"^[ \t\n\r\v\f]*([+-]?\d+)")
 
 _SPECIAL_SYMBOL_ALIASES: dict[str, str] = {
     alias: canonical
@@ -82,6 +90,49 @@ _SPECIAL_SYMBOL_ALIASES: dict[str, str] = {
         ("memmove", ("___memmove_chk", "__memmove_chk", "_memmove_chk", "memmove_chk")),
         ("memset", ("___memset_chk", "__memset_chk", "_memset_chk", "memset_chk")),
         ("bzero", ("___bzero", "__bzero", "_bzero", "bzero")),
+        ("strcpy", ("___strcpy_chk", "__strcpy_chk", "_strcpy_chk", "strcpy_chk")),
+        ("strncpy", ("___strncpy_chk", "__strncpy_chk", "_strncpy_chk", "strncpy_chk")),
+        ("strcat", ("___strcat_chk", "__strcat_chk", "_strcat_chk", "strcat_chk")),
+        (
+            "operator new",
+            (
+                "_Znwm",
+                "__Znwm",
+                "_Znwj",
+                "__Znwj",
+                "_Znam",
+                "__Znam",
+                "_Znaj",
+                "__Znaj",
+                "??2@YAPEAX_K@Z",
+                "??2@YAPAXI@Z",
+                "??_U@YAPEAX_K@Z",
+                "??_U@YAPAXI@Z",
+                "operator new",
+                "operator new[]",
+            ),
+        ),
+        (
+            "operator delete",
+            (
+                "_ZdlPv",
+                "__ZdlPv",
+                "_ZdlPvm",
+                "__ZdlPvm",
+                "_ZdaPv",
+                "__ZdaPv",
+                "_ZdaPvm",
+                "__ZdaPvm",
+                "??3@YAXPEAX@Z",
+                "??3@YAXPEAX_K@Z",
+                "??3@YAXPAX@Z",
+                "??_V@YAXPEAX@Z",
+                "??_V@YAXPEAX_K@Z",
+                "??_V@YAXPAX@Z",
+                "operator delete",
+                "operator delete[]",
+            ),
+        ),
     )
     for alias in aliases
 }
@@ -117,6 +168,7 @@ class StubSlot:
     canonical_name: str
     raw_name: str
     handler: StubHandler
+    implemented: bool = True
 
 
 def _as_str(value: str | bytes | None) -> str:
@@ -138,16 +190,18 @@ def normalize_symbol_name(name: str) -> str:
         if s.startswith(prefix):
             s = s[len(prefix) :]
 
-    # Strip ELF symbol versioning (@@GLIBC_2.2.5 / @GLIBC_2.2.5) and @plt.
-    if "@@" in s:
-        s = s.split("@@", 1)[0]
-    if s.endswith("@plt"):
-        s = s[:-4]
-    if "@" in s:
-        s = _STDCALL_SUFFIX_RE.sub("", s) if _STDCALL_SUFFIX_RE.search(s) else s.split("@", 1)[0]
+    # MSVC C++ mangled names begin with '?' and embed '@' delimiters; do not strip '@'.
+    if not s.startswith("?"):
+        # Strip ELF symbol versioning (@@GLIBC_2.2.5 / @GLIBC_2.2.5) and @plt.
+        if "@@" in s:
+            s = s.split("@@", 1)[0]
+        if s.endswith("@plt"):
+            s = s[:-4]
+        if "@" in s:
+            s = _STDCALL_SUFFIX_RE.sub("", s) if _STDCALL_SUFFIX_RE.search(s) else s.split("@", 1)[0]
 
-    # Strip Mach-O variant suffixes (e.g. _fwrite$UNIX2003).
-    s = _DOLLAR_SUFFIX_RE.sub("", s)
+        # Strip Mach-O variant suffixes (e.g. _fwrite$UNIX2003).
+        s = _DOLLAR_SUFFIX_RE.sub("", s)
 
     if s in _SPECIAL_SYMBOL_ALIASES:
         return _SPECIAL_SYMBOL_ALIASES[s]
@@ -185,6 +239,7 @@ class StubEngine:
         heap_end: int,
         map_range: Callable[[int, int], None],
         image_base: int | None = None,
+        on_mem_write: Callable[[int, int], None] | None = None,
     ) -> None:
         self.uc = uc
         self.arch = arch.lower()
@@ -198,6 +253,7 @@ class StubEngine:
         self.stub_code_end = self.stub_base + STUB_CODE_SIZE
         self.stub_data_base = self.stub_code_end
         self._map_range = map_range
+        self.on_mem_write = on_mem_write
 
         self._modules = SyntheticModuleRegistry(is_64=is_64, image_base=image_base)
         self.image_base = self._modules.image_base
@@ -219,6 +275,8 @@ class StubEngine:
 
         self.stdout = bytearray()
         self.calls: list[dict[str, Any]] = []
+        self.total_calls = 0
+        self._unimplemented_called: set[str] = set()
         self.patched_imports: dict[str, int] = {}
         self.resolved_procs: dict[str, int] = {}
         self.stopped_by_stub: str | None = None
@@ -226,7 +284,103 @@ class StubEngine:
         self._qpc_counter = 1_000_000
         self._tick_counter = 10_000
 
+        # Instance-scoped Windows CNG BCrypt state.
+        self.bcrypt_algs: dict[int, dict[str, Any]] = {}
+        self.bcrypt_hashes: dict[int, dict[str, Any]] = {}
+        self._next_bcrypt_alg_handle = 0xBC01_0001
+        self._next_bcrypt_hash_handle = 0xBC02_0001
+        self._rng_counter = 0
+
         self._init_pages()
+
+    def write_mem(self, addr: int, data: bytes) -> None:
+        """Write bytes to Unicorn memory and invoke `on_mem_write` when configured."""
+        if not data:
+            return
+        self.uc.mem_write(addr, data)
+        if self.on_mem_write is not None:
+            self.on_mem_write(addr, len(data))
+
+    def alloc_bcrypt_alg_handle(self) -> int:
+        handle = self._next_bcrypt_alg_handle
+        self._next_bcrypt_alg_handle += 1
+        return handle
+
+    def alloc_bcrypt_hash_handle(self) -> int:
+        handle = self._next_bcrypt_hash_handle
+        self._next_bcrypt_hash_handle += 1
+        return handle
+
+    def next_rng_bytes(self, length: int) -> bytes:
+        """Generate deterministic pseudo-random bytes for BCryptGenRandom."""
+        out = bytearray()
+        while len(out) < length:
+            self._rng_counter += 1
+            block = hashlib.sha256(
+                b"rikune-bcrypt-rng:" + struct.pack("<Q", self._rng_counter)
+            ).digest()
+            out.extend(block)
+        return bytes(out[:length])
+
+    def summary_payload(self, max_calls: int = 200) -> dict[str, Any]:
+        """Return a bounded JSON-safe summary of recorded stub calls and unimplemented symbols."""
+        limit = max(0, max_calls)
+        total = max(self.total_calls, len(self.calls))
+        unimplemented = set(self._unimplemented_called)
+        for entry in self.calls:
+            if entry.get("implemented") is False:
+                sym = entry.get("symbol")
+                if isinstance(sym, str) and sym:
+                    unimplemented.add(sym)
+        return {
+            "count": total,
+            "calls": self.calls[:limit],
+            "truncated": total > limit,
+            "unimplemented_symbols": sorted(unimplemented),
+        }
+
+    def resolve_address_to_symbol(self, addr: int) -> str | None:
+        """Map a stub slot address or synthetic DLL export trampoline back to its symbol name."""
+        slot = self._slots_by_addr.get(addr)
+        if slot is not None:
+            return slot.canonical_name
+
+        if self.stub_base <= addr < self.stub_code_end:
+            aligned = self.stub_base + ((addr - self.stub_base) // STUB_SLOT_SIZE) * STUB_SLOT_SIZE
+            aligned_slot = self._slots_by_addr.get(aligned)
+            if aligned_slot is not None:
+                return aligned_slot.canonical_name
+
+        if self.peb_layout is not None:
+            exact = self.peb_layout.export_trampolines.get(addr)
+            if exact is not None:
+                return exact
+
+        dll_tables: tuple[tuple[str, int, tuple[str, ...]], ...] = (
+            (
+                "ntdll.dll",
+                SYNTHETIC_NTDLL_BASE_64 if self.is_64 else SYNTHETIC_NTDLL_BASE_32,
+                NTDLL_EXPORTS,
+            ),
+            (
+                "kernel32.dll",
+                SYNTHETIC_KERNEL32_BASE_64 if self.is_64 else SYNTHETIC_KERNEL32_BASE_32,
+                KERNEL32_EXPORTS,
+            ),
+            (
+                "bcrypt.dll",
+                SYNTHETIC_BCRYPT_BASE_64 if self.is_64 else SYNTHETIC_BCRYPT_BASE_32,
+                BCRYPT_EXPORTS,
+            ),
+        )
+        for dll_name, dll_base, exports in dll_tables:
+            tramp_start = dll_base + SYNTHETIC_TRAMPOLINE_RVA
+            tramp_end = tramp_start + len(exports) * SYNTHETIC_TRAMPOLINE_STRIDE
+            if tramp_start <= addr < tramp_end:
+                idx = (addr - tramp_start) // SYNTHETIC_TRAMPOLINE_STRIDE
+                return f"{dll_name}!{exports[idx]}"
+
+        return None
 
     def next_qpc(self, step: int = 1000) -> int:
         """Return a monotonically increasing 64-bit performance counter value."""
@@ -282,13 +436,26 @@ class StubEngine:
             null_returns_image_base=null_returns_image_base,
         )
 
-    def _commit_slot(self, canonical: str, raw_name: str, handler: StubHandler) -> int | None:
+    def _commit_slot(
+        self,
+        canonical: str,
+        raw_name: str,
+        handler: StubHandler,
+        *,
+        implemented: bool = True,
+    ) -> int | None:
         slot_addr = self.stub_base + self._next_slot_index * STUB_SLOT_SIZE
         if slot_addr + STUB_SLOT_SIZE > self.stub_code_end:
             return None
         self._next_slot_index += 1
         self.uc.mem_write(slot_addr, _make_ret_slot(self.arch))
-        slot = StubSlot(address=slot_addr, canonical_name=canonical, raw_name=raw_name, handler=handler)
+        slot = StubSlot(
+            address=slot_addr,
+            canonical_name=canonical,
+            raw_name=raw_name,
+            handler=handler,
+            implemented=implemented,
+        )
         self._slots_by_name[canonical] = slot
         self._slots_by_addr[slot_addr] = slot
         self._ensure_hook()
@@ -310,7 +477,12 @@ class StubEngine:
             self.resolved_procs[canonical] = existing.address
             return existing.address
 
-        slot_addr = self._commit_slot(canonical, raw_name, lambda _eng, _uc: default_return)
+        slot_addr = self._commit_slot(
+            canonical,
+            raw_name,
+            lambda _eng, _uc: default_return,
+            implemented=False,
+        )
         if slot_addr is not None:
             self.resolved_procs[canonical] = slot_addr
         return slot_addr
@@ -684,6 +856,9 @@ class StubEngine:
             ret_val = slot.handler(self, emu)
             if ret_val is not None:
                 self.write_return(ret_val)
+            self.total_calls += 1
+            if not slot.implemented:
+                self._unimplemented_called.add(slot.canonical_name)
             if len(self.calls) < 512:
                 self.calls.append(
                     {
@@ -691,6 +866,7 @@ class StubEngine:
                         "raw_symbol": slot.raw_name,
                         "address": int(address),
                         "return_value": (ret_val & self.reg_mask) if ret_val is not None else None,
+                        "implemented": slot.implemented,
                     }
                 )
         except UcError as exc:
@@ -734,7 +910,7 @@ def _stub_strncmp(eng: StubEngine, _uc: Uc) -> int:
 def _stub_memcpy(eng: StubEngine, uc: Uc) -> int:
     dst, src, n = eng.read_arg(0), eng.read_arg(1), min(eng.read_arg(2), MAX_MEM_OP)
     if n > 0:
-        uc.mem_write(dst, bytes(uc.mem_read(src, n)))
+        eng.write_mem(dst, bytes(uc.mem_read(src, n)))
     return dst
 
 
@@ -742,17 +918,17 @@ def _stub_memmove(eng: StubEngine, uc: Uc) -> int:
     return _stub_memcpy(eng, uc)
 
 
-def _stub_memset(eng: StubEngine, uc: Uc) -> int:
+def _stub_memset(eng: StubEngine, _uc: Uc) -> int:
     dst, c, n = eng.read_arg(0), eng.read_arg(1) & 0xFF, min(eng.read_arg(2), MAX_MEM_OP)
     if n > 0:
-        uc.mem_write(dst, bytes([c]) * n)
+        eng.write_mem(dst, bytes([c]) * n)
     return dst
 
 
-def _stub_bzero(eng: StubEngine, uc: Uc) -> int:
+def _stub_bzero(eng: StubEngine, _uc: Uc) -> int:
     dst, n = eng.read_arg(0), min(eng.read_arg(1), MAX_MEM_OP)
     if n > 0:
-        uc.mem_write(dst, b"\x00" * n)
+        eng.write_mem(dst, b"\x00" * n)
     return 0
 
 
@@ -761,6 +937,106 @@ def _stub_memcmp(eng: StubEngine, uc: Uc) -> int:
     if n == 0:
         return 0
     return _cmp_bytes(bytes(uc.mem_read(s1_ptr, n)), bytes(uc.mem_read(s2_ptr, n)))
+
+
+def _stub_memchr(eng: StubEngine, uc: Uc) -> int:
+    s_ptr = eng.read_arg(0)
+    target = eng.read_arg(1) & 0xFF
+    n = min(eng.read_arg(2), MAX_MEM_OP)
+    if s_ptr == 0 or n == 0:
+        return 0
+    buf = bytes(uc.mem_read(s_ptr, n))
+    idx = buf.find(target)
+    return (s_ptr + idx) if idx != -1 else 0
+
+
+def _stub_strchr(eng: StubEngine, _uc: Uc) -> int:
+    s_ptr = eng.read_arg(0)
+    target = eng.read_arg(1) & 0xFF
+    if s_ptr == 0:
+        return 0
+    data = eng.read_cstr(s_ptr)
+    if target == 0:
+        return s_ptr + len(data)
+    idx = data.find(target)
+    return (s_ptr + idx) if idx != -1 else 0
+
+
+def _stub_strrchr(eng: StubEngine, _uc: Uc) -> int:
+    s_ptr = eng.read_arg(0)
+    target = eng.read_arg(1) & 0xFF
+    if s_ptr == 0:
+        return 0
+    data = eng.read_cstr(s_ptr)
+    if target == 0:
+        return s_ptr + len(data)
+    idx = data.rfind(target)
+    return (s_ptr + idx) if idx != -1 else 0
+
+
+def _stub_wcschr(eng: StubEngine, _uc: Uc) -> int:
+    s_ptr = eng.read_arg(0)
+    target = eng.read_arg(1) & 0xFFFF
+    if s_ptr == 0:
+        return 0
+    raw = eng._read_wstr_bytes(s_ptr)
+    if target == 0:
+        return s_ptr + len(raw)
+    for offset in range(0, len(raw), 2):
+        if struct.unpack_from("<H", raw, offset)[0] == target:
+            return s_ptr + offset
+    return 0
+
+
+def _stub_wcslen(eng: StubEngine, _uc: Uc) -> int:
+    return eng.read_wstr_len(eng.read_arg(0))
+
+
+def _stub_strcpy(eng: StubEngine, _uc: Uc) -> int:
+    dst = eng.read_arg(0)
+    src = eng.read_arg(1)
+    if dst == 0 or src == 0:
+        return dst
+    data = eng.read_cstr(src)
+    eng.write_mem(dst, data + b"\x00")
+    return dst
+
+
+def _stub_strncpy(eng: StubEngine, _uc: Uc) -> int:
+    dst = eng.read_arg(0)
+    src = eng.read_arg(1)
+    n = min(eng.read_arg(2), MAX_MEM_OP)
+    if dst == 0 or src == 0 or n == 0:
+        return dst
+    data = eng.read_cstr(src, max_len=n)
+    out = data + b"\x00" * (n - len(data))
+    eng.write_mem(dst, out)
+    return dst
+
+
+def _stub_strcat(eng: StubEngine, _uc: Uc) -> int:
+    dst = eng.read_arg(0)
+    src = eng.read_arg(1)
+    if dst == 0 or src == 0:
+        return dst
+    dst_len = len(eng.read_cstr(dst))
+    src_data = eng.read_cstr(src)
+    eng.write_mem(dst + dst_len, src_data + b"\x00")
+    return dst
+
+
+def _stub_atoi(eng: StubEngine, _uc: Uc) -> int:
+    s_ptr = eng.read_arg(0)
+    if s_ptr == 0:
+        return 0
+    raw = eng.read_cstr(s_ptr, max_len=128).decode("ascii", errors="ignore")
+    match = _ATOI_RE.match(raw)
+    if not match:
+        return 0
+    try:
+        return int(match.group(1), 10)
+    except ValueError:
+        return 0
 
 
 def _stub_malloc(eng: StubEngine, _uc: Uc) -> int:
@@ -838,9 +1114,20 @@ _BUILTIN_STUBS: dict[str, StubHandler] = {
     "memset": _stub_memset,
     "bzero": _stub_bzero,
     "memcmp": _stub_memcmp,
+    "memchr": _stub_memchr,
+    "strchr": _stub_strchr,
+    "strrchr": _stub_strrchr,
+    "wcschr": _stub_wcschr,
+    "wcslen": _stub_wcslen,
+    "strcpy": _stub_strcpy,
+    "strncpy": _stub_strncpy,
+    "strcat": _stub_strcat,
+    "atoi": _stub_atoi,
     "malloc": _stub_malloc,
     "calloc": _stub_calloc,
     "free": _stub_free,
+    "operator new": _stub_malloc,
+    "operator delete": _stub_free,
     "fwrite": _stub_fwrite,
     "fputc": _stub_fputc,
     "putchar": _stub_fputc,
@@ -856,9 +1143,11 @@ _BUILTIN_STUBS: dict[str, StubHandler] = {
 }
 
 __all__ = [
+    "BCRYPT_EXPORTS",
     "DEFAULT_IMAGE_BASE_32",
     "DEFAULT_IMAGE_BASE_64",
     "KERNEL32_EXPORTS",
+    "KUSER_SHARED_DATA_ADDR",
     "NTDLL_EXPORTS",
     "PAGE_SIZE",
     "PEB_BASE_32",
@@ -869,6 +1158,8 @@ __all__ = [
     "STUB_CODE_SIZE",
     "STUB_DATA_SIZE",
     "STUB_SLOT_SIZE",
+    "SYNTHETIC_BCRYPT_BASE_32",
+    "SYNTHETIC_BCRYPT_BASE_64",
     "SYNTHETIC_DLL_IMAGE_SIZE",
     "SYNTHETIC_DYNAMIC_MOD_BASE_32",
     "SYNTHETIC_DYNAMIC_MOD_BASE_64",

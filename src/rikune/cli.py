@@ -193,12 +193,18 @@ def mem_cmd(
     target: str | None = typer.Argument(None, help="Optional positional virtual address (hex/int)."),
     address: str | None = typer.Option(None, "--addr", "-a", help="Virtual address (hex/int)."),
     offset: str | None = typer.Option(None, "--offset", help="Raw file offset (hex/int)."),
-    length: str = typer.Option("256", "--length", "-l", help="Bytes to read (dec or 0x hex)."),
-    fmt: str = typer.Option("hexdump", "--format", "-f", help="hexdump | hex | u32 | u64 | ascii | utf16"),
+    length: str = typer.Option("256", "--length", "--size", "-l", help="Bytes to read (dec or 0x hex)."),
+    fmt: str = typer.Option(
+        "hexdump",
+        "--format",
+        "-f",
+        help="hexdump | hex | u32 | u64 | i8 | i16 | i32 | f32 | f64 | ascii | utf16",
+    ),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """Read static binary data by virtual address or file offset."""
-    if fmt not in ("hexdump", "hex", "u32", "u64", "ascii", "utf16"):
+    valid_fmts = ("hexdump", "hex", "u32", "u64", "i8", "i16", "i32", "f32", "f64", "ascii", "utf16")
+    if fmt not in valid_fmts:
         raise typer.BadParameter(f"Unsupported memory format: {fmt}")
     mem_fmt: MemoryFormat = fmt  # type: ignore[assignment]
     eng = _engine()
@@ -240,7 +246,9 @@ def disasm(
     target: str | None = typer.Argument(None, help="Optional positional virtual address (hex/int)."),
     address: str | None = typer.Option(None, "--addr", "-a", help="Virtual address (hex/int)."),
     offset: str | None = typer.Option(None, "--offset", help="Raw file offset (hex/int)."),
-    length: str = typer.Option("128", "--bytes", "-b", help="Byte length (dec or 0x hex)."),
+    length: str | None = typer.Option(
+        None, "--bytes", "-b", help="Optional byte window (auto-sized from --count when omitted)."
+    ),
     count: int = typer.Option(40, "--count", "-n"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
@@ -250,7 +258,7 @@ def disasm(
         raw_addr = address if address is not None else target
         addr_int = _parse_int_opt(raw_addr, "address") if raw_addr is not None else None
         off_int = _parse_int_opt(offset, "--offset") if offset is not None else None
-        len_int = _parse_int_opt(length, "--bytes")
+        len_int = _parse_int_opt(length, "--bytes") if length is not None else None
         insns = [
             i.model_dump()
             for i in eng.disassemble(
@@ -380,13 +388,24 @@ def emulate(
     end_addr: str | None = typer.Option(None, "--end-addr", help="Optional stop address (hex/int)."),
     reg: list[str] = typer.Option(None, "--reg", help="Initial register override REG=VAL (e.g. rbx=0x10)."),
     read_mem: list[str] = typer.Option(
-        None, "--read-mem", help="Read memory after run as LABEL:ADDR:LEN (e.g. out:0x1400277d0:8)."
+        None,
+        "--read-mem",
+        help="Read memory after run as LABEL:ADDR:LEN (ADDR accepts hex/int or @reg+off).",
     ),
     write_mem: list[str] = typer.Option(
         None, "--write-mem", help="Seed memory before run as ADDR:HEX (e.g. 0x14000e060:deadbeef)."
     ),
+    manual_iat: list[str] = typer.Option(
+        None, "--manual-iat", help="Bind an IAT slot as ADDR:API (e.g. 0x1400976c8:VirtualAlloc)."
+    ),
     pre_call: list[str] = typer.Option(
         None, "--pre-call", help="Initializer function/address to run first in the same Unicorn context."
+    ),
+    hook_ret: list[str] = typer.Option(
+        None, "--hook-ret", help="Non-invasive function override ADDR=RETVAL (preserves .text hashes)."
+    ),
+    hook_skip: list[str] = typer.Option(
+        None, "--hook-skip", help="Non-invasive instruction skip FROM_ADDR=TO_ADDR."
     ),
     cc: str | None = typer.Option(None, "--cc", help="Calling convention override (sysv | win64 | cdecl)."),
     max_instructions: int = typer.Option(10000, "--max-insns"),
@@ -401,6 +420,7 @@ def emulate(
     derive_image: str | None = typer.Option(
         None, "--derive-image", help="Write all dirty section modifications back to a derived full binary."
     ),
+    set_oep: str | None = typer.Option(None, "--set-oep", help="Optional OEP VA for --derive-image."),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """Micro-emulate a function inside Unicorn mapped from the real binary."""
@@ -408,6 +428,7 @@ def emulate(
     try:
         parsed_args = [_parse_arg_value(a) for a in (arg or [])]
         end_int = parse_address(end_addr) if end_addr is not None else None
+        oep_int = _parse_int_opt(set_oep, "--set-oep") if set_oep is not None else None
 
         reg_map: dict[str, int] = {}
         for item in reg or []:
@@ -419,17 +440,36 @@ def emulate(
                 raise typer.BadParameter(f"Invalid register value '{v}' in --reg '{item}'")
             reg_map[k.strip()] = val
 
-        mem_map: dict[str, tuple[int, int]] = {}
+        mem_map: dict[str, tuple[int | str, int]] = {}
         for item in read_mem or []:
             parts = item.split(":")
             if len(parts) != 3:
                 raise typer.BadParameter(f"Invalid --read-mem '{item}'; expected LABEL:ADDR:LEN")
             label, addr_s, len_s = parts
-            m_addr = parse_address(addr_s)
-            m_len = parse_address(len_s)
-            if m_addr is None or m_len is None:
-                raise typer.BadParameter(f"Invalid address/length in --read-mem '{item}'")
-            mem_map[label.strip()] = (m_addr, m_len)
+            addr_spec: int | str = addr_s.strip() if addr_s.strip().startswith("@") else _parse_int_opt(addr_s, "--read-mem")
+            m_len = _parse_int_opt(len_s, "--read-mem length")
+            mem_map[label.strip()] = (addr_spec, m_len)
+
+        iat_map: dict[int, str] = {}
+        for item in manual_iat or []:
+            if ":" not in item:
+                raise typer.BadParameter(f"Invalid --manual-iat '{item}'; expected ADDR:API")
+            a_s, api_s = item.split(":", 1)
+            iat_map[_parse_int_opt(a_s, "--manual-iat")] = api_s.strip()
+
+        hret_map: dict[int, int] = {}
+        for item in hook_ret or []:
+            if "=" not in item:
+                raise typer.BadParameter(f"Invalid --hook-ret '{item}'; expected ADDR=VAL")
+            a_s, v_s = item.split("=", 1)
+            hret_map[_parse_int_opt(a_s, "--hook-ret")] = _parse_int_opt(v_s, "--hook-ret value")
+
+        hskip_map: dict[int, int] = {}
+        for item in hook_skip or []:
+            if "=" not in item:
+                raise typer.BadParameter(f"Invalid --hook-skip '{item}'; expected FROM=TO")
+            a_s, b_s = item.split("=", 1)
+            hskip_map[_parse_int_opt(a_s, "--hook-skip")] = _parse_int_opt(b_s, "--hook-skip target")
 
         wmem_map = _parse_write_mem(write_mem)
         pre_call_specs = [{"target": pc} for pc in (pre_call or [])]
@@ -442,7 +482,10 @@ def emulate(
             registers=reg_map or None,
             read_memory=mem_map or None,
             write_memory=wmem_map,
+            manual_iat_map=iat_map or None,
             pre_calls=pre_call_specs or None,
+            hook_returns=hret_map or None,
+            hook_skips=hskip_map or None,
             calling_convention=cc,
             max_instructions=max_instructions,
             enable_stubs=not no_stubs,
@@ -450,6 +493,7 @@ def emulate(
             record_decoded_as_annotation=annotate,
             derive_filename=derive_as,
             derive_dirty_image_filename=derive_image,
+            set_oep=oep_int,
         )
         _emit(res.model_dump(), as_json=as_json)
     finally:
@@ -481,15 +525,15 @@ def batch_decrypt_cmd(
 @app.command("export")
 def export_cmd(
     sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
-    fmt: str = typer.Option("markdown", "--format", "-f", help="ida | ghidra | rizin | markdown"),
+    fmt: str = typer.Option("markdown", "--format", "-f", help="ida | ghidra | rizin | markdown | json"),
     output: str | None = typer.Option(None, "--output", "-o", help="Write export to file path."),
     push_bridge: bool = typer.Option(
         False, "--push-bridge", help="Push verified annotations directly to configured RIKUNE_BRIDGE_URL."
     ),
 ) -> None:
-    """Export verified renames, comments, decoded values, types, and lineage to IDA/Ghidra/Rizin/Markdown."""
-    if fmt not in ("ida", "ghidra", "rizin", "markdown"):
-        raise typer.BadParameter(f"Unsupported format: {fmt}. Use ida, ghidra, rizin, or markdown.")
+    """Export verified renames, comments, decoded values, types, and lineage to IDA/Ghidra/Rizin/Markdown/JSON."""
+    if fmt not in ("ida", "ghidra", "rizin", "markdown", "json"):
+        raise typer.BadParameter(f"Unsupported format: {fmt}. Use ida, ghidra, rizin, markdown, or json.")
     export_fmt: ExportFormat = fmt  # type: ignore[assignment]
     eng = _engine()
     try:

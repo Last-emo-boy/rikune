@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import hmac
 import struct
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from unicorn import Uc, UcError
@@ -17,6 +19,7 @@ from unicorn.x86_const import (
     UC_X86_REG_GDTR,
     UC_X86_REG_GS,
     UC_X86_REG_GS_BASE,
+    UC_X86_REG_MXCSR,
     UC_X86_REG_SS,
 )
 
@@ -27,24 +30,45 @@ PAGE_SIZE = 0x1000
 
 PEB_BASE_64 = 0x5FFD_0000_0000
 PEB_BASE_32 = 0x5FD0_0000
-PEB_REGION_SIZE = 0x5000  # TEB, PEB, PEB_LDR_DATA + entries, UTF-16LE strings, 32-bit GDT
+PEB_REGION_SIZE = 0x6000  # TEB, PEB, PEB_LDR_DATA + entries, UTF-16LE strings, GDT, TLS array
+
+KUSER_SHARED_DATA_ADDR = 0x7FFE_0000
+INIT_THREAD_EPOCH_DEFAULT = 0x8000_0000  # INT_MIN (MSVC C++11 _Init_thread_epoch)
+
+DEFAULT_STACK_BASE_64 = 0x7FFF_0000_0000
+DEFAULT_STACK_SIZE = 0x40_000
+DEFAULT_STACK_BASE_32 = 0x7FF0_0000
 
 DEFAULT_IMAGE_BASE_64 = 0x0000_0001_4000_0000
 DEFAULT_IMAGE_BASE_32 = 0x0040_0000
 
 SYNTHETIC_NTDLL_BASE_64 = 0x7FF0_0001_0000
 SYNTHETIC_KERNEL32_BASE_64 = 0x7FF0_0002_0000
-SYNTHETIC_DYNAMIC_MOD_BASE_64 = 0x7FF0_0003_0000
+SYNTHETIC_BCRYPT_BASE_64 = 0x7FF0_0003_0000
+SYNTHETIC_DYNAMIC_MOD_BASE_64 = 0x7FF0_0004_0000
 
 SYNTHETIC_NTDLL_BASE_32 = 0x7701_0000
 SYNTHETIC_KERNEL32_BASE_32 = 0x7702_0000
-SYNTHETIC_DYNAMIC_MOD_BASE_32 = 0x7703_0000
+SYNTHETIC_BCRYPT_BASE_32 = 0x7703_0000
+SYNTHETIC_DYNAMIC_MOD_BASE_32 = 0x7704_0000
 SYNTHETIC_MOD_STRIDE = 0x1_0000
 
 SYNTHETIC_DLL_IMAGE_SIZE = 0x8000  # 32 KiB per synthetic DLL (fits in SYNTHETIC_MOD_STRIDE)
 SYNTHETIC_EXPORT_DIR_RVA = 0x1000
 SYNTHETIC_TRAMPOLINE_RVA = 0x2000
 SYNTHETIC_TRAMPOLINE_STRIDE = 16
+
+BCRYPT_ALG_HANDLE_HMAC_FLAG = 0x0000_0008
+STATUS_SUCCESS = 0
+STATUS_INVALID_HANDLE = 0xC000_0008
+STATUS_BUFFER_TOO_SMALL = 0xC000_0023
+
+_BCRYPT_HASH_ALGS: dict[str, tuple[str, int, int]] = {
+    "SHA256": ("sha256", 32, 64),
+    "SHA512": ("sha512", 64, 128),
+    "SHA1": ("sha1", 20, 64),
+    "MD5": ("md5", 16, 64),
+}
 
 KERNEL32_EXPORTS: tuple[str, ...] = tuple(
     sorted(
@@ -85,6 +109,14 @@ KERNEL32_EXPORTS: tuple[str, ...] = tuple(
             "GetModuleFileNameW",
             "HeapAlloc",
             "GetProcessHeap",
+            "InitializeSRWLock",
+            "AcquireSRWLockExclusive",
+            "ReleaseSRWLockExclusive",
+            "AcquireSRWLockShared",
+            "ReleaseSRWLockShared",
+            "SleepConditionVariableSRW",
+            "WakeAllConditionVariable",
+            "WakeConditionVariable",
         }
     )
 )
@@ -109,6 +141,22 @@ NTDLL_EXPORTS: tuple[str, ...] = tuple(
     )
 )
 
+BCRYPT_EXPORTS: tuple[str, ...] = tuple(
+    sorted(
+        {
+            "BCryptOpenAlgorithmProvider",
+            "BCryptCloseAlgorithmProvider",
+            "BCryptGetProperty",
+            "BCryptSetProperty",
+            "BCryptCreateHash",
+            "BCryptHashData",
+            "BCryptFinishHash",
+            "BCryptDestroyHash",
+            "BCryptGenRandom",
+        }
+    )
+)
+
 ModuleSpec = tuple[str, str, int, int]
 
 
@@ -122,6 +170,9 @@ class WindowsPebLayout:
     ldr_addr: int
     image_base: int
     modules: dict[str, int]
+    tls_addr: int = 0
+    kuser_shared_data_addr: int = 0
+    export_trampolines: dict[int, str] = field(default_factory=dict)
 
 
 class SyntheticModuleRegistry:
@@ -136,10 +187,12 @@ class SyntheticModuleRegistry:
         )
         ntdll_base = SYNTHETIC_NTDLL_BASE_64 if is_64 else SYNTHETIC_NTDLL_BASE_32
         kernel32_base = SYNTHETIC_KERNEL32_BASE_64 if is_64 else SYNTHETIC_KERNEL32_BASE_32
+        bcrypt_base = SYNTHETIC_BCRYPT_BASE_64 if is_64 else SYNTHETIC_BCRYPT_BASE_32
         self.module_handles: dict[str, int] = {
             "sample.exe": self.image_base,
             "ntdll.dll": ntdll_base,
             "kernel32.dll": kernel32_base,
+            "bcrypt.dll": bcrypt_base,
         }
         self.handle_to_module: dict[int, str] = {
             handle: name for name, handle in self.module_handles.items()
@@ -192,9 +245,21 @@ def _encode_gdt_entry(base: int, limit: int, access: int, flags: int) -> bytes:
     return struct.pack("<Q", desc)
 
 
-def _setup_gs_base_64(uc: Uc, teb_addr: int) -> None:
-    """Point the x86_64 GS segment base register at the synthetic 64-bit TEB."""
+def _setup_gdt_segments_64(uc: Uc, gdt_addr: int, teb_addr: int) -> None:
+    """Populate a Win64 Ring-3 GDT (CS=0x33, SS/DS/ES=0x2B), GS_BASE=TEB, and MXCSR=0x1F80."""
+    entries = [b"\x00" * 8] * 16
+    entries[1] = _encode_gdt_entry(0, 0xFFFFF, 0x9A, 0xA)  # ring0 64-bit code (0x08)
+    entries[2] = _encode_gdt_entry(0, 0xFFFFF, 0x92, 0xC)  # ring0 data (0x10)
+    entries[5] = _encode_gdt_entry(0, 0xFFFFF, 0xF2, 0xC)  # ring3 flat data (0x2B)
+    entries[6] = _encode_gdt_entry(0, 0xFFFFF, 0xFA, 0xA)  # ring3 64-bit code (0x33, L=1, D=0)
+    uc.mem_write(gdt_addr, b"".join(entries))
+    uc.reg_write(UC_X86_REG_GDTR, (0, gdt_addr, len(entries) * 8 - 1, 0))
+    uc.reg_write(UC_X86_REG_CS, 0x33)
+    uc.reg_write(UC_X86_REG_SS, 0x2B)
+    uc.reg_write(UC_X86_REG_DS, 0x2B)
+    uc.reg_write(UC_X86_REG_ES, 0x2B)
     uc.reg_write(UC_X86_REG_GS_BASE, teb_addr)
+    uc.reg_write(UC_X86_REG_MXCSR, 0x1F80)
 
 
 def _setup_gdt_segments_32(uc: Uc, gdt_addr: int, teb_addr: int) -> None:
@@ -213,6 +278,28 @@ def _setup_gdt_segments_32(uc: Uc, gdt_addr: int, teb_addr: int) -> None:
     uc.reg_write(UC_X86_REG_SS, 0x10)
     uc.reg_write(UC_X86_REG_GS, 0x10)
     uc.reg_write(UC_X86_REG_FS, (7 << 3) | 3)
+    uc.reg_write(UC_X86_REG_MXCSR, 0x1F80)
+
+
+def _populate_kuser_shared_data(uc: Uc, map_range: Callable[[int, int], None]) -> int:
+    """Map and populate Windows 10 KUSER_SHARED_DATA at 0x7FFE0000 if unmapped."""
+    already_mapped = any(
+        start <= KUSER_SHARED_DATA_ADDR <= end for start, end, _perms in uc.mem_regions()
+    )
+    if not already_mapped:
+        with contextlib.suppress(UcError):
+            map_range(KUSER_SHARED_DATA_ADDR, PAGE_SIZE)
+    buf = bytearray(PAGE_SIZE)
+    struct.pack_into("<I", buf, 0x004, 0x0FA0_0000)  # TickCountMultiplier
+    struct.pack_into("<I", buf, 0x260, 19045)  # NtBuildNumber (Windows 10 22H2)
+    struct.pack_into("<I", buf, 0x264, 1)  # NtProductType (NtProductWinNt)
+    buf[0x268] = 1  # ProductTypeIsValid
+    struct.pack_into("<I", buf, 0x26C, 10)  # NtMajorVersion
+    struct.pack_into("<I", buf, 0x270, 0)  # NtMinorVersion
+    struct.pack_into("<Q", buf, 0x320, 10_000)  # TickCountQuad
+    with contextlib.suppress(UcError):
+        uc.mem_write(KUSER_SHARED_DATA_ADDR, bytes(buf))
+    return KUSER_SHARED_DATA_ADDR
 
 
 def _link_circular_list(
@@ -246,13 +333,19 @@ def _populate_teb_peb_64(
     img_base: int,
     stack_base: int,
     stack_top: int,
+    tls_addr: int,
 ) -> None:
-    """Write 64-bit Windows TEB and PEB fields."""
+    """Write 64-bit Windows TEB, TLS array, and PEB fields."""
+    tls_slot_0 = tls_addr + 0x100
+    uc.mem_write(tls_addr, struct.pack("<Q", tls_slot_0))
+    uc.mem_write(tls_slot_0 + 0x18, struct.pack("<I", INIT_THREAD_EPOCH_DEFAULT))
+
     uc.mem_write(teb_addr + 0x08, struct.pack("<Q", stack_top))
     uc.mem_write(teb_addr + 0x10, struct.pack("<Q", stack_base))
     uc.mem_write(teb_addr + 0x30, struct.pack("<Q", teb_addr))
     uc.mem_write(teb_addr + 0x40, struct.pack("<Q", 0x1000))
     uc.mem_write(teb_addr + 0x48, struct.pack("<Q", 0x1004))
+    uc.mem_write(teb_addr + 0x58, struct.pack("<Q", tls_addr))
     uc.mem_write(teb_addr + 0x60, struct.pack("<Q", peb_addr))
 
     uc.mem_write(peb_addr + 0x02, b"\x00")  # BeingDebugged = 0
@@ -293,15 +386,21 @@ def _populate_teb_peb_32(
     img_base: int,
     stack_base: int,
     stack_top: int,
+    tls_addr: int,
 ) -> None:
-    """Write 32-bit Windows TEB and PEB fields."""
+    """Write 32-bit Windows TEB, TLS array, and PEB fields."""
     mask32 = 0xFFFF_FFFF
+    tls_slot_0 = tls_addr + 0x100
+    uc.mem_write(tls_addr, struct.pack("<I", tls_slot_0 & mask32))
+    uc.mem_write(tls_slot_0 + 0x18, struct.pack("<I", INIT_THREAD_EPOCH_DEFAULT))
+
     uc.mem_write(teb_addr + 0x00, struct.pack("<I", mask32))
     uc.mem_write(teb_addr + 0x04, struct.pack("<I", stack_top & mask32))
     uc.mem_write(teb_addr + 0x08, struct.pack("<I", stack_base & mask32))
     uc.mem_write(teb_addr + 0x18, struct.pack("<I", teb_addr & mask32))
     uc.mem_write(teb_addr + 0x20, struct.pack("<I", 0x1000))
     uc.mem_write(teb_addr + 0x24, struct.pack("<I", 0x1004))
+    uc.mem_write(teb_addr + 0x2C, struct.pack("<I", tls_addr & mask32))
     uc.mem_write(teb_addr + 0x30, struct.pack("<I", peb_addr & mask32))
 
     uc.mem_write(peb_addr + 0x02, b"\x00")  # BeingDebugged = 0
@@ -511,7 +610,7 @@ def setup_windows_peb(
     sample_name: str = "sample.exe",
     allocate_stub: Callable[[str], int | None] | None = None,
 ) -> WindowsPebLayout:
-    """Map and populate a minimal Windows TEB, PEB, PEB_LDR_DATA, synthetic DLL images, and segment base."""
+    """Map and populate Windows TEB, PEB, TLS, KUSER_SHARED_DATA, PEB_LDR_DATA, synthetic DLLs, and GDT."""
     region_base = PEB_BASE_64 if is_64 else PEB_BASE_32
     map_range(region_base, PEB_REGION_SIZE)
     uc.mem_write(region_base, b"\x00" * PEB_REGION_SIZE)
@@ -521,6 +620,20 @@ def setup_windows_peb(
     ldr_addr = region_base + 0x2000
     str_cursor = region_base + 0x3000
     gdt_addr = region_base + 0x4000
+    tls_addr = region_base + 0x5000
+
+    if stack_base == 0 and stack_top == 0:
+        eff_stack_base = DEFAULT_STACK_BASE_64 if is_64 else DEFAULT_STACK_BASE_32
+        eff_stack_top = eff_stack_base + DEFAULT_STACK_SIZE
+    elif stack_top == 0:
+        eff_stack_base = stack_base
+        eff_stack_top = stack_base + DEFAULT_STACK_SIZE
+    elif stack_base == 0:
+        eff_stack_top = stack_top
+        eff_stack_base = max(0, stack_top - DEFAULT_STACK_SIZE)
+    else:
+        eff_stack_base = stack_base
+        eff_stack_top = stack_top
 
     img_base = (
         image_base
@@ -529,6 +642,7 @@ def setup_windows_peb(
     )
     ntdll_base = SYNTHETIC_NTDLL_BASE_64 if is_64 else SYNTHETIC_NTDLL_BASE_32
     kernel32_base = SYNTHETIC_KERNEL32_BASE_64 if is_64 else SYNTHETIC_KERNEL32_BASE_32
+    bcrypt_base = SYNTHETIC_BCRYPT_BASE_64 if is_64 else SYNTHETIC_BCRYPT_BASE_32
 
     module_specs: list[ModuleSpec] = [
         (sample_name, f"C:\\{sample_name}", img_base, 0x10000),
@@ -539,11 +653,19 @@ def setup_windows_peb(
             kernel32_base,
             SYNTHETIC_DLL_IMAGE_SIZE,
         ),
+        (
+            "bcrypt.dll",
+            "C:\\Windows\\System32\\bcrypt.dll",
+            bcrypt_base,
+            SYNTHETIC_DLL_IMAGE_SIZE,
+        ),
     ]
 
+    export_trampolines: dict[int, str] = {}
     for dll_name, dll_base, exports in (
         ("ntdll.dll", ntdll_base, NTDLL_EXPORTS),
         ("kernel32.dll", kernel32_base, KERNEL32_EXPORTS),
+        ("bcrypt.dll", bcrypt_base, BCRYPT_EXPORTS),
     ):
         map_range(dll_base, SYNTHETIC_DLL_IMAGE_SIZE)
         dll_image = _build_synthetic_dll_image(
@@ -554,13 +676,22 @@ def setup_windows_peb(
             allocate_stub=allocate_stub,
         )
         uc.mem_write(dll_base, dll_image)
+        for idx, api_name in enumerate(sorted(set(exports))):
+            tramp_va = dll_base + SYNTHETIC_TRAMPOLINE_RVA + idx * SYNTHETIC_TRAMPOLINE_STRIDE
+            export_trampolines[tramp_va] = f"{dll_name}!{api_name}"
+
+    kuser_addr = _populate_kuser_shared_data(uc, map_range)
 
     if is_64:
-        _populate_teb_peb_64(uc, teb_addr, peb_addr, ldr_addr, img_base, stack_base, stack_top)
+        _populate_teb_peb_64(
+            uc, teb_addr, peb_addr, ldr_addr, img_base, eff_stack_base, eff_stack_top, tls_addr
+        )
         _populate_ldr_64(uc, ldr_addr, str_cursor, module_specs)
-        _setup_gs_base_64(uc, teb_addr)
+        _setup_gdt_segments_64(uc, gdt_addr, teb_addr)
     else:
-        _populate_teb_peb_32(uc, teb_addr, peb_addr, ldr_addr, img_base, stack_base, stack_top)
+        _populate_teb_peb_32(
+            uc, teb_addr, peb_addr, ldr_addr, img_base, eff_stack_base, eff_stack_top, tls_addr
+        )
         _populate_ldr_32(uc, ldr_addr, str_cursor, module_specs)
         _setup_gdt_segments_32(uc, gdt_addr, teb_addr)
 
@@ -568,6 +699,7 @@ def setup_windows_peb(
         sample_name.lower(): img_base,
         "ntdll.dll": ntdll_base,
         "kernel32.dll": kernel32_base,
+        "bcrypt.dll": bcrypt_base,
     }
     return WindowsPebLayout(
         is_64=is_64,
@@ -576,6 +708,9 @@ def setup_windows_peb(
         ldr_addr=ldr_addr,
         image_base=img_base,
         modules=modules,
+        tls_addr=tls_addr,
+        kuser_shared_data_addr=kuser_addr,
+        export_trampolines=export_trampolines,
     )
 
 
@@ -599,11 +734,11 @@ def _stub_virtual_alloc(eng: StubEngine, _uc: Uc) -> int:
     return eng.alloc_heap(aligned_size, alignment=PAGE_SIZE, zero_fill=True)
 
 
-def _stub_virtual_protect(eng: StubEngine, uc: Uc) -> int:
+def _stub_virtual_protect(eng: StubEngine, _uc: Uc) -> int:
     old_protect_ptr = eng.read_arg(3)
     if old_protect_ptr != 0:
         with contextlib.suppress(UcError):
-            uc.mem_write(old_protect_ptr, struct.pack("<I", 0x40))  # PAGE_EXECUTE_READWRITE
+            eng.write_mem(old_protect_ptr, struct.pack("<I", 0x40))  # PAGE_EXECUTE_READWRITE
     return 1
 
 
@@ -611,11 +746,11 @@ def _stub_is_debugger_present(_eng: StubEngine, _uc: Uc) -> int:
     return 0
 
 
-def _stub_check_remote_debugger_present(eng: StubEngine, uc: Uc) -> int:
+def _stub_check_remote_debugger_present(eng: StubEngine, _uc: Uc) -> int:
     out_ptr = eng.read_arg(1)
     if out_ptr != 0:
         with contextlib.suppress(UcError):
-            uc.mem_write(out_ptr, struct.pack("<I", 0))
+            eng.write_mem(out_ptr, struct.pack("<I", 0))
     return 1
 
 
@@ -690,28 +825,28 @@ def _stub_get_current_thread_id(_eng: StubEngine, _uc: Uc) -> int:
     return 0x1338
 
 
-def _stub_get_thread_context(eng: StubEngine, uc: Uc) -> int:
+def _stub_get_thread_context(eng: StubEngine, _uc: Uc) -> int:
     lp_context = eng.read_arg(1)
     if lp_context != 0:
         if eng.is_64:
             # x64 CONTEXT: Dr0..Dr3, Dr6, Dr7 live at offsets 0x48..0x78 (48 bytes);
             # ContextFlags at 0x30 is left intact.
             with contextlib.suppress(UcError):
-                uc.mem_write(lp_context + 0x48, b"\x00" * 0x30)
+                eng.write_mem(lp_context + 0x48, b"\x00" * 0x30)
         else:
             # x86 CONTEXT: Dr0..Dr3, Dr6, Dr7 live at offsets 0x04..0x1C (24 bytes);
             # ContextFlags at 0x00 is left intact.
             with contextlib.suppress(UcError):
-                uc.mem_write(lp_context + 0x04, b"\x00" * 0x18)
+                eng.write_mem(lp_context + 0x04, b"\x00" * 0x18)
     return 1
 
 
-def _stub_query_performance_counter(eng: StubEngine, uc: Uc) -> int:
+def _stub_query_performance_counter(eng: StubEngine, _uc: Uc) -> int:
     out_ptr = eng.read_arg(0)
     counter = eng.next_qpc()
     if out_ptr != 0:
         with contextlib.suppress(UcError):
-            uc.mem_write(out_ptr, struct.pack("<Q", counter))
+            eng.write_mem(out_ptr, struct.pack("<Q", counter))
     return 1
 
 
@@ -723,24 +858,24 @@ def _stub_get_tick_count64(eng: StubEngine, _uc: Uc) -> int:
     return eng.next_tick()
 
 
-def _stub_get_system_time_as_file_time(eng: StubEngine, uc: Uc) -> int:
+def _stub_get_system_time_as_file_time(eng: StubEngine, _uc: Uc) -> int:
     out_ptr = eng.read_arg(0)
     if out_ptr != 0:
         with contextlib.suppress(UcError):
-            uc.mem_write(out_ptr, struct.pack("<Q", 133_800_000_000_000_000))
+            eng.write_mem(out_ptr, struct.pack("<Q", 133_800_000_000_000_000))
     return 0
 
 
-def _stub_nt_query_information_process(eng: StubEngine, uc: Uc) -> int:
+def _stub_nt_query_information_process(eng: StubEngine, _uc: Uc) -> int:
     info_ptr = eng.read_arg(2)
     info_len = min(eng.read_arg(3), 0x10000)
     ret_len_ptr = eng.read_arg(4)
     if info_ptr != 0 and info_len > 0:
         with contextlib.suppress(UcError):
-            uc.mem_write(info_ptr, b"\x00" * info_len)
+            eng.write_mem(info_ptr, b"\x00" * info_len)
     if ret_len_ptr != 0:
         with contextlib.suppress(UcError):
-            uc.mem_write(ret_len_ptr, struct.pack("<I", info_len))
+            eng.write_mem(ret_len_ptr, struct.pack("<I", info_len))
     return 0
 
 
@@ -765,12 +900,12 @@ def _stub_exit_process(eng: StubEngine, uc: Uc) -> None:
     return None
 
 
-def _stub_rtl_zero_memory(eng: StubEngine, uc: Uc) -> int:
+def _stub_rtl_zero_memory(eng: StubEngine, _uc: Uc) -> int:
     dst = eng.read_arg(0)
     length = min(eng.read_arg(1), 4 * 1024 * 1024)
     if dst != 0 and length > 0:
         with contextlib.suppress(UcError):
-            uc.mem_write(dst, b"\x00" * length)
+            eng.write_mem(dst, b"\x00" * length)
     return 0
 
 
@@ -780,8 +915,160 @@ def _stub_rtl_copy_memory(eng: StubEngine, uc: Uc) -> int:
     length = min(eng.read_arg(2), 4 * 1024 * 1024)
     if dst != 0 and src != 0 and length > 0:
         with contextlib.suppress(UcError):
-            uc.mem_write(dst, bytes(uc.mem_read(src, length)))
+            eng.write_mem(dst, bytes(uc.mem_read(src, length)))
     return 0
+
+
+# ----------------------------------------------------------------------
+# Windows CNG BCrypt stubs backed by real Python hashlib / hmac state
+# ----------------------------------------------------------------------
+
+
+def _normalize_bcrypt_alg(raw_alg: str) -> str:
+    return raw_alg.strip().upper().replace("-", "")
+
+
+def _stub_bcrypt_open_algorithm_provider(eng: StubEngine, _uc: Uc) -> int:
+    ph_alg = eng.read_arg(0)
+    psz_alg_id = eng.read_arg(1)
+    dw_flags = eng.read_arg(3)
+    alg_name = _normalize_bcrypt_alg(eng.read_wstr(psz_alg_id)) if psz_alg_id != 0 else "SHA256"
+    if not alg_name:
+        alg_name = "SHA256"
+    handle = eng.alloc_bcrypt_alg_handle()
+    eng.bcrypt_algs[handle] = {
+        "alg": alg_name,
+        "is_hmac": bool(dw_flags & BCRYPT_ALG_HANDLE_HMAC_FLAG),
+    }
+    if ph_alg != 0:
+        with contextlib.suppress(UcError):
+            eng.write_mem(ph_alg, struct.pack(eng.ptr_fmt, handle))
+    return STATUS_SUCCESS
+
+
+def _stub_bcrypt_close_algorithm_provider(eng: StubEngine, _uc: Uc) -> int:
+    h_alg = eng.read_arg(0)
+    eng.bcrypt_algs.pop(h_alg, None)
+    return STATUS_SUCCESS
+
+
+def _stub_bcrypt_get_property(eng: StubEngine, _uc: Uc) -> int:
+    h_obj = eng.read_arg(0)
+    psz_prop = eng.read_arg(1)
+    pb_output = eng.read_arg(2)
+    cb_output = eng.read_arg(3)
+    pcb_result = eng.read_arg(4)
+
+    obj = eng.bcrypt_algs.get(h_obj) or eng.bcrypt_hashes.get(h_obj)
+    alg = str(obj["alg"]) if obj is not None else "SHA256"
+    _, digest_len, block_len = _BCRYPT_HASH_ALGS.get(alg, ("sha256", 32, 64))
+    prop = eng.read_wstr(psz_prop).strip() if psz_prop != 0 else ""
+
+    if prop == "HashDigestLength":
+        data = struct.pack("<I", digest_len)
+    elif prop == "ObjectLength":
+        data = struct.pack("<I", 0x200)
+    elif prop == "BlockLength":
+        data = struct.pack("<I", block_len)
+    elif prop == "AlgorithmName":
+        data = (alg + "\x00").encode("utf-16le")
+    else:
+        data = struct.pack("<I", 0)
+
+    if pcb_result != 0:
+        with contextlib.suppress(UcError):
+            eng.write_mem(pcb_result, struct.pack("<I", len(data)))
+
+    if pb_output != 0:
+        if cb_output < len(data):
+            return STATUS_BUFFER_TOO_SMALL
+        with contextlib.suppress(UcError):
+            eng.write_mem(pb_output, data)
+
+    return STATUS_SUCCESS
+
+
+def _stub_bcrypt_set_property(_eng: StubEngine, _uc: Uc) -> int:
+    return STATUS_SUCCESS
+
+
+def _stub_bcrypt_create_hash(eng: StubEngine, uc: Uc) -> int:
+    h_alg = eng.read_arg(0)
+    ph_hash = eng.read_arg(1)
+
+    alg_entry = eng.bcrypt_algs.get(h_alg)
+    alg = str(alg_entry["alg"]) if alg_entry is not None else "SHA256"
+    is_hmac = bool(alg_entry["is_hmac"]) if alg_entry is not None else False
+    hashlib_name, digest_len, _ = _BCRYPT_HASH_ALGS.get(alg, ("sha256", 32, 64))
+
+    hasher: object
+    if is_hmac:
+        pb_secret = 0
+        cb_secret = 0
+        with contextlib.suppress(UcError):
+            pb_secret = eng.read_arg(4)
+            cb_secret = eng.read_arg(5)
+        secret = b""
+        if pb_secret != 0 and cb_secret > 0:
+            with contextlib.suppress(UcError):
+                secret = bytes(uc.mem_read(pb_secret, min(cb_secret, 0x10000)))
+        hasher = hmac.new(secret, digestmod=hashlib_name)
+    else:
+        hasher = hashlib.new(hashlib_name)
+
+    handle = eng.alloc_bcrypt_hash_handle()
+    eng.bcrypt_hashes[handle] = {
+        "alg": alg,
+        "hashlib_name": hashlib_name,
+        "digest_len": digest_len,
+        "is_hmac": is_hmac,
+        "hasher": hasher,
+    }
+    if ph_hash != 0:
+        with contextlib.suppress(UcError):
+            eng.write_mem(ph_hash, struct.pack(eng.ptr_fmt, handle))
+    return STATUS_SUCCESS
+
+
+def _stub_bcrypt_hash_data(eng: StubEngine, uc: Uc) -> int:
+    h_hash = eng.read_arg(0)
+    pb_input = eng.read_arg(1)
+    cb_input = eng.read_arg(2)
+    entry = eng.bcrypt_hashes.get(h_hash)
+    if entry is None:
+        return STATUS_INVALID_HANDLE
+    if pb_input != 0 and cb_input > 0:
+        chunk = bytes(uc.mem_read(pb_input, min(cb_input, 4 * 1024 * 1024)))
+        entry["hasher"].update(chunk)
+    return STATUS_SUCCESS
+
+
+def _stub_bcrypt_finish_hash(eng: StubEngine, _uc: Uc) -> int:
+    h_hash = eng.read_arg(0)
+    pb_output = eng.read_arg(1)
+    cb_output = eng.read_arg(2)
+    entry = eng.bcrypt_hashes.get(h_hash)
+    if entry is None:
+        return STATUS_INVALID_HANDLE
+    digest: bytes = entry["hasher"].digest()
+    if pb_output != 0 and cb_output > 0:
+        eng.write_mem(pb_output, digest[:cb_output])
+    return STATUS_SUCCESS
+
+
+def _stub_bcrypt_destroy_hash(eng: StubEngine, _uc: Uc) -> int:
+    h_hash = eng.read_arg(0)
+    eng.bcrypt_hashes.pop(h_hash, None)
+    return STATUS_SUCCESS
+
+
+def _stub_bcrypt_gen_random(eng: StubEngine, _uc: Uc) -> int:
+    pb_buffer = eng.read_arg(1)
+    cb_buffer = eng.read_arg(2)
+    if pb_buffer != 0 and cb_buffer > 0:
+        n = min(cb_buffer, 4 * 1024 * 1024)
+        eng.write_mem(pb_buffer, eng.next_rng_bytes(n))
+    return STATUS_SUCCESS
 
 
 WINAPI_STUBS: dict[str, StubHandler] = {
@@ -827,4 +1114,23 @@ WINAPI_STUBS: dict[str, StubHandler] = {
     "GetProcessHeap": _stub_get_process_heap,
     "HeapAlloc": _stub_heap_alloc,
     "ExitProcess": _stub_exit_process,
+    # SRWLock / ConditionVariable synchronization no-ops
+    "InitializeSRWLock": _stub_return_zero,
+    "AcquireSRWLockExclusive": _stub_return_zero,
+    "ReleaseSRWLockExclusive": _stub_return_zero,
+    "AcquireSRWLockShared": _stub_return_zero,
+    "ReleaseSRWLockShared": _stub_return_zero,
+    "SleepConditionVariableSRW": _stub_return_one,
+    "WakeAllConditionVariable": _stub_return_zero,
+    "WakeConditionVariable": _stub_return_zero,
+    # CNG BCrypt real Python hashlib / hmac stubs
+    "BCryptOpenAlgorithmProvider": _stub_bcrypt_open_algorithm_provider,
+    "BCryptCloseAlgorithmProvider": _stub_bcrypt_close_algorithm_provider,
+    "BCryptGetProperty": _stub_bcrypt_get_property,
+    "BCryptSetProperty": _stub_bcrypt_set_property,
+    "BCryptCreateHash": _stub_bcrypt_create_hash,
+    "BCryptHashData": _stub_bcrypt_hash_data,
+    "BCryptFinishHash": _stub_bcrypt_finish_hash,
+    "BCryptDestroyHash": _stub_bcrypt_destroy_hash,
+    "BCryptGenRandom": _stub_bcrypt_gen_random,
 }

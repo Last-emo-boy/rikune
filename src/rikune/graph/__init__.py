@@ -5,6 +5,7 @@ from rikune.graph.export import (
     export_annotations,
     export_ghidra_script,
     export_ida_python,
+    export_json_report,
     export_markdown_report,
     export_rizin_script,
 )
@@ -24,6 +25,7 @@ __all__ = [
     "export_annotations",
     "export_ghidra_script",
     "export_ida_python",
+    "export_json_report",
     "export_markdown_report",
     "export_rizin_script",
     "find_api_anchor_functions",

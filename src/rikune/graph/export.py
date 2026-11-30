@@ -1,6 +1,7 @@
 """Dependency-free exporters for verified reverse-engineering knowledge.
 
-Supports IDAPython, Ghidra Python/Jython, Rizin command scripts, and Markdown reports.
+Supports IDAPython, Ghidra Python/Jython, Rizin command scripts, Markdown reports,
+and structured JSON reports.
 All identifiers and string payloads are strictly sanitized so adversarial binary
 strings or comments can never cause code/command injection or syntax errors.
 """
@@ -10,7 +11,7 @@ from __future__ import annotations
 import base64
 import json
 import re
-from typing import Literal
+from typing import Any, Literal
 
 from rikune.core.models import (
     AnnotationRecord,
@@ -19,7 +20,7 @@ from rikune.core.models import (
     StaticTriageReport,
 )
 
-ExportFormat = Literal["ida", "ghidra", "rizin", "markdown"]
+ExportFormat = Literal["ida", "ghidra", "rizin", "markdown", "json"]
 
 _NON_IDENT_RE = re.compile(r"[^A-Za-z0-9_]+")
 _LINE_BREAK_RE = re.compile(r"[\r\n\x00-\x1f\x7f\x85\u2028\u2029]+")
@@ -491,6 +492,31 @@ def export_markdown_report(
     return "\n".join(lines)
 
 
+def export_json_report(
+    sample: SampleRecord,
+    annotations: list[AnnotationRecord],
+    *,
+    lineage: SampleLineageNode | None = None,
+    triage: StaticTriageReport | None = None,
+) -> str:
+    """Generate a structured JSON reverse-engineering report."""
+    ordered_anns = sorted(annotations, key=lambda a: (a.address, a.kind, a.id))
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        "sample": sample.model_dump(mode="json"),
+        "annotations": [
+            {
+                **ann.model_dump(mode="json"),
+                "address_hex": _format_addr(ann.address),
+            }
+            for ann in ordered_anns
+        ],
+        "lineage": lineage.model_dump(mode="json") if lineage is not None else None,
+        "triage": triage.model_dump(mode="json") if triage is not None else None,
+    }
+    return json.dumps(payload, indent=2) + "\n"
+
+
 def export_annotations(
     fmt: ExportFormat,
     sample: SampleRecord,
@@ -499,7 +525,7 @@ def export_annotations(
     lineage: SampleLineageNode | None = None,
     triage: StaticTriageReport | None = None,
 ) -> str:
-    """Dispatch annotation export to IDA, Ghidra, Rizin, or Markdown format."""
+    """Dispatch annotation export to IDA, Ghidra, Rizin, Markdown, or JSON format."""
     if fmt == "ida":
         return export_ida_python(sample, annotations)
     if fmt == "ghidra":
@@ -508,4 +534,6 @@ def export_annotations(
         return export_rizin_script(sample, annotations)
     if fmt == "markdown":
         return export_markdown_report(sample, annotations, lineage=lineage, triage=triage)
+    if fmt == "json":
+        return export_json_report(sample, annotations, lineage=lineage, triage=triage)
     raise ValueError(f"Unsupported export format: {fmt!r}")

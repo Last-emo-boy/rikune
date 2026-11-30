@@ -20,7 +20,7 @@ from rikune.core.models import (
     XrefEntry,
 )
 from rikune.core.store import SQLiteStore
-from rikune.static.disasm import vaddr_to_file_offset
+from rikune.static.disasm import disassemble_sample, vaddr_to_file_offset
 from rikune.static.formats import parse_binary_metadata
 
 
@@ -129,6 +129,89 @@ class RizinBackend:
             raise RuntimeError(f"rizin failed (exit {proc.returncode}): {proc.stderr.strip()}")
         return proc.stdout
 
+    def _rzdb_path(self, sample_sha256: str) -> Path:
+        key = (sample_sha256 or "unknown")[:16]
+        return self.config.home / "rizin-cache" / f"{key}.rzdb"
+
+    def _run_project(
+        self,
+        rzdb_path: Path,
+        command: str,
+        *,
+        timeout: int | None = None,
+    ) -> tuple[bool, str]:
+        if not self.config.rizin_bin:
+            raise RuntimeError("rizin binary not found in PATH or RIKUNE_RIZIN_BIN.")
+        proc = subprocess.run(
+            [
+                self.config.rizin_bin,
+                "-q",
+                "-e",
+                "scr.color=0",
+                "-p",
+                str(rzdb_path),
+                "-c",
+                command,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout or self.config.command_timeout_s,
+            check=False,
+        )
+        stderr_low = proc.stderr.lower()
+        if (
+            proc.returncode != 0
+            or "failed to load project" in stderr_low
+            or "cannot open project" in stderr_low
+        ):
+            return False, ""
+        if proc.stdout.strip():
+            return True, proc.stdout
+        if "does not exist" in stderr_low or "unknown command" in stderr_low:
+            return True, ""
+        return False, ""
+
+    def _run_cached(
+        self,
+        sample_path: Path,
+        sample_sha256: str,
+        command: str,
+        *,
+        timeout: int | None = None,
+    ) -> str:
+        # Preserve instance-level `_run` mocks/overrides used in tests.
+        if "_run" in self.__dict__:
+            return self._run(sample_path, f"aaa; {command}", timeout=timeout)
+        if not self.config.rizin_bin:
+            raise RuntimeError("rizin binary not found in PATH or RIKUNE_RIZIN_BIN.")
+
+        rzdb_path = self._rzdb_path(sample_sha256)
+        try:
+            has_rzdb = rzdb_path.is_file() and rzdb_path.stat().st_size > 0
+        except OSError:
+            has_rzdb = False
+
+        if has_rzdb:
+            try:
+                ok, stdout = self._run_project(rzdb_path, command, timeout=timeout)
+                if ok:
+                    return stdout
+            except (OSError, subprocess.SubprocessError):
+                pass
+            return self._run(sample_path, f"aaa; {command}", timeout=timeout)
+
+        can_cache = False
+        try:
+            rzdb_path.parent.mkdir(parents=True, exist_ok=True)
+            can_cache = rzdb_path.parent.is_dir()
+        except OSError:
+            can_cache = False
+
+        if can_cache:
+            escaped = str(rzdb_path).replace("\\", "\\\\").replace('"', '\\"')
+            return self._run(sample_path, f'aaa; Ps "{escaped}"; {command}', timeout=timeout)
+        return self._run(sample_path, f"aaa; {command}", timeout=timeout)
+
     def _raw_functions(self, sample_path: Path, sample_sha256: str) -> list[dict[str, Any]]:
         cached = self._fn_cache.get(sample_sha256)
         if cached is not None:
@@ -138,7 +221,7 @@ class RizinBackend:
             if isinstance(db_cached, list):
                 self._fn_cache[sample_sha256] = db_cached
                 return db_cached
-        raw = self._run(sample_path, "aaa; aflj")
+        raw = self._run_cached(sample_path, sample_sha256, "aflj")
         data = _extract_json(raw, default=[])
         if not isinstance(data, list):
             data = []
@@ -229,21 +312,29 @@ class RizinBackend:
             if isinstance(cached, dict):
                 return DecompileResult.model_validate(cached)
 
-        # Try rz-ghidra (`pdg`), fall back to built-in `pdc`, then annotated disassembly (`pdf`).
+        # Try rz-ghidra (`pdg`), fall back to built-in `pdc`, then Rizin `pdf`, then Capstone.
         output_kind: Literal["pseudocode", "disassembly_fallback"] = "pseudocode"
-        pseudocode = self._run(sample_path, f"aaa; pdg @ {addr}").strip()
+        pseudocode = self._run_cached(sample_path, sample_sha256, f"pdg @ {addr}").strip()
         if not _is_valid_decompile_output(pseudocode, "pdg"):
-            pseudocode = self._run(sample_path, f"aaa; pdc @ {addr}").strip()
+            pseudocode = self._run_cached(sample_path, sample_sha256, f"pdc @ {addr}").strip()
             if not _is_valid_decompile_output(pseudocode, "pdc"):
-                pseudocode = self._run(sample_path, f"aaa; pdf @ {addr}").strip()
+                pseudocode = self._run_cached(sample_path, sample_sha256, f"pdf @ {addr}").strip()
                 output_kind = "disassembly_fallback"
+                if not _is_valid_disasm_output(pseudocode):
+                    pseudocode = _capstone_disasm_fallback(
+                        sample_path, addr, max_instructions=60
+                    )
 
         if include_disasm:
-            disasm: str | None = (
-                pseudocode
-                if output_kind == "disassembly_fallback"
-                else self._run(sample_path, f"aaa; pdf @ {addr}").strip()
-            )
+            if output_kind == "disassembly_fallback":
+                disasm: str | None = pseudocode
+            else:
+                raw_disasm = self._run_cached(sample_path, sample_sha256, f"pdf @ {addr}").strip()
+                disasm = (
+                    raw_disasm
+                    if _is_valid_disasm_output(raw_disasm)
+                    else _capstone_disasm_fallback(sample_path, addr, max_instructions=60)
+                )
         else:
             disasm = None
         xref_map = self.xrefs(sample_path, sample_sha256, hex(addr))
@@ -276,7 +367,10 @@ class RizinBackend:
         target: str,
     ) -> str:
         addr, _, _ = self._resolve_target(sample_path, sample_sha256, target)
-        return self._run(sample_path, f"aaa; pdf @ {addr}").strip()
+        raw_disasm = self._run_cached(sample_path, sample_sha256, f"pdf @ {addr}").strip()
+        if _is_valid_disasm_output(raw_disasm):
+            return raw_disasm
+        return _capstone_disasm_fallback(sample_path, addr, max_instructions=60)
 
     def xrefs(
         self,
@@ -343,7 +437,7 @@ class RizinBackend:
             if isinstance(cached, dict):
                 return CfgResult.model_validate(cached)
 
-        raw = self._run(sample_path, f"aaa; agj @ {addr}")
+        raw = self._run_cached(sample_path, sample_sha256, f"agj @ {addr}")
         graphs = _extract_json(raw, default=[])
         blocks: list[BasicBlock] = []
         if isinstance(graphs, list) and graphs:
@@ -515,6 +609,72 @@ def _is_valid_decompile_output(text: str, cmd: str) -> bool:
         "usage: pd[?]",
     )
     return not any(marker in low for marker in error_markers)
+
+
+def _is_valid_disasm_output(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped or len(stripped) < 12:
+        return False
+    low = stripped.lower()
+    error_markers = (
+        "cannot find function",
+        "unknown command",
+        "error while executing command",
+        "command 'pdf' does not exist",
+    )
+    return not any(marker in low for marker in error_markers)
+
+
+def _capstone_disasm_fallback(
+    sample_path: Path,
+    addr: int,
+    *,
+    max_instructions: int = 60,
+) -> str:
+    """Fall back to Capstone annotated disassembly when Rizin `pdf` yields empty output."""
+    try:
+        meta = parse_binary_metadata(sample_path)
+    except Exception:
+        meta = BinaryMetadata(file_format="raw")
+
+    byte_len = max(512, max_instructions * 8)
+    insns = []
+    err_detail: str | None = None
+    try:
+        insns = disassemble_sample(
+            sample_path,
+            meta,
+            address=addr,
+            byte_length=byte_len,
+            max_instructions=max_instructions,
+        )
+    except Exception as exc:
+        err_detail = str(exc)
+        if meta.arch in ("unknown", ""):
+            try:
+                insns = disassemble_sample(
+                    sample_path,
+                    meta,
+                    address=addr,
+                    byte_length=byte_len,
+                    max_instructions=max_instructions,
+                    arch_override="x86_64",
+                )
+            except Exception:
+                insns = []
+
+    if not insns:
+        suffix = f" ({err_detail})" if err_detail else ""
+        return f"; disassembly unavailable at 0x{addr:x}{suffix}"
+
+    lines: list[str] = []
+    for insn in insns:
+        op_part = f" {insn.op_str}" if insn.op_str else ""
+        line = f"0x{insn.address:x}: {insn.mnemonic}{op_part}"
+        if insn.comment:
+            line += f" ; {insn.comment}"
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def _parse_decompiler_probe(stdout: str) -> tuple[bool, bool]:

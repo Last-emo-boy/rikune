@@ -91,6 +91,7 @@ def _detect_compiler_hints(raw_bytes: bytes, section_names: list[str]) -> list[s
 
 _MAX_PDATA_FUNCTIONS = 10_000
 _MAX_PDATA_FUNC_SIZE = 0x1000000
+_INLINE_PDATA_LIMIT = 32
 
 
 def _extract_pe64_pdata(
@@ -160,6 +161,37 @@ def _extract_pe64_pdata(
     return entries
 
 
+def extract_pe64_pdata(
+    path: Path,
+    metadata: BinaryMetadata | None = None,
+    *,
+    max_entries: int = _MAX_PDATA_FUNCTIONS,
+) -> list[dict[str, Any]]:
+    """On-demand parser for PE32+ .pdata RUNTIME_FUNCTION entries."""
+    if metadata is not None:
+        if metadata.file_format != "pe":
+            return []
+        if metadata.bits and metadata.bits != 64:
+            return []
+
+    raw_bytes = path.read_bytes()
+    if not raw_bytes.startswith(b"MZ"):
+        return []
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        parsed = lief.parse(str(path))
+    if not isinstance(parsed, lief.PE.Binary):
+        return []
+
+    image_base = (
+        int(metadata.image_base)
+        if metadata is not None and metadata.image_base
+        else int(parsed.optional_header.imagebase)
+    )
+    return _extract_pe64_pdata(parsed, raw_bytes, image_base, max_entries=max_entries)
+
+
 def _parse_pe(binary: lief.PE.Binary, raw_bytes: bytes) -> BinaryMetadata:
     machine = str(binary.header.machine)
     arch, bits = _normalize_arch(machine)
@@ -227,14 +259,28 @@ def _parse_pe(binary: lief.PE.Binary, raw_bytes: bytes) -> BinaryMetadata:
 
     pdata_functions = _extract_pe64_pdata(binary, raw_bytes, image_base)
 
+    tls_callbacks: list[int] = []
+    if binary.has_tls:
+        try:
+            tls_obj = binary.tls
+            raw_cbs = getattr(tls_obj, "callbacks", None) or []
+            tls_callbacks = [int(cb) for cb in list(raw_cbs)[:16] if int(cb) > 0]
+        except Exception:
+            tls_callbacks = []
+
     extra: dict[str, Any] = {
         "subsystem": str(binary.optional_header.subsystem),
         "has_signature": bool(getattr(binary, "has_signatures", False)),
         "has_tls": bool(binary.has_tls),
         "has_debug": bool(binary.has_debug),
         "timestamp": int(binary.header.time_date_stamps),
-        "pdata_functions": pdata_functions,
+        "pdata_function_count": len(pdata_functions),
+        "pdata_sample": pdata_functions[:16],
     }
+    if len(pdata_functions) <= _INLINE_PDATA_LIMIT:
+        extra["pdata_functions"] = pdata_functions
+    if tls_callbacks:
+        extra["tls_callbacks"] = tls_callbacks
 
     return BinaryMetadata(
         file_format="pe",

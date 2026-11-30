@@ -28,6 +28,17 @@ from rikune.backends.rizin import parse_address
 from rikune.core.models import AnnotationRecord, BinaryMetadata, EmulationResult, FunctionInfo
 from rikune.core.store import SQLiteStore
 from rikune.static.disasm import vaddr_to_file_offset
+from rikune.verify.peb import (
+    KERNEL32_EXPORTS,
+    NTDLL_EXPORTS,
+    SYNTHETIC_KERNEL32_BASE_32,
+    SYNTHETIC_KERNEL32_BASE_64,
+    SYNTHETIC_NTDLL_BASE_32,
+    SYNTHETIC_NTDLL_BASE_64,
+    SYNTHETIC_TRAMPOLINE_RVA,
+    SYNTHETIC_TRAMPOLINE_STRIDE,
+)
+from rikune.verify.stubs import STUB_BASE_32, STUB_BASE_64, STUB_CODE_SIZE
 from rikune.verify.unicorn_emu import (
     HEAP_BASE,
     HEAP_BASE_32,
@@ -77,6 +88,60 @@ _X86_LOOP_MNEMS = frozenset({"loop", "loope", "loopne", "loopz", "loopnz"})
 _HEX_IMM_RE = re.compile(r"#?(0x[0-9a-fA-F]+)")
 _ARM64_FP_REF_RE = re.compile(r"\b(?:x29|fp)\b")
 _ARM64_DST_REG_RE = re.compile(r"^\s*([xw]\d+)\s*,")
+
+_SYNTHETIC_PEB_RANGE_64 = (0x7FF0_0000_0000, 0x7FF0_0010_0000)
+_SYNTHETIC_PEB_RANGE_32 = (0x7700_0000, 0x7710_0000)
+
+
+def _build_synthetic_peb_symbol_map() -> dict[int, str]:
+    """Map synthetic PEB DLL bases and export trampolines to deterministic symbol names."""
+    table: dict[int, str] = {
+        SYNTHETIC_NTDLL_BASE_64: "ntdll.dll",
+        SYNTHETIC_KERNEL32_BASE_64: "kernel32.dll",
+        SYNTHETIC_NTDLL_BASE_32: "ntdll.dll",
+        SYNTHETIC_KERNEL32_BASE_32: "kernel32.dll",
+    }
+    for dll_name, dll_base, exports in (
+        ("ntdll.dll", SYNTHETIC_NTDLL_BASE_64, NTDLL_EXPORTS),
+        ("kernel32.dll", SYNTHETIC_KERNEL32_BASE_64, KERNEL32_EXPORTS),
+        ("ntdll.dll", SYNTHETIC_NTDLL_BASE_32, NTDLL_EXPORTS),
+        ("kernel32.dll", SYNTHETIC_KERNEL32_BASE_32, KERNEL32_EXPORTS),
+    ):
+        for idx, api_name in enumerate(sorted(set(exports))):
+            tramp_va = dll_base + SYNTHETIC_TRAMPOLINE_RVA + idx * SYNTHETIC_TRAMPOLINE_STRIDE
+            table[tramp_va] = f"{dll_name}!{api_name}"
+    return table
+
+
+_SYNTHETIC_PEB_SYMBOL_MAP: dict[int, str] = _build_synthetic_peb_symbol_map()
+
+
+def _resolve_synthetic_return_symbol(ret_val: int, emu: EmulationResult) -> str | None:
+    """Resolve return values pointing into synthetic PEB DLLs or Unicorn stub slots."""
+    peb_sym = _SYNTHETIC_PEB_SYMBOL_MAP.get(ret_val)
+    if peb_sym is not None:
+        return peb_sym
+
+    in_stub_64 = STUB_BASE_64 <= ret_val < STUB_BASE_64 + STUB_CODE_SIZE
+    in_stub_32 = STUB_BASE_32 <= ret_val < STUB_BASE_32 + STUB_CODE_SIZE
+    if in_stub_64 or in_stub_32:
+        stub_calls = emu.memory_reads.get("__stub_calls__")
+        if isinstance(stub_calls, dict):
+            for call in stub_calls.get("calls", ()):
+                if (
+                    isinstance(call, dict)
+                    and call.get("address") == ret_val
+                    and call.get("symbol")
+                ):
+                    return str(call["symbol"])
+        return f"resolved_ptr:0x{ret_val:x}"
+
+    in_peb_64 = _SYNTHETIC_PEB_RANGE_64[0] <= ret_val < _SYNTHETIC_PEB_RANGE_64[1]
+    in_peb_32 = _SYNTHETIC_PEB_RANGE_32[0] <= ret_val < _SYNTHETIC_PEB_RANGE_32[1]
+    if in_peb_64 or in_peb_32:
+        return f"resolved_ptr:0x{ret_val:x}"
+
+    return None
 
 
 class CallSiteRecovery(BaseModel):
@@ -701,10 +766,15 @@ def _extract_decoded_output(
     if best_text is not None:
         return best_text, best_hex
 
-    # 3. Return value pointer dereference (e.g. malloc'd + memcpy'd buffer or static table pointer)
+    # 3. Synthetic PEB / Unicorn stub return pointers (e.g. PEB-walking API-hash resolvers)
+    #    and return value pointer dereference (malloc'd buffer or static table pointer).
     is_64 = arch != "x86"
     heap_base = HEAP_BASE if is_64 else HEAP_BASE_32
     if emu.ok and ret_val is not None and ret_val != 0:
+        resolved_sym = _resolve_synthetic_return_symbol(ret_val, emu)
+        if resolved_sym is not None:
+            ret_hex = f"{ret_val:016x}" if is_64 else f"{ret_val:08x}"
+            return resolved_sym, ret_hex
         in_heap = heap_base <= ret_val < heap_base + HEAP_SIZE
         in_binary = _is_mapped_binary_addr(ret_val, metadata)
         if in_heap or in_binary:

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import re
 import struct
 from bisect import bisect_left, bisect_right
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -86,6 +88,10 @@ from rikune.verify.stubs import StubEngine
 PAGE_SIZE = 0x1000
 SMC_MAX_DUMP_SIZE = 65536
 MAX_READ_MEMORY_SIZE = 1024 * 1024  # 1 MiB per read_memory label
+MAX_RECOVERED_IAT_ENTRIES = 512
+_REG_ADDR_EXPR_RE = re.compile(
+    r"^@([A-Za-z][A-Za-z0-9_]*)\s*(?:([+-])\s*(0[xX][0-9a-fA-F]+|\d+))?$"
+)
 STACK_BASE = 0x7FFF_0000_0000
 STACK_SIZE = 0x40_000  # 256 KiB
 HEAP_BASE = 0x6000_0000_0000
@@ -484,13 +490,88 @@ def _apply_write_memory(
             uc.mem_write(addr_i, data)
 
 
+def _apply_code_hook_override(
+    emu: Uc,
+    arch: str,
+    address: int,
+    hook_returns: dict[int, int] | None,
+    hook_skips: dict[int, int] | None,
+) -> int | None:
+    """Apply non-invasive `hook_returns` or `hook_skips` PC redirection without touching `.text`."""
+    if hook_returns is not None and address in hook_returns:
+        ret_val = hook_returns[address]
+        a = arch.lower()
+        if a in ("x86_64", "amd64", "x64"):
+            sp = int(emu.reg_read(UC_X86_REG_RSP))
+            ret_addr = struct.unpack("<Q", bytes(emu.mem_read(sp, 8)))[0]
+            emu.reg_write(UC_X86_REG_RAX, ret_val & 0xFFFF_FFFF_FFFF_FFFF)
+            emu.reg_write(UC_X86_REG_RSP, sp + 8)
+            emu.reg_write(UC_X86_REG_RIP, ret_addr)
+            return ret_addr
+        if a in ("x86", "i386", "ia32"):
+            sp = int(emu.reg_read(UC_X86_REG_ESP))
+            ret_addr = struct.unpack("<I", bytes(emu.mem_read(sp, 4)))[0]
+            emu.reg_write(UC_X86_REG_EAX, ret_val & 0xFFFF_FFFF)
+            emu.reg_write(UC_X86_REG_ESP, sp + 4)
+            emu.reg_write(UC_X86_REG_EIP, ret_addr)
+            return ret_addr
+        ret_addr = int(emu.reg_read(UC_ARM64_REG_LR))
+        emu.reg_write(UC_ARM64_REG_X0, ret_val & 0xFFFF_FFFF_FFFF_FFFF)
+        emu.reg_write(UC_ARM64_REG_PC, ret_addr)
+        return ret_addr
+
+    if hook_skips is not None and address in hook_skips:
+        target = hook_skips[address]
+        a = arch.lower()
+        if a in ("x86_64", "amd64", "x64"):
+            emu.reg_write(UC_X86_REG_RIP, target)
+        elif a in ("x86", "i386", "ia32"):
+            emu.reg_write(UC_X86_REG_EIP, target)
+        else:
+            emu.reg_write(UC_ARM64_REG_PC, target)
+        return target
+
+    return None
+
+
+def _resolve_read_address(
+    addr_spec: int | str,
+    reg_snap: Mapping[str, int] | None,
+) -> int:
+    """Resolve an integer address or `@reg[+/-offset]` register-indirect expression."""
+    if isinstance(addr_spec, int):
+        return addr_spec
+    text = addr_spec.strip()
+    if text.startswith("@"):
+        match = _REG_ADDR_EXPR_RE.match(text)
+        if match is None:
+            raise ValueError(f"Invalid register-indirect address expression: {addr_spec!r}")
+        reg_name = match.group(1).lower()
+        if reg_snap is None or reg_name not in reg_snap:
+            raise ValueError(f"Unknown register {reg_name!r} in address expression {addr_spec!r}")
+        base_val = int(reg_snap[reg_name])
+        if match.group(3) is not None:
+            offset = int(match.group(3), 0)
+            if match.group(2) == "-":
+                offset = -offset
+            return base_val + offset
+        return base_val
+    return int(text, 0)
+
+
 def _read_requested_memory(
     uc: Uc,
-    read_memory: dict[str, tuple[int, int]] | None,
+    read_memory: Mapping[str, tuple[int | str, int]] | None,
+    reg_snap: Mapping[str, int] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Read caller-requested memory labels up to MAX_READ_MEMORY_SIZE with explicit truncation flags."""
     mem_reads: dict[str, dict[str, Any]] = {}
-    for label, (m_addr, m_len) in (read_memory or {}).items():
+    for label, (m_addr_spec, m_len) in (read_memory or {}).items():
+        try:
+            m_addr = _resolve_read_address(m_addr_spec, reg_snap)
+        except ValueError as exc:
+            mem_reads[label] = {"address": m_addr_spec, "error": str(exc)}
+            continue
         requested = int(m_len)
         truncated = requested > MAX_READ_MEMORY_SIZE
         clamped = max(1, min(requested, MAX_READ_MEMORY_SIZE))
@@ -506,9 +587,163 @@ def _read_requested_memory(
                 entry["truncated"] = True
                 entry["requested_size"] = requested
             mem_reads[label] = entry
-        except UcError as exc:
+        except (UcError, OverflowError) as exc:
             mem_reads[label] = {"address": m_addr, "error": str(exc)}
     return mem_reads
+
+
+def _build_stub_symbol_resolver(stub_engine: Any) -> Callable[[int], str | None]:
+    """Build an address-to-symbol lookup compatible across StubEngine versions."""
+    resolve_fn = getattr(stub_engine, "resolve_address_to_symbol", None)
+    fallback_map: dict[int, str] = {}
+
+    for attr in ("_slots_by_addr", "_slots"):
+        raw_slots = getattr(stub_engine, attr, None)
+        if isinstance(raw_slots, dict):
+            for addr, slot in raw_slots.items():
+                if not isinstance(addr, int):
+                    continue
+                if isinstance(slot, str):
+                    name = slot
+                else:
+                    name = (
+                        getattr(slot, "canonical_name", None)
+                        or getattr(slot, "raw_name", None)
+                        or getattr(slot, "name", None)
+                        or ""
+                    )
+                if name:
+                    fallback_map.setdefault(addr, str(name))
+
+    for attr in ("resolved_procs", "patched_imports"):
+        raw_map = getattr(stub_engine, attr, None)
+        if isinstance(raw_map, dict):
+            for sym_name, addr in raw_map.items():
+                if isinstance(addr, int) and isinstance(sym_name, str) and sym_name:
+                    fallback_map.setdefault(addr, sym_name)
+
+    stub_base = getattr(stub_engine, "stub_base", None)
+    stub_end: int | None = None
+    if isinstance(stub_base, int):
+        raw_size = getattr(stub_engine, "stub_size", None)
+        raw_end = getattr(stub_engine, "stub_code_end", None)
+        if isinstance(raw_size, int) and raw_size > 0:
+            stub_end = stub_base + raw_size
+        elif isinstance(raw_end, int) and raw_end > stub_base:
+            stub_end = raw_end
+
+    def _resolve(ptr: int) -> str | None:
+        if ptr <= 0:
+            return None
+        if callable(resolve_fn):
+            sym = resolve_fn(ptr)
+            if sym:
+                return str(sym)
+        found = fallback_map.get(ptr)
+        if found is not None:
+            return found
+        if stub_base is not None and stub_end is not None and stub_base <= ptr < stub_end:
+            return f"stub_0x{ptr:x}"
+        return None
+
+    return _resolve
+
+
+def _scan_recovered_iat(
+    uc: Uc,
+    metadata: BinaryMetadata,
+    written_ranges: list[tuple[int, int]],
+    stub_engine: Any,
+    *,
+    is_64: bool,
+    max_entries: int = MAX_RECOVERED_IAT_ENTRIES,
+) -> tuple[dict[str, str], int]:
+    """Scan pointer-aligned values in dirty mapped binary sections for resolved stub addresses."""
+    ptr_size = 8 if is_64 else 4
+    ptr_fmt = "<Q" if is_64 else "<I"
+    resolve_sym = _build_stub_symbol_resolver(stub_engine)
+
+    recovered: dict[str, str] = {}
+    seen_slots: set[int] = set()
+    total_count = 0
+
+    for w_start, w_end in written_ranges:
+        if w_end <= w_start:
+            continue
+        for sec in metadata.sections:
+            sec_span = max(sec.virtual_size, sec.raw_size)
+            if sec_span <= 0:
+                continue
+            sec_start = sec.virtual_address
+            sec_end = sec_start + sec_span
+            ov_start = max(w_start, sec_start)
+            ov_end = min(w_end, sec_end)
+            if ov_end - ov_start < ptr_size:
+                continue
+
+            scan_start = (ov_start + ptr_size - 1) & ~(ptr_size - 1)
+            scan_end = ov_end & ~(ptr_size - 1)
+            if scan_end <= scan_start:
+                continue
+
+            try:
+                raw = bytes(uc.mem_read(scan_start, scan_end - scan_start))
+            except UcError:
+                continue
+
+            for off in range(0, len(raw), ptr_size):
+                slot_va = scan_start + off
+                if slot_va in seen_slots:
+                    continue
+                ptr_val = struct.unpack_from(ptr_fmt, raw, off)[0]
+                if ptr_val == 0:
+                    continue
+                sym_name = resolve_sym(ptr_val)
+                if sym_name is None:
+                    continue
+                seen_slots.add(slot_va)
+                total_count += 1
+                if len(recovered) < max_entries:
+                    recovered[hex(slot_va)] = sym_name
+
+    return recovered, total_count
+
+
+def _attach_stub_write_tracker(
+    stub_engine: Any,
+    callback: Callable[[int, int], None],
+) -> None:
+    """Attach memory-write tracking callback if StubEngine exposes `on_mem_write`."""
+    if stub_engine is not None and hasattr(stub_engine, "on_mem_write"):
+        stub_engine.on_mem_write = callback
+
+
+def _build_stub_calls_payload(
+    stub_engine: Any,
+    *,
+    max_calls: int = 200,
+) -> dict[str, Any] | None:
+    """Return a bounded `__stub_calls__` summary payload for EmulationResult."""
+    summary_fn = getattr(stub_engine, "summary_payload", None)
+    if callable(summary_fn):
+        payload = summary_fn(max_calls=max_calls)
+        if isinstance(payload, dict):
+            count = payload.get("count")
+            if count is None:
+                count = payload.get("total_calls", len(payload.get("calls", ())))
+            if count:
+                return payload
+        return None
+
+    calls = getattr(stub_engine, "calls", None)
+    if not calls:
+        return None
+    total = len(calls)
+    return {
+        "count": total,
+        "calls": calls[:max_calls],
+        "truncated": total > max_calls,
+    }
 
 
 def _patch_dirty_sections(
@@ -751,7 +986,7 @@ def emulate_function(
     end_address: int | None = None,
     args: list[Any] | None = None,
     registers: dict[str, int] | None = None,
-    read_memory: dict[str, tuple[int, int]] | None = None,
+    read_memory: Mapping[str, tuple[int | str, int]] | None = None,
     write_memory: dict[int, bytes] | None = None,
     manual_iat_map: dict[int, str] | None = None,
     dump_dirty_sections: bool = False,
@@ -763,6 +998,8 @@ def emulate_function(
     setup_peb: bool = True,
     stop_on_smc: bool = False,
     pre_calls: list[dict[str, Any]] | None = None,
+    hook_returns: dict[int, int] | None = None,
+    hook_skips: dict[int, int] | None = None,
 ) -> EmulationResult:
     """Micro-emulate a function inside an isolated Unicorn CPU context mapped from the real binary."""
     arch = arch_override or metadata.arch
@@ -846,27 +1083,11 @@ def emulate_function(
     smc_oep_entry: dict[str, Any] | None = None
     last_mem_fault: dict[str, Any] | None = None
     fault_entry: dict[str, Any] | None = None
+    norm_hook_returns = {int(k): int(v) for k, v in hook_returns.items()} if hook_returns else None
+    norm_hook_skips = {int(k): int(v) for k, v in hook_skips.items()} if hook_skips else None
+    has_code_hooks = bool(norm_hook_returns or norm_hook_skips)
 
-    def _on_code(emu: Uc, address: int, size: int, _user: Any) -> None:
-        nonlocal total_insn_count, phase_insn_count, stop_reason, smc_oep_entry
-        if smc_oep_entry is not None:
-            return
-        if not in_pre_call and smc_tracker is not None:
-            span = smc_tracker.find_containing(int(address), int(size))
-            if span is not None:
-                stop_reason = "smc_oep_reached"
-                smc_oep_entry = _dump_smc_region(emu, int(address), span)
-                emu.emu_stop()
-                return
-        total_insn_count += 1
-        phase_insn_count += 1
-        if phase_insn_count >= phase_max_instructions:
-            if not in_pre_call:
-                stop_reason = "max_instructions_reached"
-            emu.emu_stop()
-
-    def _on_write(_emu: Uc, _access: int, address: int, size: int, _value: int, _user: Any) -> None:
-        # Ignore high-frequency stack frames; capture coalesced heap/.data/.bss writes.
+    def _record_non_stack_write(address: int, size: int) -> None:
         if stack_base <= address < stack_base + STACK_SIZE:
             return
         addr_i = int(address)
@@ -874,6 +1095,40 @@ def emulate_function(
         write_tracker.record(addr_i, size_i)
         if smc_tracker is not None and smc_tracker is not write_tracker and not in_pre_call:
             smc_tracker.record(addr_i, size_i)
+
+    _attach_stub_write_tracker(stub_engine, _record_non_stack_write)
+
+    def _on_code(emu: Uc, address: int, size: int, _user: Any) -> None:
+        nonlocal total_insn_count, phase_insn_count, stop_reason, smc_oep_entry
+        if smc_oep_entry is not None:
+            return
+        addr = int(address)
+        if not in_pre_call and smc_tracker is not None:
+            span = smc_tracker.find_containing(addr, int(size))
+            if span is not None:
+                stop_reason = "smc_oep_reached"
+                smc_oep_entry = _dump_smc_region(emu, addr, span)
+                emu.emu_stop()
+                return
+        total_insn_count += 1
+        phase_insn_count += 1
+        if has_code_hooks and (
+            _apply_code_hook_override(emu, arch, addr, norm_hook_returns, norm_hook_skips)
+            is not None
+        ):
+            if phase_insn_count >= phase_max_instructions:
+                if not in_pre_call:
+                    stop_reason = "max_instructions_reached"
+                emu.emu_stop()
+            return
+        if phase_insn_count >= phase_max_instructions:
+            if not in_pre_call:
+                stop_reason = "max_instructions_reached"
+            emu.emu_stop()
+
+    def _on_write(_emu: Uc, _access: int, address: int, size: int, _value: int, _user: Any) -> None:
+        # Ignore high-frequency stack frames; capture coalesced heap/.data/.bss writes.
+        _record_non_stack_write(address, size)
 
     def _on_mem_invalid(
         emu: Uc, access: int, address: int, size: int, _value: int, _user: Any
@@ -993,7 +1248,7 @@ def emulate_function(
     merged_writes = _collect_memory_writes(uc, write_tracker)
 
     # Read requested memory ranges plus any auto-allocated buffer arguments (e.g. buf:64).
-    mem_reads = _read_requested_memory(uc, read_memory)
+    mem_reads = _read_requested_memory(uc, read_memory, reg_snap)
 
     for label, ptr in allocated_ptrs.items():
         if label not in mem_reads:
@@ -1016,11 +1271,9 @@ def emulate_function(
                 "hex": stdout_bytes.hex(),
                 "ascii": stdout_bytes.decode("utf-8", errors="replace"),
             }
-        if stub_engine.calls:
-            mem_reads["__stub_calls__"] = {
-                "count": len(stub_engine.calls),
-                "calls": stub_engine.calls[:128],
-            }
+        stub_calls_payload = _build_stub_calls_payload(stub_engine, max_calls=200)
+        if stub_calls_payload is not None:
+            mem_reads["__stub_calls__"] = stub_calls_payload
 
     if smc_oep_entry is not None:
         mem_reads["__smc_oep__"] = smc_oep_entry
@@ -1036,11 +1289,12 @@ def emulate_function(
             and smc_oep_entry is not None
         ):
             effective_oep = int(smc_oep_entry["oep_address"])
+        dirty_intervals = write_tracker.intervals
         patched_bytes, dirty_written, modified_sections = _patch_dirty_sections(
             uc,
             sample_path.read_bytes(),
             metadata,
-            write_tracker.intervals,
+            dirty_intervals,
             new_oep=effective_oep,
         )
         dirty_entry: dict[str, Any] = {
@@ -1050,6 +1304,16 @@ def emulate_function(
         }
         if effective_oep is not None:
             dirty_entry["oep_address"] = effective_oep
+        if stub_engine is not None:
+            recovered_iat, recovered_iat_count = _scan_recovered_iat(
+                uc,
+                metadata,
+                dirty_intervals,
+                stub_engine,
+                is_64=is_64,
+            )
+            dirty_entry["recovered_iat"] = recovered_iat
+            dirty_entry["recovered_iat_count"] = recovered_iat_count
         mem_reads["__dirty_image__"] = dirty_entry
 
     return EmulationResult(
@@ -1074,7 +1338,7 @@ def emulate_bytes(
     base_address: int = 0x100000,
     args: list[Any] | None = None,
     registers: dict[str, int] | None = None,
-    read_memory: dict[str, tuple[int, int]] | None = None,
+    read_memory: Mapping[str, tuple[int | str, int]] | None = None,
     write_memory: dict[int, bytes] | None = None,
     max_instructions: int = 10000,
     calling_convention: str | None = None,
@@ -1083,6 +1347,8 @@ def emulate_bytes(
     stub_registers: dict[str, str] | None = None,
     stub_imports: dict[int, str] | None = None,
     stop_on_smc: bool = False,
+    hook_returns: dict[int, int] | None = None,
+    hook_skips: dict[int, int] | None = None,
 ) -> EmulationResult:
     """Micro-emulate standalone raw machine code (shellcode or extracted function bytes)."""
     arch_l = arch.lower()
@@ -1177,27 +1443,44 @@ def emulate_bytes(
     smc_oep_entry: dict[str, Any] | None = None
     last_mem_fault: dict[str, Any] | None = None
     fault_entry: dict[str, Any] | None = None
+    norm_hook_returns = {int(k): int(v) for k, v in hook_returns.items()} if hook_returns else None
+    norm_hook_skips = {int(k): int(v) for k, v in hook_skips.items()} if hook_skips else None
+    has_code_hooks = bool(norm_hook_returns or norm_hook_skips)
+
+    def _record_non_stack_write(address: int, size: int) -> None:
+        if stack_base <= address < stack_base + STACK_SIZE:
+            return
+        write_tracker.record(int(address), int(size))
+
+    _attach_stub_write_tracker(stub_engine, _record_non_stack_write)
 
     def _on_code(emu: Uc, address: int, size: int, _user: Any) -> None:
         nonlocal count, stop_reason, smc_oep_entry
         if smc_oep_entry is not None:
             return
+        addr = int(address)
         if smc_tracker is not None:
-            span = smc_tracker.find_containing(int(address), int(size))
+            span = smc_tracker.find_containing(addr, int(size))
             if span is not None:
                 stop_reason = "smc_oep_reached"
-                smc_oep_entry = _dump_smc_region(emu, int(address), span)
+                smc_oep_entry = _dump_smc_region(emu, addr, span)
                 emu.emu_stop()
                 return
         count += 1
+        if has_code_hooks and (
+            _apply_code_hook_override(emu, arch, addr, norm_hook_returns, norm_hook_skips)
+            is not None
+        ):
+            if count >= max_instructions:
+                stop_reason = "max_instructions_reached"
+                emu.emu_stop()
+            return
         if count >= max_instructions:
             stop_reason = "max_instructions_reached"
             emu.emu_stop()
 
     def _on_write(_emu: Uc, _access: int, address: int, size: int, _value: int, _user: Any) -> None:
-        if stack_base <= address < stack_base + STACK_SIZE:
-            return
-        write_tracker.record(int(address), int(size))
+        _record_non_stack_write(address, size)
 
     def _on_mem_invalid(
         emu: Uc, access: int, address: int, size: int, _value: int, _user: Any
@@ -1235,7 +1518,7 @@ def emulate_bytes(
     end_pc = regs.get("rip") or regs.get("pc") or regs.get("eip") or base_address
     merged_writes = _collect_memory_writes(uc, write_tracker)
 
-    mem_reads = _read_requested_memory(uc, read_memory)
+    mem_reads = _read_requested_memory(uc, read_memory, regs)
 
     for label, ptr in allocated_ptrs.items():
         if label not in mem_reads:
@@ -1258,11 +1541,9 @@ def emulate_bytes(
                 "hex": stdout_bytes.hex(),
                 "ascii": stdout_bytes.decode("utf-8", errors="replace"),
             }
-        if stub_engine.calls:
-            mem_reads["__stub_calls__"] = {
-                "count": len(stub_engine.calls),
-                "calls": stub_engine.calls[:128],
-            }
+        stub_calls_payload = _build_stub_calls_payload(stub_engine, max_calls=200)
+        if stub_calls_payload is not None:
+            mem_reads["__stub_calls__"] = stub_calls_payload
 
     if smc_oep_entry is not None:
         mem_reads["__smc_oep__"] = smc_oep_entry

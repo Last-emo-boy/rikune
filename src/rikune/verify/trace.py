@@ -18,13 +18,14 @@ from capstone import (
 )
 from capstone.x86 import X86_OP_IMM
 from pydantic import BaseModel, Field
-from unicorn import UC_HOOK_CODE, Uc, UcError
+from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_INVALID, Uc, UcError
 from unicorn import arm64_const as _arm64_const
 
 from rikune.core.models import BinaryMetadata
 from rikune.verify.peb import setup_windows_peb
 from rikune.verify.stubs import STUB_CODE_SIZE, STUB_DATA_SIZE, StubEngine
 from rikune.verify.unicorn_emu import (
+    _MEM_ACCESS_NAMES,
     ARM64_REG_MAP,
     HEAP_BASE,
     HEAP_BASE_32,
@@ -37,12 +38,15 @@ from rikune.verify.unicorn_emu import (
     STACK_SIZE,
     X64_REG_MAP,
     X86_REG_MAP,
+    _apply_code_hook_override,
     _apply_write_memory,
     _create_uc,
+    _format_fault_diagnostic,
     _is_x86_family,
     _load_binary_segments,
     _map_range_safe,
     _parse_binary_with_owner,
+    _read_pc,
     _setup_call_frame,
     _snapshot_registers,
 )
@@ -201,6 +205,8 @@ def _run_trace_session(
     max_instructions: int,
     max_events: int,
     stub_registers: dict[str, str] | None = None,
+    hook_returns: dict[int, int] | None = None,
+    hook_skips: dict[int, int] | None = None,
 ) -> EmulationTraceResult:
     stop_addr = end_address if end_address is not None else sentinel
     bp_set = frozenset(int(bp) for bp in (breakpoints or ()))
@@ -245,6 +251,10 @@ def _run_trace_session(
     shadow_stack: list[tuple[int, int]] = []
     pending_ret: tuple[int, int, int] | None = None  # (step, ret_addr, sp_at_ret)
     pending_stub_ret = False
+    last_mem_fault: dict[str, Any] | None = None
+    norm_hook_returns = {int(k): int(v) for k, v in hook_returns.items()} if hook_returns else None
+    norm_hook_skips = {int(k): int(v) for k, v in hook_skips.items()} if hook_skips else None
+    has_code_hooks = bool(norm_hook_returns or norm_hook_skips)
 
     def _record_branch(
         branch: tuple[int, Literal["indirect_branch", "direct_call"], int, str],
@@ -299,6 +309,13 @@ def _run_trace_session(
         if in_pre_call:
             total_insn_count += 1
             phase_insn_count += 1
+            if has_code_hooks and (
+                _apply_code_hook_override(emu, arch, addr, norm_hook_returns, norm_hook_skips)
+                is not None
+            ):
+                if phase_insn_count >= phase_max_instructions:
+                    emu.emu_stop()
+                return
             if phase_insn_count >= phase_max_instructions:
                 emu.emu_stop()
             return
@@ -318,6 +335,19 @@ def _run_trace_session(
 
         total_insn_count += 1
         phase_insn_count += 1
+
+        if has_code_hooks:
+            is_ret_hook = norm_hook_returns is not None and addr in norm_hook_returns
+            if (
+                _apply_code_hook_override(emu, arch, addr, norm_hook_returns, norm_hook_skips)
+                is not None
+            ):
+                if is_ret_hook:
+                    pending_stub_ret = True
+                if phase_insn_count >= phase_max_instructions:
+                    stop_reason = "max_instructions_reached"
+                    emu.emu_stop()
+                return
 
         if (stub_base <= addr < stub_end) or (
             stub_engine is not None and stub_engine.is_stub_address(addr)
@@ -370,7 +400,20 @@ def _run_trace_session(
             elif is_direct_call and trace_direct_calls:
                 pending_branch = (phase_insn_count, "direct_call", addr, mnem)
 
+    def _on_mem_invalid(
+        emu: Uc, access: int, address: int, size: int, _value: int, _user: Any
+    ) -> bool:
+        nonlocal last_mem_fault
+        last_mem_fault = {
+            "access": _MEM_ACCESS_NAMES.get(int(access), f"INVALID({access})"),
+            "fault_address": int(address),
+            "size": int(size),
+            "pc": _read_pc(emu, arch),
+        }
+        return False
+
     uc.hook_add(UC_HOOK_CODE, _on_code)
+    uc.hook_add(UC_HOOK_MEM_INVALID, _on_mem_invalid)
 
     error_msg: str | None = None
     ok = True
@@ -402,12 +445,14 @@ def _run_trace_session(
 
             phase_insn_count = 0
             phase_max_instructions = pre_max
+            last_mem_fault = None
             try:
                 uc.emu_start(pre_addr, pre_stop, count=pre_max)
             except UcError as exc:
                 ok = False
                 stop_reason = "pre_call_error"
-                error_msg = f"pre_call[{idx}] at 0x{pre_addr:x} failed: {exc}"
+                diag_msg, _fault_info = _format_fault_diagnostic(uc, arch, exc, last_mem_fault)
+                error_msg = f"pre_call[{idx}] at 0x{pre_addr:x} failed: {diag_msg}"
                 break
 
             if stub_engine is not None:
@@ -460,12 +505,13 @@ def _run_trace_session(
 
         phase_insn_count = 0
         phase_max_instructions = max_instructions
+        last_mem_fault = None
         try:
             uc.emu_start(start_address, stop_addr, count=max_instructions)
         except UcError as exc:
             ok = False
             stop_reason = "uc_error"
-            error_msg = str(exc)
+            error_msg, _fault_info = _format_fault_diagnostic(uc, arch, exc, last_mem_fault)
 
         if stub_engine is not None:
             if stub_engine.last_error is not None:
@@ -572,6 +618,8 @@ def trace_function(
     arch_override: str | None = None,
     enable_stubs: bool = True,
     setup_peb: bool = True,
+    hook_returns: dict[int, int] | None = None,
+    hook_skips: dict[int, int] | None = None,
 ) -> EmulationTraceResult:
     """Trace breakpoints and indirect/direct branches of a function in a real binary via Unicorn."""
     arch = arch_override or metadata.arch
@@ -622,6 +670,8 @@ def trace_function(
         trace_direct_calls=trace_direct_calls,
         max_instructions=max_instructions,
         max_events=max_events,
+        hook_returns=hook_returns,
+        hook_skips=hook_skips,
     )
 
 
@@ -648,6 +698,8 @@ def trace_bytes(
     stub_registers: dict[str, str] | None = None,
     stub_imports: dict[int, str] | None = None,
     memory_writes: dict[int, bytes] | None = None,
+    hook_returns: dict[int, int] | None = None,
+    hook_skips: dict[int, int] | None = None,
 ) -> EmulationTraceResult:
     """Trace standalone raw machine code (shellcode, VM loop, or extracted function bytes)."""
     arch_l = arch.lower()
@@ -700,4 +752,6 @@ def trace_bytes(
         max_instructions=max_instructions,
         max_events=max_events,
         stub_registers=stub_registers,
+        hook_returns=hook_returns,
+        hook_skips=hook_skips,
     )

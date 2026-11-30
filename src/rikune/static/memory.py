@@ -10,7 +10,19 @@ from pydantic import BaseModel
 
 from rikune.core.models import BinaryMetadata, SectionInfo
 
-MemoryFormat = Literal["hexdump", "hex", "u32", "u64", "ascii", "utf16"]
+MemoryFormat = Literal[
+    "hexdump",
+    "hex",
+    "u32",
+    "u64",
+    "i8",
+    "i16",
+    "i32",
+    "f32",
+    "f64",
+    "ascii",
+    "utf16",
+]
 
 _HEX_RAW_PREVIEW_LIMIT = 4096
 
@@ -87,6 +99,24 @@ def _format_memory(
         prefix = ">" if endianness == "big" else "<"
         count = len(buf) // 8
         return list(struct.unpack(f"{prefix}{count}Q", buf[: count * 8]))
+    if fmt == "i8":
+        return list(struct.unpack(f"{len(buf)}b", buf))
+    if fmt == "i16":
+        prefix = ">" if endianness == "big" else "<"
+        count = len(buf) // 2
+        return list(struct.unpack(f"{prefix}{count}h", buf[: count * 2]))
+    if fmt == "i32":
+        prefix = ">" if endianness == "big" else "<"
+        count = len(buf) // 4
+        return list(struct.unpack(f"{prefix}{count}i", buf[: count * 4]))
+    if fmt == "f32":
+        prefix = ">" if endianness == "big" else "<"
+        count = len(buf) // 4
+        return list(struct.unpack(f"{prefix}{count}f", buf[: count * 4]))
+    if fmt == "f64":
+        prefix = ">" if endianness == "big" else "<"
+        count = len(buf) // 8
+        return list(struct.unpack(f"{prefix}{count}d", buf[: count * 8]))
     if fmt == "ascii":
         return _format_ascii(buf)
     if fmt == "utf16":
@@ -102,7 +132,7 @@ def read_sample_memory(
     file_offset: int | None = None,
     length: int = 256,
     fmt: MemoryFormat = "hexdump",
-    max_bytes: int = 65536,
+    max_bytes: int = 262144,
 ) -> MemoryReadResult:
     """Read bytes from a sample by virtual address (including .bss zero-fill) or file offset."""
     if length <= 0:
@@ -187,6 +217,10 @@ def read_sample_memory(
         fmt=fmt,
         endianness=metadata.endianness,
     )
+    if len(buf) > _HEX_RAW_PREVIEW_LIMIT:
+        notes.append(
+            f"hex_raw is a {_HEX_RAW_PREVIEW_LIMIT}-byte preview of {len(buf)} bytes"
+        )
     return MemoryReadResult(
         address=effective_address,
         file_offset=resolved_file_offset,

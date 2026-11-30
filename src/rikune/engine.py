@@ -39,7 +39,7 @@ from rikune.graph.export import export_annotations as build_annotation_export
 from rikune.graph.overlay import apply_overlay_to_decompile, apply_overlay_to_functions
 from rikune.graph.slicer import rank_functions, slice_call_graph
 from rikune.static.disasm import disassemble_sample
-from rikune.static.formats import parse_binary_metadata
+from rikune.static.formats import extract_pe64_pdata, parse_binary_metadata
 from rikune.static.heuristics import build_static_triage
 from rikune.static.lang_symbols import (
     LanguageMetadata,
@@ -358,7 +358,7 @@ class RikuneEngine:
         *,
         address: int | None = None,
         file_offset: int | None = None,
-        byte_length: int = 256,
+        byte_length: int | None = None,
         max_instructions: int = 64,
         arch_override: str | None = None,
     ) -> list[DisasmInstruction]:
@@ -461,9 +461,10 @@ class RikuneEngine:
                     )
             fns = updated_fns
 
-        if include_pdata:
+        if include_pdata and meta.file_format == "pe":
             known_addrs = {f.address for f in fns}
-            for entry in meta.extra.get("pdata_functions", []):
+            pdata_entries = meta.extra.get("pdata_functions") or extract_pe64_pdata(path, meta)
+            for entry in pdata_entries:
                 p_addr = int(entry.get("address", 0))
                 if p_addr and p_addr not in known_addrs:
                     known_addrs.add(p_addr)
@@ -666,7 +667,11 @@ class RikuneEngine:
         sample = self.workspace.resolve(sample_id_or_path)
         anns = self.store.list_annotations(sample.sha256)
         lineage = self.sample_lineage(sample.sha256) if include_lineage else None
-        triage = self.static_triage(sample.sha256) if (include_triage and fmt == "markdown") else None
+        triage = (
+            self.static_triage(sample.sha256)
+            if (include_triage and fmt in ("markdown", "json"))
+            else None
+        )
         return build_annotation_export(fmt, sample, anns, lineage=lineage, triage=triage)
 
     def unpack(self, sample_id_or_path: str, *, upx_bin: str | None = None) -> UnpackResult:
@@ -733,11 +738,13 @@ class RikuneEngine:
         end_address: int | None = None,
         args: list[Any] | None = None,
         registers: dict[str, int] | None = None,
-        read_memory: dict[str, tuple[int, int]] | None = None,
+        read_memory: dict[str, tuple[int | str, int]] | None = None,
         write_memory: dict[int, bytes] | None = None,
         manual_iat_map: dict[int, str] | None = None,
         auto_bind_imp_annotations: bool = True,
         pre_calls: list[dict[str, Any]] | None = None,
+        hook_returns: dict[int, int] | None = None,
+        hook_skips: dict[int, int] | None = None,
         max_instructions: int = 10000,
         calling_convention: str | None = None,
         enable_stubs: bool = True,
@@ -811,6 +818,8 @@ class RikuneEngine:
             write_memory=write_memory,
             manual_iat_map=merged_iat or None,
             pre_calls=resolved_pre_calls,
+            hook_returns=hook_returns,
+            hook_skips=hook_skips,
             max_instructions=max_instructions,
             calling_convention=calling_convention,
             enable_stubs=enable_stubs,
@@ -858,6 +867,24 @@ class RikuneEngine:
                 )
                 # Strip huge image hex from JSON response once persisted as derived sample!
                 dirty_info.pop("hex", None)
+                recovered_iat = dirty_info.get("recovered_iat", {})
+                iat_annotations_written = 0
+                if isinstance(recovered_iat, dict):
+                    for slot_hex, raw_sym in recovered_iat.items():
+                        slot_va = parse_address(str(slot_hex))
+                        if slot_va is None:
+                            continue
+                        sym_short = str(raw_sym).split("!")[-1].strip()
+                        if sym_short:
+                            self.annotate(
+                                child.sha256,
+                                address=slot_va,
+                                kind="rename",
+                                value=f"imp_{sym_short}",
+                                verified=True,
+                                source="unicorn_unpack",
+                            )
+                            iat_annotations_written += 1
                 result.memory_reads["__derived_sample__"] = {
                     "sha256": child.sha256,
                     "filename": child.filename,
@@ -865,6 +892,7 @@ class RikuneEngine:
                     "file_format": child.file_format,
                     "dirty_bytes_written": dirty_info.get("dirty_bytes_written", 0),
                     "sections_modified": dirty_info.get("sections_modified", []),
+                    "iat_annotations_written": iat_annotations_written,
                 }
         elif derive_filename and result.ok:
             effective_label = derive_memory_label
@@ -901,6 +929,8 @@ class RikuneEngine:
         registers: dict[str, int] | None = None,
         write_memory: dict[int, bytes] | None = None,
         pre_calls: list[dict[str, Any]] | None = None,
+        hook_returns: dict[int, int] | None = None,
+        hook_skips: dict[int, int] | None = None,
         breakpoints: list[int] | None = None,
         watch_regs: list[str] | None = None,
         watch_mem: dict[str, tuple[int, int]] | None = None,
@@ -964,6 +994,8 @@ class RikuneEngine:
             registers=registers,
             write_memory=write_memory,
             pre_calls=resolved_pre_calls,
+            hook_returns=hook_returns,
+            hook_skips=hook_skips,
             breakpoints=breakpoints,
             watch_regs=watch_regs,
             watch_mem=watch_mem,

@@ -297,10 +297,10 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
         sample: str,
         address: str | None = None,
         file_offset: int | None = None,
-        byte_length: int = 256,
+        byte_length: int | None = None,
         max_instructions: int = 64,
     ) -> dict[str, Any]:
-        """Fast Capstone disassembly at a virtual address, file offset, or binary entrypoint."""
+        """Fast Capstone disassembly at a virtual address, file offset, or binary entrypoint (auto-sizes byte window from max_instructions when omitted)."""
         resolved = eng.workspace.resolve(sample)
         addr_int = _parse_int_addr(address) if address is not None else None
         insns = [
@@ -502,7 +502,10 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
         registers: dict[str, int] | None = None,
         read_memory: dict[str, list[Any]] | None = None,
         write_memory: dict[str, str] | None = None,
+        manual_iat_map: dict[str, str] | None = None,
         pre_calls: list[dict[str, Any]] | None = None,
+        hook_returns: dict[str, int] | None = None,
+        hook_skips: dict[str, str] | None = None,
         max_instructions: int = 10000,
         calling_convention: str | None = None,
         enable_stubs: bool = True,
@@ -512,22 +515,33 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
         derive_memory_label: str | None = None,
         derive_write_index: int | None = None,
         derive_dirty_image_filename: str | None = None,
+        set_oep: str | None = None,
     ) -> dict[str, Any]:
-        """Micro-emulate a function inside Unicorn (with libc/WinAPI stubs, synthetic PEB with real ntdll/kernel32 export tables, write_memory seeding, pre_calls chaining, dirty-image PE dump, and stop_on_smc OEP trap)."""
+        """Micro-emulate a function inside Unicorn (Ring-3 Win64 GDT, TLS, KUSER_SHARED_DATA, synthetic ntdll/kernel32/bcrypt exports, non-invasive hook_returns/hook_skips, @reg read_memory, auto-IAT recovery on dirty-image dump, and stop_on_smc OEP trap)."""
         end_int = _parse_int_addr(end_address) if end_address is not None else None
-        parsed_read_mem: dict[str, tuple[int, int]] | None = None
+        oep_int = _parse_int_addr(set_oep) if set_oep is not None else None
+        parsed_read_mem: dict[str, tuple[int | str, int]] | None = None
         if read_memory:
             parsed_read_mem = {}
             for label, spec in read_memory.items():
                 if not isinstance(spec, list) or len(spec) != 2:
-                    raise ValueError(f"read_memory[{label!r}] must be [address, length]")
-                parsed_read_mem[label] = (_parse_int_addr(spec[0]), int(spec[1]))
+                    raise ValueError(f"read_memory[{label!r}] must be [address_or_@reg, length]")
+                raw_addr = spec[0]
+                addr_spec: int | str = (
+                    raw_addr if isinstance(raw_addr, str) and raw_addr.startswith("@") else _parse_int_addr(raw_addr)
+                )
+                parsed_read_mem[label] = (addr_spec, int(spec[1]))
         parsed_write_mem: dict[int, bytes] | None = None
         if write_memory:
             parsed_write_mem = {
                 _parse_int_addr(addr_s): bytes.fromhex(hex_s.replace(" ", ""))
                 for addr_s, hex_s in write_memory.items()
             }
+        parsed_iat = {_parse_int_addr(k): v for k, v in manual_iat_map.items()} if manual_iat_map else None
+        parsed_hret = {_parse_int_addr(k): int(v) for k, v in hook_returns.items()} if hook_returns else None
+        parsed_hskip = (
+            {_parse_int_addr(k): _parse_int_addr(v) for k, v in hook_skips.items()} if hook_skips else None
+        )
         res = eng.emulate(
             sample,
             target,
@@ -536,7 +550,10 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
             registers=registers,
             read_memory=parsed_read_mem,
             write_memory=parsed_write_mem,
+            manual_iat_map=parsed_iat,
             pre_calls=pre_calls,
+            hook_returns=parsed_hret,
+            hook_skips=parsed_hskip,
             max_instructions=max_instructions,
             calling_convention=calling_convention,
             enable_stubs=enable_stubs,
@@ -546,6 +563,7 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
             derive_memory_label=derive_memory_label,
             derive_write_index=derive_write_index,
             derive_dirty_image_filename=derive_dirty_image_filename,
+            set_oep=oep_int,
         )
         return res.model_dump()
 

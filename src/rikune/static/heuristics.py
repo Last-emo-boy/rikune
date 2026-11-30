@@ -96,6 +96,22 @@ IMPORT_CATEGORIES: dict[str, tuple[str, ...]] = {
 }
 
 
+_COMMON_READABLE_PUNCT = frozenset(" ._-/:,'\"")
+
+
+def _is_readable_string(value: str) -> bool:
+    """Return True when a string looks readable rather than random symbol garbage."""
+    sample = value.split("... [truncated ", 1)[0]
+    if not sample:
+        return False
+    total = len(sample)
+    alnum = sum(1 for c in sample if c.isalnum())
+    if alnum == 0 or (alnum / total) < 0.4:
+        return False
+    readable = sum(1 for c in sample if c.isalnum() or c in _COMMON_READABLE_PUNCT)
+    return (readable / total) >= 0.6
+
+
 def shannon_entropy(data: bytes) -> float:
     if not data:
         return 0.0
@@ -219,6 +235,20 @@ def build_static_triage(
             )
         )
 
+    tls_callbacks = metadata.extra.get("tls_callbacks")
+    if isinstance(tls_callbacks, list) and tls_callbacks:
+        cb_hex = [hex(int(cb)) for cb in tls_callbacks]
+        findings.append(
+            HeuristicFinding(
+                kind="tls_callbacks",
+                severity="medium",
+                summary=(
+                    f"Detected {len(tls_callbacks)} PE TLS callback(s) executing before the main entry point."
+                ),
+                evidence={"callbacks": cb_hex},
+            )
+        )
+
     crypto_hits = scan_crypto_bytes(raw, metadata=metadata, max_hits=64)
     metadata.extra["crypto_constants"] = [h.model_dump() for h in crypto_hits]
     if crypto_hits:
@@ -334,7 +364,7 @@ def build_static_triage(
         metadata=metadata,
         min_length=5,
         exclude_executable=True,
-        limit=30,
+        limit=200,
         max_string_length=200,
     )
     if not hits:
@@ -342,10 +372,12 @@ def build_static_triage(
             path,
             metadata=metadata,
             min_length=5,
-            limit=30,
+            limit=200,
             max_string_length=200,
         )
-    top_strings = [h.value for h in hits]
+    raw_strings = [h.value for h in hits]
+    readable_strings = [s for s in raw_strings if _is_readable_string(s)]
+    top_strings = (readable_strings if readable_strings else raw_strings)[:30]
 
     return StaticTriageReport(
         sample=sample,

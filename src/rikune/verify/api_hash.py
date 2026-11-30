@@ -64,6 +64,34 @@ def _load_common_api_names() -> tuple[str, ...]:
 # Deduplicated canonical API name tuple preserving priority order.
 COMMON_API_NAMES: tuple[str, ...] = _load_common_api_names()
 
+# Common Windows DLL module names for PEB BaseDllName hashing (ASCII and UTF-16LE).
+COMMON_MODULE_NAMES: tuple[str, ...] = (
+    "kernel32.dll",
+    "ntdll.dll",
+    "user32.dll",
+    "advapi32.dll",
+    "bcrypt.dll",
+    "ws2_32.dll",
+    "wininet.dll",
+    "winhttp.dll",
+    "crypt32.dll",
+    "shell32.dll",
+    "ole32.dll",
+    "urlmon.dll",
+    "msvcrt.dll",
+    "ucrtbase.dll",
+    "shlwapi.dll",
+    "gdi32.dll",
+    "psapi.dll",
+    "dbghelp.dll",
+    "secur32.dll",
+    "iphlpapi.dll",
+)
+
+_DEFAULT_LOOKUP_NAMES: tuple[str, ...] = tuple(
+    dict.fromkeys((*COMMON_API_NAMES, *COMMON_MODULE_NAMES))
+)
+
 # ---------------------------------------------------------------------------
 # 32-bit API Hash Algorithms
 # ---------------------------------------------------------------------------
@@ -124,6 +152,41 @@ def _hash_crc32(name: str, seed: int | None = None) -> int:
     return zlib.crc32(name.encode("utf-8"), seed & 0xFFFFFFFF) & 0xFFFFFFFF
 
 
+def _hash_ror13_utf16le(name: str, seed: int | None = None) -> int:
+    h = (0 if seed is None else seed) & 0xFFFFFFFF
+    for b in name.encode("utf-16le"):
+        h = (_ror32(h, 13) + b) & 0xFFFFFFFF
+    return h
+
+
+def _hash_ror13_utf16le_ci(name: str, seed: int | None = None) -> int:
+    h = (0 if seed is None else seed) & 0xFFFFFFFF
+    for b in name.upper().encode("utf-16le"):
+        h = (_ror32(h, 13) + b) & 0xFFFFFFFF
+    return h
+
+
+def _hash_ror13_utf16le_ci_nul(name: str, seed: int | None = None) -> int:
+    h = (0 if seed is None else seed) & 0xFFFFFFFF
+    for b in name.upper().encode("utf-16le") + b"\x00\x00":
+        h = (_ror32(h, 13) + b) & 0xFFFFFFFF
+    return h
+
+
+def _hash_djb2_utf16le(name: str, seed: int | None = None) -> int:
+    h = (5381 if seed is None else seed) & 0xFFFFFFFF
+    for b in name.encode("utf-16le"):
+        h = ((h << 5) + h + b) & 0xFFFFFFFF
+    return h
+
+
+def _hash_fnv1a_32_utf16le(name: str, seed: int | None = None) -> int:
+    h = (0x811C9DC5 if seed is None else seed) & 0xFFFFFFFF
+    for b in name.encode("utf-16le"):
+        h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+    return h
+
+
 HASH_ALGORITHMS: dict[str, HashFunc] = {
     "ror13": _hash_ror13,
     "ror13_ascii_ci": _hash_ror13_ascii_ci,
@@ -132,6 +195,11 @@ HASH_ALGORITHMS: dict[str, HashFunc] = {
     "sdbm": _hash_sdbm,
     "fnv1a_32": _hash_fnv1a_32,
     "crc32": _hash_crc32,
+    "ror13_utf16le": _hash_ror13_utf16le,
+    "ror13_utf16le_ci": _hash_ror13_utf16le_ci,
+    "ror13_utf16le_ci_nul": _hash_ror13_utf16le_ci_nul,
+    "djb2_utf16le": _hash_djb2_utf16le,
+    "fnv1a_32_utf16le": _hash_fnv1a_32_utf16le,
 }
 
 
@@ -188,7 +256,7 @@ def compute_api_hash(name: str, algorithm: str, *, seed: int | None = None) -> i
 def _default_hash_table(algorithm: str) -> dict[int, list[str]]:
     fn = HASH_ALGORITHMS[algorithm]
     table: dict[int, list[str]] = {}
-    for name in COMMON_API_NAMES:
+    for name in _DEFAULT_LOOKUP_NAMES:
         hv = fn(name, None) & 0xFFFFFFFF
         table.setdefault(hv, []).append(name)
     return table
@@ -201,7 +269,7 @@ def lookup_api_hashes(
     extra_names: list[str] | None = None,
     seed: int | None = None,
 ) -> list[ApiHashMatch]:
-    """Resolve 32-bit API hashes against built-in algorithms and ``COMMON_API_NAMES``."""
+    """Resolve 32-bit API and DLL module hashes against built-in algorithms and dictionaries."""
     selected_algos = _validate_algorithms(algorithms)
     if not hashes or not selected_algos:
         return []
@@ -210,7 +278,7 @@ def lookup_api_hashes(
     target_set = set(ordered_targets)
     extra_unique: list[str] = []
     if extra_names:
-        base_set = set(COMMON_API_NAMES)
+        base_set = set(_DEFAULT_LOOKUP_NAMES)
         extra_unique = list(dict.fromkeys(n for n in extra_names if n and n not in base_set))
 
     # Map hash_value -> list of (api_name, algorithm) preserving query order.
@@ -228,7 +296,7 @@ def lookup_api_hashes(
                 if hv in target_set:
                     hits_by_hash[hv].append((api_name, algo))
         else:
-            all_names = list(COMMON_API_NAMES) + extra_unique
+            all_names = list(_DEFAULT_LOOKUP_NAMES) + extra_unique
             for api_name in all_names:
                 hv = fn(api_name, seed) & 0xFFFFFFFF
                 if hv in target_set:
@@ -599,7 +667,11 @@ def resolve_custom_hash_with_unicorn(
 
     ordered_targets = list(dict.fromkeys(h & 0xFFFFFFFF for h in target_hashes))
     target_set = set(ordered_targets)
-    names = list(dict.fromkeys(candidate_names)) if candidate_names is not None else list(COMMON_API_NAMES)
+    names = (
+        list(dict.fromkeys(candidate_names))
+        if candidate_names is not None
+        else list(_DEFAULT_LOOKUP_NAMES)
+    )
     algo_label = f"custom@0x{hash_function_address:x}"
 
     hits_by_hash: dict[int, list[str]] = {h: [] for h in ordered_targets}
@@ -725,9 +797,9 @@ def resolve_sample_api_hashes(
         algorithms_checked.append(algo_label)
         unresolved = [h for h in ordered_hashes if h not in statically_resolved]
         if unresolved:
-            candidates = list(COMMON_API_NAMES)
+            candidates = list(_DEFAULT_LOOKUP_NAMES)
             if extra_names:
-                base_set = set(COMMON_API_NAMES)
+                base_set = set(_DEFAULT_LOOKUP_NAMES)
                 candidates.extend(n for n in dict.fromkeys(extra_names) if n and n not in base_set)
             dynamic_hits = resolve_custom_hash_with_unicorn(
                 sample_path,

@@ -41,6 +41,9 @@ from rikune.core.models import (
 )
 
 _BRANCH_GROUPS = frozenset({CS_GRP_JUMP, CS_GRP_CALL, CS_GRP_BRANCH_RELATIVE})
+_FIXED_WIDTH_ARCHES = frozenset({"arm64", "aarch64", "arm", "mips", "riscv32", "riscv64"})
+_MAX_AUTO_DISASM_BYTES = 65536
+_X86_MAX_INSN_BYTES = 15
 _STRING_PREVIEW_MIN_LEN = 4
 _STRING_PREVIEW_MAX_LEN = 64
 
@@ -246,6 +249,23 @@ def _build_target_comment(
     return None
 
 
+def _is_truncated_tail(cs: Cs, tail: bytes, address: int) -> bool:
+    """Return True if tail is an incomplete instruction cut off by the end of a decode window."""
+    if not tail:
+        return False
+    if cs.arch in (CS_ARCH_ARM64, CS_ARCH_ARM, CS_ARCH_MIPS, CS_ARCH_RISCV):
+        return len(tail) < 4
+    if cs.arch == CS_ARCH_X86:
+        if len(tail) >= _X86_MAX_INSN_BYTES:
+            return False
+        pad_len = _X86_MAX_INSN_BYTES - len(tail)
+        for fill in (b"\x00", b"\x90"):
+            probe = next(cs.disasm(tail + fill * pad_len, address, count=1), None)
+            if probe is not None and int(probe.size) > len(tail):
+                return True
+    return False
+
+
 def disassemble_bytes(
     code: bytes,
     *,
@@ -312,6 +332,8 @@ def disassemble_bytes(
             break
         if not resync_on_invalid:
             break
+        if _is_truncated_tail(cs, code[offset:], base_address + offset):
+            break
 
         b = code[offset]
         adrp_pages.clear()
@@ -346,7 +368,7 @@ def disassemble_sample(
     *,
     address: int | None = None,
     file_offset: int | None = None,
-    byte_length: int = 256,
+    byte_length: int | None = None,
     max_instructions: int = 64,
     arch_override: str | None = None,
     annotations: list[AnnotationRecord] | None = None,
@@ -369,10 +391,20 @@ def disassemble_sample(
     if raw_off < 0 or raw_off >= len(data):
         raise ValueError(f"Offset 0x{raw_off:x} is outside sample bounds ({len(data)} bytes)")
 
-    chunk = data[raw_off : raw_off + max(1, byte_length)]
+    effective_arch = arch_override or metadata.arch
+    if byte_length is None:
+        bytes_per_insn = 4 if effective_arch.strip().lower() in _FIXED_WIDTH_ARCHES else _X86_MAX_INSN_BYTES
+        effective_byte_length = min(
+            max(1, max_instructions) * bytes_per_insn + 16,
+            _MAX_AUTO_DISASM_BYTES,
+        )
+    else:
+        effective_byte_length = max(1, byte_length)
+
+    chunk = data[raw_off : raw_off + effective_byte_length]
     return disassemble_bytes(
         chunk,
-        arch=arch_override or metadata.arch,
+        arch=effective_arch,
         bits=metadata.bits or 64,
         endianness=metadata.endianness,
         base_address=base_addr,

@@ -6,7 +6,7 @@ from rikune.static.crypto_scan import (
     scan_crypto_constants,
 )
 from rikune.static.disasm import disassemble_bytes, disassemble_sample
-from rikune.static.formats import parse_binary_metadata
+from rikune.static.formats import extract_pe64_pdata, parse_binary_metadata
 from rikune.static.heuristics import build_static_triage, shannon_entropy
 from rikune.static.lang_symbols import (
     LanguageMetadata,
@@ -73,6 +73,7 @@ __all__ = [
     "enrich_functions_with_lang_symbols",
     "extract_emulation_payload",
     "extract_language_metadata",
+    "extract_pe64_pdata",
     "extract_strings",
     "find_data_xrefs",
     "inspect_managed_binary",
