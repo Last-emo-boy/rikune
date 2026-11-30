@@ -16,7 +16,26 @@ from rikune.static.lang_symbols import (
     extract_language_metadata,
     parse_go_pclntab,
 )
+from rikune.static.managed import (
+    ApkMetadata,
+    DexMetadata,
+    DotNetMetadata,
+    inspect_managed_binary,
+    parse_apk_bytes,
+    parse_dex_bytes,
+    parse_dotnet_bytes,
+)
 from rikune.static.memory import MemoryReadResult, read_sample_memory
+from rikune.static.patcher import AppliedPatch, PatchOp, PatchResult, apply_binary_patches
+from rikune.static.pattern import (
+    BytePatternHit,
+    CarvedPayload,
+    CarveResult,
+    DataXrefHit,
+    carve_embedded_payloads,
+    find_data_xrefs,
+    search_bytes_pattern,
+)
 from rikune.static.strings import extract_strings
 from rikune.static.unpacker import (
     UnpackResult,
@@ -28,12 +47,24 @@ from rikune.static.unpacker import (
 from rikune.static.yara_scanner import scan_yara
 
 __all__ = [
+    "ApkMetadata",
+    "AppliedPatch",
+    "BytePatternHit",
+    "CarveResult",
+    "CarvedPayload",
     "CryptoConstantHit",
+    "DataXrefHit",
+    "DexMetadata",
+    "DotNetMetadata",
     "LanguageMetadata",
     "MemoryReadResult",
+    "PatchOp",
+    "PatchResult",
     "RecoveredSymbol",
     "UnpackResult",
+    "apply_binary_patches",
     "build_static_triage",
+    "carve_embedded_payloads",
     "demangle_symbol",
     "detect_packer",
     "disassemble_bytes",
@@ -42,13 +73,19 @@ __all__ = [
     "extract_emulation_payload",
     "extract_language_metadata",
     "extract_strings",
+    "find_data_xrefs",
+    "inspect_managed_binary",
     "is_upx_available",
+    "parse_apk_bytes",
     "parse_binary_metadata",
+    "parse_dex_bytes",
+    "parse_dotnet_bytes",
     "parse_go_pclntab",
     "read_sample_memory",
     "scan_crypto_bytes",
     "scan_crypto_constants",
     "scan_yara",
+    "search_bytes_pattern",
     "shannon_entropy",
     "unpack_sample",
 ]

@@ -51,6 +51,10 @@ async def test_mcp_server_tool_surface_and_calls(
         "static_triage",
         "strings_search",
         "memory_read",
+        "bytes_search",
+        "data_xrefs",
+        "carve_payloads",
+        "binary_patch",
         "yara_scan",
         "disassemble_bytes",
         "functions_list",
@@ -63,6 +67,7 @@ async def test_mcp_server_tool_surface_and_calls(
         "export_annotations",
         "unpack_sample",
         "emulate_function",
+        "emulate_trace",
         "emulate_batch_decrypt",
         "resolve_api_hashes",
         "solve_symbolic",
@@ -72,7 +77,7 @@ async def test_mcp_server_tool_surface_and_calls(
         "tool_search",
     }
     assert expected == tool_names
-    assert len(tool_names) == 27
+    assert len(tool_names) == 32
 
     # Invoke tool_search + sample_open + memory_read + static_triage + resolve_api_hashes
     search_res = await server.call_tool("tool_search", {"query": "hexdump u64 table"})

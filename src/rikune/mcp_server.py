@@ -14,6 +14,7 @@ from rikune.config import RikuneConfig
 from rikune.engine import RikuneEngine
 from rikune.graph.export import ExportFormat
 from rikune.static.memory import MemoryFormat
+from rikune.static.patcher import PatchOp
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=False)
 MUTATING = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False)
@@ -38,6 +39,10 @@ _TOOL_CATALOG: tuple[dict[str, Any], ...] = (
     {"name": "static_triage", "category": "static", "tags": ["triage", "entropy", "imports", "crypto", "go", "rust", "pdata"], "summary": "Run fast static triage: format, hardening, entropy, suspicious imports, crypto constants, Go/Rust metadata."},
     {"name": "strings_search", "category": "static", "tags": ["strings", "ascii", "utf16", "rdata", "section"], "summary": "Extract and filter ASCII/UTF-16LE strings by query, regex, section, or non-executable sections."},
     {"name": "memory_read", "category": "static", "tags": ["memory", "hexdump", "bytes", "u32", "u64", "table", "bss", "rodata"], "summary": "Read static binary data by virtual address or offset as hexdump, hex, u32, u64, ascii, or utf16."},
+    {"name": "bytes_search", "category": "static", "tags": ["bytes", "pattern", "hex", "wildcard", "signature"], "summary": "Search binary bytes using IDA/YARA-style hex patterns with ?? wildcards."},
+    {"name": "data_xrefs", "category": "static", "tags": ["xref", "data", "table", "constant", "reference"], "summary": "Find code instructions referencing a static data address or table range."},
+    {"name": "carve_payloads", "category": "static", "tags": ["carve", "binwalk", "embedded", "pe", "elf", "zip", "gzip", "zstd"], "summary": "Scan for and optionally carve embedded payloads into derived child samples."},
+    {"name": "binary_patch", "category": "static", "tags": ["patch", "nop", "invert_branch", "bypass", "crackme"], "summary": "Apply non-destructive patches (bytes, arch-aware nop, invert_branch) into a derived child sample."},
     {"name": "yara_scan", "category": "static", "tags": ["yara", "signatures", "rules", "malware"], "summary": "Scan a sample with YARA-X using built-in or inline rules."},
     {"name": "disassemble_bytes", "category": "static", "tags": ["disasm", "capstone", "assembly", "rip"], "summary": "Disassemble at VA/offset with automatic RIP-relative/ADRP target resolution and symbol/string comments."},
     {"name": "functions_list", "category": "graph", "tags": ["functions", "rank", "pdata", "demangle", "gopclntab"], "summary": "List ranked functions merging backend + PE64 .pdata functions, Go/Rust demangling, and live renames."},
@@ -49,6 +54,7 @@ _TOOL_CATALOG: tuple[dict[str, Any], ...] = (
     {"name": "annotate_symbol", "category": "graph", "tags": ["rename", "comment", "type", "struct", "tag", "overlay"], "summary": "Persist rename, comment, decoded_value, tag, or C prototype/struct type for live overlay."},
     {"name": "export_annotations", "category": "graph", "tags": ["export", "ida", "ghidra", "rizin", "markdown", "bridge"], "summary": "Export verified findings to IDA/Ghidra/Rizin/Markdown or push directly to a live IDE bridge."},
     {"name": "emulate_function", "category": "verify", "tags": ["unicorn", "emulate", "peb", "stubs", "smc", "oep", "pre_calls"], "summary": "Micro-emulate a function in Unicorn with WinAPI/libc stubs, PEB, pre_calls chaining, and SMC/OEP trap."},
+    {"name": "emulate_trace", "category": "verify", "tags": ["trace", "breakpoint", "vm", "dispatch", "indirect", "unicorn"], "summary": "Trace Unicorn breakpoints (registers & memory) and dynamic indirect call/jump VM dispatch targets."},
     {"name": "emulate_batch_decrypt", "category": "verify", "tags": ["decrypt", "batch", "strings", "callsite", "unicorn"], "summary": "Recover call-site arguments and batch-emulate all invocations of a decryptor function."},
     {"name": "resolve_api_hashes", "category": "verify", "tags": ["hash", "ror13", "djb2", "fnv1a", "api", "obfuscation"], "summary": "Resolve hidden 32-bit API hashes statically or dynamically via Unicorn custom-hash emulation."},
     {"name": "solve_symbolic", "category": "verify", "tags": ["angr", "symbolic", "path", "crackme"], "summary": "Solve execution paths with angr and cross-verify candidate inputs in Unicorn."},
@@ -189,6 +195,82 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
             kind="memory_read",
             title=f"Memory read @ {address or file_offset}",
         )
+
+    @server.tool(name="bytes_search", annotations=READ_ONLY)
+    def bytes_search_tool(
+        sample: str,
+        pattern: str,
+        section: str | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Search binary bytes using IDA/YARA-style hex patterns with optional ?? wildcards (e.g. '48 8b 05 ?? ?? ?? ??')."""
+        resolved = eng.workspace.resolve(sample)
+        hits = [h.model_dump() for h in eng.search_bytes(resolved.sha256, pattern, section=section, limit=limit)]
+        return eng.guard.bound_payload(
+            {"sample_sha256": resolved.sha256, "pattern": pattern, "count": len(hits), "hits": hits},
+            sample_sha256=resolved.sha256,
+            kind="bytes_search",
+            title=f"Byte search {pattern[:32]}",
+        )
+
+    @server.tool(name="data_xrefs", annotations=READ_ONLY)
+    def data_xrefs_tool(
+        sample: str,
+        target_va: str,
+        range_size: int = 1,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Find code instructions referencing a static data virtual address or table range [target_va, target_va+range_size)."""
+        resolved = eng.workspace.resolve(sample)
+        hits = [
+            h.model_dump()
+            for h in eng.data_xrefs(
+                resolved.sha256,
+                _parse_int_addr(target_va),
+                range_size=range_size,
+                limit=limit,
+            )
+        ]
+        return eng.guard.bound_payload(
+            {"sample_sha256": resolved.sha256, "target_va": target_va, "count": len(hits), "xrefs": hits},
+            sample_sha256=resolved.sha256,
+            kind="data_xrefs",
+            title=f"Data xrefs to {target_va}",
+        )
+
+    @server.tool(name="carve_payloads", annotations=MUTATING)
+    def carve_payloads_tool(
+        sample: str,
+        derive: bool = False,
+        max_payloads: int = 10,
+    ) -> dict[str, Any]:
+        """Scan for embedded PE/ELF/Mach-O/ZIP/Gzip/XZ/Zstd payloads at offset > 0 and optionally register them as derived child samples."""
+        resolved = eng.workspace.resolve(sample)
+        res = eng.carve_payloads(resolved.sha256, derive=derive, max_payloads=max_payloads)
+        return res.model_dump()
+
+    @server.tool(name="binary_patch", annotations=MUTATING)
+    def binary_patch_tool(
+        sample: str,
+        patches: list[dict[str, Any]],
+        filename: str | None = None,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        """Apply non-destructive patches (each item: {address/file_offset, kind: 'bytes'|'nop'|'invert_branch', hex_bytes?, length?}) and return the derived child sample."""
+        ops: list[PatchOp] = []
+        for p in patches:
+            addr = _parse_int_addr(p["address"]) if p.get("address") is not None else None
+            off = int(p["file_offset"]) if p.get("file_offset") is not None else None
+            ops.append(
+                PatchOp(
+                    address=addr,
+                    file_offset=off,
+                    kind=p.get("kind", "bytes"),
+                    hex_bytes=p.get("hex_bytes"),
+                    length=int(p["length"]) if p.get("length") is not None else None,
+                )
+            )
+        return eng.patch_binary(sample, ops, filename=filename, note=note).model_dump()
 
     @server.tool(name="yara_scan", annotations=READ_ONLY)
     def yara_scan(
@@ -454,6 +536,59 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
             derive_write_index=derive_write_index,
         )
         return res.model_dump()
+
+    @server.tool(name="emulate_trace", annotations=READ_ONLY)
+    def emulate_trace_tool(
+        sample: str,
+        target: str,
+        args: list[int | str] | None = None,
+        end_address: str | None = None,
+        registers: dict[str, int] | None = None,
+        pre_calls: list[dict[str, Any]] | None = None,
+        breakpoints: list[str] | None = None,
+        watch_regs: list[str] | None = None,
+        watch_mem: dict[str, list[Any]] | None = None,
+        trace_indirect_branches: bool = True,
+        trace_direct_calls: bool = False,
+        max_instructions: int = 50000,
+        max_events: int = 200,
+        calling_convention: str | None = None,
+        enable_stubs: bool = True,
+    ) -> dict[str, Any]:
+        """Trace Unicorn breakpoints (recording register & memory snapshots) and dynamic indirect call/jump targets (VM handler dispatch tables)."""
+        resolved = eng.workspace.resolve(sample)
+        end_int = _parse_int_addr(end_address) if end_address is not None else None
+        bp_ints = [_parse_int_addr(b) for b in breakpoints] if breakpoints else None
+        parsed_watch_mem: dict[str, tuple[int, int]] | None = None
+        if watch_mem:
+            parsed_watch_mem = {}
+            for label, spec in watch_mem.items():
+                if not isinstance(spec, list) or len(spec) != 2:
+                    raise ValueError(f"watch_mem[{label!r}] must be [address, length]")
+                parsed_watch_mem[label] = (_parse_int_addr(spec[0]), int(spec[1]))
+        res = eng.trace_emulation(
+            resolved.sha256,
+            target,
+            end_address=end_int,
+            args=args,
+            registers=registers,
+            pre_calls=pre_calls,
+            breakpoints=bp_ints,
+            watch_regs=watch_regs,
+            watch_mem=parsed_watch_mem,
+            trace_indirect_branches=trace_indirect_branches,
+            trace_direct_calls=trace_direct_calls,
+            max_instructions=max_instructions,
+            max_events=max_events,
+            calling_convention=calling_convention,
+            enable_stubs=enable_stubs,
+        )
+        return eng.guard.bound_payload(
+            res.model_dump(),
+            sample_sha256=resolved.sha256,
+            kind="emulate_trace",
+            title=f"Trace {target}",
+        )
 
     @server.tool(name="emulate_batch_decrypt", annotations=MUTATING)
     def emulate_batch_decrypt_tool(

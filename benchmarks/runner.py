@@ -1,6 +1,6 @@
-"""Reproducible Rikune v2 Verified Reverse-Engineering Benchmark Suite (8 Cases).
+"""Reproducible Rikune v2 Verified Reverse-Engineering Benchmark Suite (10 Cases).
 
-Measures accuracy, latency, and LLM context footprint across 8 core RE workloads:
+Measures accuracy, latency, and LLM context footprint across 10 core RE workloads:
 1. Multi-gate CrackMe (triage -> API anchor slice -> Unicorn full gate verification -> batch decrypt -> export)
 2. Batch XOR string decryption (recover all 3 encrypted IOCs from call-sites via Unicorn)
 3. Two-stage loader derivation (Unicorn emulate -> extract memory -> sample_derive -> lineage verification)
@@ -9,11 +9,14 @@ Measures accuracy, latency, and LLM context footprint across 8 core RE workloads
 6. Crypto anchor slicing (AES S-Box static detection -> crypto-anchor slice excluding decoys)
 7. Win64 PEB + dynamic GetProcAddress shellcode emulation (gs:[0x60] PEB check + dynamic API chain)
 8. Self-modifying code (SMC) OEP capture (XOR decrypt stub -> automatic OEP trap -> re-emulate stage-2)
+9. Indirect-call VM dispatch tracing + non-destructive branch patch verification
+10. Wildcard byte search + static data-xref + embedded payload carving into lineage
 """
 
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import shutil
 import struct
@@ -27,6 +30,7 @@ from typing import Any
 
 from rikune.config import RikuneConfig
 from rikune.engine import RikuneEngine
+from rikune.static.patcher import PatchOp
 from rikune.verify.unicorn_emu import emulate_bytes
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -431,6 +435,97 @@ def _run_smc_oep_case() -> CaseMetric:
     )
 
 
+def _run_trace_and_patch_case(eng: RikuneEngine, crackme_bin: Path, tmp_dir: Path) -> CaseMetric:
+    """Verify indirect-call tracing on validate_candidate + non-destructive branch inversion patch."""
+    t0 = time.perf_counter()
+    sample = eng.open_sample(crackme_bin)
+    token = _solve_crackme_token()
+    traced = eng.trace_emulation(
+        sample.sha256,
+        "validate_candidate",
+        args=[token],
+        trace_indirect_branches=True,
+        max_events=64,
+    )
+
+    # Create a tiny x86_64 check blob: cmp edi, 0x1337; jne fail; mov eax, 1; ret; fail: xor eax, eax; ret
+    raw_check = bytes.fromhex("81ff371300007506b801000000c331c0c3")
+    raw_path = tmp_dir / "check_gate.bin"
+    raw_path.write_bytes(raw_check)
+    s_raw = eng.open_sample(raw_path)
+    patched = eng.patch_binary(
+        s_raw.sha256,
+        [PatchOp(file_offset=6, kind="invert_branch")],
+        filename="check_gate_patched.bin",
+        arch_override="x86_64",
+    )
+    patched_bytes = Path(patched.derived_sample.stored_path).read_bytes()
+    emu_orig = emulate_bytes(raw_check, arch="x86_64", args=[0])
+    emu_patched = emulate_bytes(patched_bytes, arch="x86_64", args=[0])
+    elapsed = round((time.perf_counter() - t0) * 1000, 1)
+
+    ctx_chars = len(json.dumps(traced.model_dump()))
+    passed = (
+        traced.ok
+        and len(traced.unique_indirect_targets) >= 3
+        and emu_orig.return_value == 0
+        and emu_patched.return_value == 1
+    )
+    return CaseMetric(
+        name="indirect_trace_and_branch_patch",
+        passed=passed,
+        elapsed_ms=elapsed,
+        context_chars=ctx_chars,
+        estimated_tokens=ctx_chars // 4,
+        details={
+            "indirect_targets": len(traced.unique_indirect_targets),
+            "orig_ret": emu_orig.return_value,
+            "patched_ret": emu_patched.return_value,
+        },
+    )
+
+
+def _run_pattern_xref_carve_case(eng: RikuneEngine, crypto_bin: Path, tmp_dir: Path) -> CaseMetric:
+    """Verify wildcard pattern search, static data-xrefs, and embedded payload carving."""
+    t0 = time.perf_counter()
+    s_crypto = eng.open_sample(crypto_bin)
+    triage = eng.static_triage(s_crypto.sha256)
+    aes_hits = [c for c in triage.metadata.extra.get("crypto_constants", []) if c["algorithm"] == "aes"]
+    sbox_va = int(aes_hits[0]["virtual_address"])
+    # Wildcard search for AES S-Box prefix with wildcard middle bytes
+    pat_hits = eng.search_bytes(s_crypto.sha256, "63 7c ?? 7b f2 ?? 6f c5")
+    xrefs = eng.data_xrefs(s_crypto.sha256, sbox_va, range_size=256)
+
+    # Build a blob with an embedded gzip payload at offset 64 and carve it into lineage
+    gz_payload = gzip.compress(b"RIKUNE_CARVED_STAGE2_PAYLOAD_OK")
+    carrier = tmp_dir / "carrier.bin"
+    carrier.write_bytes(b"\x00" * 64 + gz_payload)
+    s_carrier = eng.open_sample(carrier)
+    carved = eng.carve_payloads(s_carrier.sha256, derive=True)
+    lineage = eng.sample_lineage(s_carrier.sha256)
+    elapsed = round((time.perf_counter() - t0) * 1000, 1)
+
+    ctx_chars = len(json.dumps(carved.model_dump())) + len(json.dumps([x.model_dump() for x in xrefs]))
+    passed = (
+        len(pat_hits) >= 1
+        and len(xrefs) >= 1
+        and carved.derived_count >= 1
+        and len(lineage.children) >= 1
+    )
+    return CaseMetric(
+        name="pattern_data_xref_and_carve",
+        passed=passed,
+        elapsed_ms=elapsed,
+        context_chars=ctx_chars,
+        estimated_tokens=ctx_chars // 4,
+        details={
+            "pattern_hits": len(pat_hits),
+            "data_xrefs": len(xrefs),
+            "carved_derived": carved.derived_count,
+        },
+    )
+
+
 def run_benchmarks(*, as_json: bool = False) -> int:
     cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
     if not cc:
@@ -464,6 +559,8 @@ def run_benchmarks(*, as_json: bool = False) -> int:
                 _run_crypto_anchor_case(eng, crypto_bin),
                 _run_win64_peb_shellcode_case(),
                 _run_smc_oep_case(),
+                _run_trace_and_patch_case(eng, crackme_bin, tmp_dir),
+                _run_pattern_xref_carve_case(eng, crypto_bin, tmp_dir),
             ]
         finally:
             eng.close()

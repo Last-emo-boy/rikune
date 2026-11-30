@@ -25,6 +25,12 @@ from rikune.verify.symbolic import (
     solve_constraints,
     solve_path,
 )
+from rikune.verify.trace import (
+    EmulationTraceResult,
+    TraceEvent,
+    trace_bytes,
+    trace_function,
+)
 from rikune.verify.unicorn_emu import emulate_bytes, emulate_function
 
 __all__ = [
@@ -32,8 +38,10 @@ __all__ = [
     "ApiHashReport",
     "BatchDecryptResult",
     "CallSiteRecovery",
+    "EmulationTraceResult",
     "StubEngine",
     "StubSlot",
+    "TraceEvent",
     "WindowsPebLayout",
     "batch_decrypt_callsites",
     "compute_api_hash",
@@ -47,4 +55,6 @@ __all__ = [
     "setup_windows_peb",
     "solve_constraints",
     "solve_path",
+    "trace_bytes",
+    "trace_function",
 ]

@@ -47,6 +47,15 @@ from rikune.static.lang_symbols import (
     extract_language_metadata,
 )
 from rikune.static.memory import MemoryFormat, MemoryReadResult, read_sample_memory
+from rikune.static.patcher import PatchOp, PatchResult, apply_binary_patches
+from rikune.static.pattern import (
+    BytePatternHit,
+    CarveResult,
+    DataXrefHit,
+    carve_embedded_payloads,
+    find_data_xrefs,
+    search_bytes_pattern,
+)
 from rikune.static.strings import extract_strings
 from rikune.static.unpacker import (
     UnpackResult,
@@ -63,6 +72,7 @@ from rikune.verify.symbolic import (
     solve_constraints,
     solve_path,
 )
+from rikune.verify.trace import EmulationTraceResult, trace_function
 from rikune.verify.unicorn_emu import emulate_function
 
 
@@ -250,6 +260,79 @@ class RikuneEngine:
             file_offset=file_offset,
             length=length,
             fmt=fmt,
+        )
+
+    def search_bytes(
+        self,
+        sample_id_or_path: str,
+        pattern: str,
+        *,
+        section: str | None = None,
+        limit: int = 100,
+    ) -> list[BytePatternHit]:
+        sample = self.workspace.resolve(sample_id_or_path)
+        meta = self.get_metadata(sample.sha256)
+        return search_bytes_pattern(
+            self.workspace.sample_path(sample),
+            pattern,
+            metadata=meta,
+            section=section,
+            limit=limit,
+        )
+
+    def data_xrefs(
+        self,
+        sample_id_or_path: str,
+        target_va: int,
+        *,
+        range_size: int = 1,
+        limit: int = 100,
+    ) -> list[DataXrefHit]:
+        sample = self.workspace.resolve(sample_id_or_path)
+        meta = self.get_metadata(sample.sha256)
+        return find_data_xrefs(
+            self.workspace.sample_path(sample),
+            target_va,
+            metadata=meta,
+            range_size=range_size,
+            limit=limit,
+        )
+
+    def carve_payloads(
+        self,
+        sample_id_or_path: str,
+        *,
+        derive: bool = False,
+        max_payloads: int = 10,
+    ) -> CarveResult:
+        sample = self.workspace.resolve(sample_id_or_path)
+        return carve_embedded_payloads(
+            self.workspace.sample_path(sample),
+            sample=sample,
+            workspace=self.workspace,
+            derive=derive,
+            limit=max_payloads,
+        )
+
+    def patch_binary(
+        self,
+        sample_id_or_path: str,
+        patches: list[PatchOp],
+        *,
+        filename: str | None = None,
+        note: str | None = None,
+        arch_override: str | None = None,
+    ) -> PatchResult:
+        sample = self.workspace.resolve(sample_id_or_path)
+        meta = self.get_metadata(sample.sha256)
+        return apply_binary_patches(
+            self.workspace,
+            sample,
+            meta,
+            patches,
+            filename=filename,
+            note=note,
+            arch_override=arch_override,
         )
 
     def scan_yara(
@@ -688,6 +771,87 @@ class RikuneEngine:
             }
 
         return result
+
+    def trace_emulation(
+        self,
+        sample_id_or_path: str,
+        target: str,
+        *,
+        end_address: int | None = None,
+        args: list[Any] | None = None,
+        registers: dict[str, int] | None = None,
+        pre_calls: list[dict[str, Any]] | None = None,
+        breakpoints: list[int] | None = None,
+        watch_regs: list[str] | None = None,
+        watch_mem: dict[str, tuple[int, int]] | None = None,
+        trace_indirect_branches: bool = True,
+        trace_direct_calls: bool = False,
+        max_instructions: int = 50000,
+        max_events: int = 200,
+        calling_convention: str | None = None,
+        enable_stubs: bool = True,
+    ) -> EmulationTraceResult:
+        sample = self.workspace.resolve(sample_id_or_path)
+        path = self.workspace.sample_path(sample)
+        meta = self.get_metadata(sample.sha256)
+
+        def _resolve_target_addr(spec: str | int) -> int:
+            addr = parse_address(spec)
+            if addr is not None:
+                return addr
+            be = self.backends.get("auto")
+            fns = be.list_functions(path, sample.sha256)
+            needle = str(spec).strip().lower()
+            match = next(
+                (
+                    f
+                    for f in fns
+                    if f.name.lower() == needle
+                    or f.name.lower().endswith(f"_{needle}")
+                    or f.name.lower().endswith(f".{needle}")
+                    or needle in f.name.lower()
+                ),
+                None,
+            )
+            if match is None:
+                raise KeyError(f"Cannot resolve target '{spec}' to an address.")
+            return match.address
+
+        start_addr = _resolve_target_addr(target)
+        resolved_pre_calls: list[dict[str, Any]] | None = None
+        if pre_calls:
+            resolved_pre_calls = []
+            for item in pre_calls:
+                entry = dict(item)
+                raw_target = entry.pop("target", None)
+                if "address" in entry and entry["address"] is not None:
+                    entry["address"] = _resolve_target_addr(entry["address"])
+                elif raw_target is not None:
+                    entry["address"] = _resolve_target_addr(raw_target)
+                else:
+                    raise ValueError("Each pre_call must specify 'address' or 'target'.")
+                if entry.get("end_address") is not None:
+                    entry["end_address"] = _resolve_target_addr(entry["end_address"])
+                resolved_pre_calls.append(entry)
+
+        return trace_function(
+            path,
+            meta,
+            start_address=start_addr,
+            end_address=end_address,
+            args=args,
+            registers=registers,
+            pre_calls=resolved_pre_calls,
+            breakpoints=breakpoints,
+            watch_regs=watch_regs,
+            watch_mem=watch_mem,
+            trace_indirect_branches=trace_indirect_branches,
+            trace_direct_calls=trace_direct_calls,
+            max_instructions=max_instructions,
+            max_events=max_events,
+            calling_convention=calling_convention,
+            enable_stubs=enable_stubs,
+        )
 
     def batch_decrypt(
         self,

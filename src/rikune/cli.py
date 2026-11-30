@@ -15,6 +15,7 @@ from rikune.engine import RikuneEngine
 from rikune.graph.export import ExportFormat
 from rikune.mcp_server import create_mcp_server
 from rikune.static.memory import MemoryFormat
+from rikune.static.patcher import PatchOp
 
 app = typer.Typer(
     name="rikune",
@@ -495,6 +496,123 @@ def api_hash_cmd(
             persist_annotations=not no_annotate,
         )
         _emit(report.model_dump(), as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command("search-bytes")
+def search_bytes_cmd(
+    sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    pattern: str = typer.Argument(..., help="Hex pattern with optional ?? wildcards (e.g. '48 8b ?? 60')."),
+    section: str | None = typer.Option(None, "--section", "-S"),
+    limit: int = typer.Option(100, "--limit", "-n"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Search binary bytes with IDA/YARA-style wildcard hex patterns."""
+    eng = _engine()
+    try:
+        hits = [h.model_dump() for h in eng.search_bytes(sample, pattern, section=section, limit=limit)]
+        _emit({"count": len(hits), "hits": hits}, as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command("data-xrefs")
+def data_xrefs_cmd(
+    sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    target_va: str = typer.Argument(..., help="Target virtual address (hex/int)."),
+    range_size: int = typer.Option(1, "--range", "-r", help="Match references into [va, va+range)."),
+    limit: int = typer.Option(100, "--limit", "-n"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Find code instructions referencing a static data address or table range."""
+    addr = parse_address(target_va)
+    if addr is None:
+        raise typer.BadParameter(f"Invalid target VA: {target_va}")
+    eng = _engine()
+    try:
+        hits = [h.model_dump() for h in eng.data_xrefs(sample, addr, range_size=range_size, limit=limit)]
+        _emit({"count": len(hits), "xrefs": hits}, as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command()
+def carve(
+    sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    derive: bool = typer.Option(False, "--derive", help="Register carved payloads as child samples."),
+    max_payloads: int = typer.Option(10, "--max", "-n"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Scan for and optionally carve embedded PE/ELF/Mach-O/ZIP/Gzip/XZ/Zstd payloads."""
+    eng = _engine()
+    try:
+        res = eng.carve_payloads(sample, derive=derive, max_payloads=max_payloads)
+        _emit(res.model_dump(), as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command()
+def patch(
+    sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    address: str = typer.Argument(..., help="Target virtual address (hex/int)."),
+    kind: str = typer.Option("bytes", "--kind", "-k", help="bytes | nop | invert_branch"),
+    hex_bytes: str | None = typer.Option(None, "--hex", help="Hex bytes for --kind bytes."),
+    length: int | None = typer.Option(None, "--length", "-l", help="Byte length for --kind nop."),
+    filename: str | None = typer.Option(None, "--filename", help="Derived patched filename."),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Apply a non-destructive patch and register the patched binary as a derived sample."""
+    addr = parse_address(address)
+    if addr is None:
+        raise typer.BadParameter(f"Invalid patch address: {address}")
+    if kind not in ("bytes", "nop", "invert_branch"):
+        raise typer.BadParameter(f"Invalid patch kind: {kind}")
+    eng = _engine()
+    try:
+        op = PatchOp(address=addr, kind=kind, hex_bytes=hex_bytes, length=length)  # type: ignore[arg-type]
+        res = eng.patch_binary(sample, [op], filename=filename)
+        _emit(res.model_dump(), as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command()
+def trace(
+    sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    target: str = typer.Argument(..., help="Function name or hex address."),
+    bp: list[str] = typer.Option(None, "--bp", help="Breakpoint address(es) to snapshot."),
+    pre_call: list[str] = typer.Option(None, "--pre-call", help="Initializer function(s) to run first."),
+    arg: list[str] = typer.Option(None, "--arg", "-a"),
+    end_addr: str | None = typer.Option(None, "--end-addr"),
+    max_instructions: int = typer.Option(50000, "--max-insns"),
+    max_events: int = typer.Option(200, "--max-events"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Trace Unicorn breakpoints and dynamic indirect calls/VM dispatch targets."""
+    eng = _engine()
+    try:
+        bps = []
+        for b in bp or []:
+            val = parse_address(b)
+            if val is None:
+                raise typer.BadParameter(f"Invalid breakpoint address: {b}")
+            bps.append(val)
+        end_int = parse_address(end_addr) if end_addr is not None else None
+        parsed_args = [_parse_arg_value(a) for a in (arg or [])]
+        pre_call_specs = [{"target": pc} for pc in (pre_call or [])]
+        res = eng.trace_emulation(
+            sample,
+            target,
+            end_address=end_int,
+            args=parsed_args or None,
+            pre_calls=pre_call_specs or None,
+            breakpoints=bps or None,
+            max_instructions=max_instructions,
+            max_events=max_events,
+        )
+        _emit(res.model_dump(), as_json=as_json)
     finally:
         eng.close()
 

@@ -14,6 +14,7 @@ from rikune.core.models import (
 )
 from rikune.static.crypto_scan import CryptoConstantHit, scan_crypto_bytes
 from rikune.static.lang_symbols import extract_language_metadata
+from rikune.static.managed import inspect_managed_binary
 from rikune.static.strings import extract_strings
 
 IMPORT_CATEGORIES: dict[str, tuple[str, ...]] = {
@@ -279,6 +280,54 @@ def build_static_triage(
                 },
             )
         )
+
+    managed_info = inspect_managed_binary(path)
+    if managed_info:
+        metadata.extra.update(managed_info)
+        if "dotnet" in managed_info:
+            dn = managed_info["dotnet"]
+            findings.append(
+                HeuristicFinding(
+                    kind="managed_dotnet",
+                    severity="medium" if dn.get("is_obfuscated_hint") else "info",
+                    summary=(
+                        f"Detected .NET CLR assembly ({dn.get('runtime_version', 'unknown')}) with "
+                        f"{len(dn.get('type_names', []))} type(s) and {len(dn.get('user_strings', []))} #US string(s)."
+                    ),
+                    evidence={
+                        "runtime_version": dn.get("runtime_version"),
+                        "assembly_name": dn.get("assembly_name"),
+                        "streams": dn.get("streams", []),
+                        "is_obfuscated_hint": dn.get("is_obfuscated_hint", False),
+                    },
+                )
+            )
+        if "apk" in managed_info:
+            apk = managed_info["apk"]
+            findings.append(
+                HeuristicFinding(
+                    kind="managed_apk",
+                    severity="info",
+                    summary=(
+                        f"Detected Android APK with {len(apk.get('dex_files', []))} DEX file(s) "
+                        f"and {len(apk.get('native_libs', []))} native library(s)."
+                    ),
+                    evidence={
+                        "dex_files": apk.get("dex_files", []),
+                        "native_libs": apk.get("native_libs", [])[:12],
+                    },
+                )
+            )
+        elif "dex" in managed_info:
+            dex = managed_info["dex"]
+            findings.append(
+                HeuristicFinding(
+                    kind="managed_dex",
+                    severity="info",
+                    summary=f"Detected Android DEX ({dex.get('version')}) with {dex.get('class_count', 0)} class(es).",
+                    evidence={"classes": dex.get("classes", [])[:12]},
+                )
+            )
 
     hits = extract_strings(
         path,
