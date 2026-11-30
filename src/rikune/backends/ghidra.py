@@ -5,13 +5,12 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
-from rikune.backends.rizin import _strip_symbol_prefix, parse_address
+from rikune.backends.rizin import compute_function_diff, parse_address
 from rikune.config import RikuneConfig
 from rikune.core.models import (
     BasicBlock,
-    BinaryDiffEntry,
     BinaryDiffResult,
     CfgResult,
     DecompileResult,
@@ -274,41 +273,14 @@ class GhidraBackend:
     ) -> BinaryDiffResult:
         fns_a = [f for f in self.list_functions(sample_a_path, sample_a_sha256) if not f.is_import]
         fns_b = [f for f in self.list_functions(sample_b_path, sample_b_sha256) if not f.is_import]
-        map_a = {_strip_symbol_prefix(f.name): f for f in fns_a}
-        map_b = {_strip_symbol_prefix(f.name): f for f in fns_b}
-
-        entries: list[BinaryDiffEntry] = []
-        counts = {"matched": 0, "modified": 0, "only_a": 0, "only_b": 0}
-        for key in sorted(set(map_a) | set(map_b)):
-            fa, fb = map_a.get(key), map_b.get(key)
-            if fa and fb:
-                sim = round(1.0 - abs(fa.size - fb.size) / max(fa.size, fb.size, 1), 3)
-                status: Literal["matched", "modified", "only_a", "only_b"] = (
-                    "matched" if fa.size == fb.size else "modified"
-                )
-                counts[status] += 1
-                entries.append(
-                    BinaryDiffEntry(
-                        status=status,
-                        name_a=fa.name,
-                        addr_a=fa.address,
-                        name_b=fb.name,
-                        addr_b=fb.address,
-                        similarity=sim,
-                    )
-                )
-            elif fa:
-                counts["only_a"] += 1
-                entries.append(BinaryDiffEntry(status="only_a", name_a=fa.name, addr_a=fa.address))
-            elif fb:
-                counts["only_b"] += 1
-                entries.append(BinaryDiffEntry(status="only_b", name_b=fb.name, addr_b=fb.address))
-        return BinaryDiffResult(
-            sample_a=sample_a_sha256,
-            sample_b=sample_b_sha256,
-            backend=self.name,
-            summary=counts,
-            entries=entries,
+        return compute_function_diff(
+            sample_a_path,
+            sample_a_sha256,
+            fns_a,
+            sample_b_path,
+            sample_b_sha256,
+            fns_b,
+            self.name,
         )
 
 

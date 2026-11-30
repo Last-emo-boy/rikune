@@ -77,7 +77,7 @@ class HeuristicFinding(BaseModel):
 
 
 class BinaryMetadata(BaseModel):
-    file_format: Literal["pe", "elf", "macho", "raw", "unknown"] = "unknown"
+    file_format: Literal["pe", "elf", "macho", "wasm", "raw", "unknown"] = "unknown"
     arch: str = "unknown"
     bits: int = 0
     endianness: Literal["little", "big"] = "little"

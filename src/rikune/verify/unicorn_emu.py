@@ -9,11 +9,27 @@ from pathlib import Path
 from typing import Any
 
 import lief
+from capstone import (
+    CS_ARCH_ARM64,
+    CS_ARCH_X86,
+    CS_MODE_32,
+    CS_MODE_64,
+    CS_MODE_ARM,
+    CS_MODE_LITTLE_ENDIAN,
+    Cs,
+)
 from unicorn import (
     UC_ARCH_ARM64,
     UC_ARCH_X86,
     UC_HOOK_CODE,
+    UC_HOOK_MEM_INVALID,
     UC_HOOK_MEM_WRITE,
+    UC_MEM_FETCH_PROT,
+    UC_MEM_FETCH_UNMAPPED,
+    UC_MEM_READ_PROT,
+    UC_MEM_READ_UNMAPPED,
+    UC_MEM_WRITE_PROT,
+    UC_MEM_WRITE_UNMAPPED,
     UC_MODE_32,
     UC_MODE_64,
     UC_MODE_ARM,
@@ -69,6 +85,7 @@ from rikune.verify.stubs import StubEngine
 
 PAGE_SIZE = 0x1000
 SMC_MAX_DUMP_SIZE = 65536
+MAX_READ_MEMORY_SIZE = 1024 * 1024  # 1 MiB per read_memory label
 STACK_BASE = 0x7FFF_0000_0000
 STACK_SIZE = 0x40_000  # 256 KiB
 HEAP_BASE = 0x6000_0000_0000
@@ -78,6 +95,15 @@ SENTINEL_BASE = 0x5FFF_0000_0000
 STACK_BASE_32 = 0x7FF0_0000
 HEAP_BASE_32 = 0x6000_0000
 SENTINEL_BASE_32 = 0x5FF0_0000
+
+_MEM_ACCESS_NAMES: dict[int, str] = {
+    UC_MEM_READ_UNMAPPED: "READ_UNMAPPED",
+    UC_MEM_WRITE_UNMAPPED: "WRITE_UNMAPPED",
+    UC_MEM_FETCH_UNMAPPED: "FETCH_UNMAPPED",
+    UC_MEM_READ_PROT: "READ_PROT",
+    UC_MEM_WRITE_PROT: "WRITE_PROT",
+    UC_MEM_FETCH_PROT: "FETCH_PROT",
+}
 
 X64_REG_MAP: dict[str, int] = {
     "rax": UC_X86_REG_RAX,
@@ -370,6 +396,197 @@ def _reg_map_for_arch(arch: str) -> dict[str, int]:
     return ARM64_REG_MAP
 
 
+def _read_pc(uc: Uc, arch: str) -> int:
+    a = arch.lower()
+    if a in ("x86_64", "amd64", "x64"):
+        return int(uc.reg_read(UC_X86_REG_RIP))
+    if a in ("x86", "i386", "ia32"):
+        return int(uc.reg_read(UC_X86_REG_EIP))
+    return int(uc.reg_read(UC_ARM64_REG_PC))
+
+
+def _disasm_one(uc: Uc, arch: str, pc: int) -> str | None:
+    """Disassemble a single instruction at `pc` using Capstone for fault diagnostics."""
+    a = arch.lower()
+    if a in ("x86_64", "amd64", "x64"):
+        cs = Cs(CS_ARCH_X86, CS_MODE_64)
+        read_len = 16
+    elif a in ("x86", "i386", "ia32"):
+        cs = Cs(CS_ARCH_X86, CS_MODE_32)
+        read_len = 16
+    elif a in ("arm64", "aarch64"):
+        cs = Cs(CS_ARCH_ARM64, CS_MODE_ARM | CS_MODE_LITTLE_ENDIAN)
+        read_len = 4
+    else:
+        return None
+    try:
+        raw = bytes(uc.mem_read(pc, read_len))
+    except UcError:
+        return None
+    insn = next(cs.disasm(raw, pc, count=1), None)
+    if insn is None:
+        return None
+    op_str = str(insn.op_str).strip()
+    return f"{insn.mnemonic} {op_str}".strip()
+
+
+def _format_fault_diagnostic(
+    uc: Uc,
+    arch: str,
+    exc: UcError,
+    fault_record: dict[str, Any] | None,
+) -> tuple[str, dict[str, Any]]:
+    """Build detailed human-readable error message and structured `__fault__` payload."""
+    fault_pc = _read_pc(uc, arch)
+    if fault_record is not None:
+        access_kind = str(fault_record["access"])
+        fault_addr = int(fault_record["fault_address"])
+        fault_size = int(fault_record["size"])
+        pc = int(fault_record.get("pc", fault_pc))
+        insn_text = _disasm_one(uc, arch, pc)
+        info: dict[str, Any] = {
+            "error": str(exc),
+            "access": access_kind,
+            "fault_address": fault_addr,
+            "size": fault_size,
+            "pc": pc,
+            "instruction": insn_text,
+        }
+        insn_part = f" ({insn_text})" if insn_text else ""
+        msg = (
+            f"{exc} [{access_kind} at 0x{fault_addr:x}, size={fault_size}] "
+            f"at pc=0x{pc:x}{insn_part}"
+        )
+        return msg, info
+
+    insn_text = _disasm_one(uc, arch, fault_pc)
+    info = {
+        "error": str(exc),
+        "pc": fault_pc,
+        "instruction": insn_text,
+    }
+    insn_part = f" ({insn_text})" if insn_text else ""
+    msg = f"{exc} at pc=0x{fault_pc:x}{insn_part}"
+    return msg, info
+
+
+def _apply_write_memory(
+    uc: Uc,
+    mapped: list[tuple[int, int]],
+    write_memory: dict[int, bytes] | None,
+) -> None:
+    """Write arbitrary initial byte buffers into Unicorn memory, mapping pages as needed."""
+    for m_addr, payload in (write_memory or {}).items():
+        addr_i = int(m_addr)
+        data = bytes(payload)
+        _map_range_safe(uc, mapped, addr_i, max(len(data), 1))
+        if data:
+            uc.mem_write(addr_i, data)
+
+
+def _read_requested_memory(
+    uc: Uc,
+    read_memory: dict[str, tuple[int, int]] | None,
+) -> dict[str, dict[str, Any]]:
+    """Read caller-requested memory labels up to MAX_READ_MEMORY_SIZE with explicit truncation flags."""
+    mem_reads: dict[str, dict[str, Any]] = {}
+    for label, (m_addr, m_len) in (read_memory or {}).items():
+        requested = int(m_len)
+        truncated = requested > MAX_READ_MEMORY_SIZE
+        clamped = max(1, min(requested, MAX_READ_MEMORY_SIZE))
+        try:
+            raw = bytes(uc.mem_read(m_addr, clamped))
+            entry: dict[str, Any] = {
+                "address": m_addr,
+                "size": len(raw),
+                "hex": raw.hex(),
+                "ascii": _printable_preview(raw),
+            }
+            if truncated:
+                entry["truncated"] = True
+                entry["requested_size"] = requested
+            mem_reads[label] = entry
+        except UcError as exc:
+            mem_reads[label] = {"address": m_addr, "error": str(exc)}
+    return mem_reads
+
+
+def _patch_dirty_sections(
+    uc: Uc,
+    original_bytes: bytes,
+    metadata: BinaryMetadata,
+    written_ranges: list[tuple[int, int]],
+    *,
+    new_oep: int | None = None,
+) -> tuple[bytes, int, list[str]]:
+    """Overlay dirty Unicorn writes falling inside mapped binary sections onto `original_bytes`."""
+    patched = bytearray(original_bytes)
+    total_written = 0
+    sections_modified: list[str] = []
+    seen_sections: set[str] = set()
+
+    for w_start, w_end in written_ranges:
+        if w_end <= w_start:
+            continue
+        for sec in metadata.sections:
+            if sec.raw_size <= 0:
+                continue
+            sec_start = sec.virtual_address
+            sec_end = sec.virtual_address + sec.raw_size
+            ov_start = max(w_start, sec_start)
+            ov_end = min(w_end, sec_end)
+            if ov_end <= ov_start:
+                continue
+            file_start = sec.raw_offset + (ov_start - sec_start)
+            if file_start < 0 or file_start >= len(patched):
+                continue
+            copy_len = min(ov_end - ov_start, len(patched) - file_start)
+            if copy_len <= 0:
+                continue
+            try:
+                data = bytes(uc.mem_read(ov_start, copy_len))
+            except UcError:
+                continue
+            patched[file_start : file_start + copy_len] = data
+            total_written += copy_len
+            if sec.name not in seen_sections:
+                seen_sections.add(sec.name)
+                sections_modified.append(sec.name)
+
+    if (
+        new_oep is not None
+        and metadata.file_format == "pe"
+        and len(patched) >= 0x40
+        and patched[0:2] == b"MZ"
+    ):
+        e_lfanew = struct.unpack_from("<I", patched, 0x3C)[0]
+        if e_lfanew + 0x2C <= len(patched) and patched[e_lfanew : e_lfanew + 4] == b"PE\x00\x00":
+            oep_rva = (
+                new_oep - metadata.image_base
+                if (metadata.image_base and new_oep >= metadata.image_base)
+                else new_oep
+            )
+            if 0 <= oep_rva <= 0xFFFF_FFFF:
+                struct.pack_into("<I", patched, e_lfanew + 0x28, oep_rva)
+
+    return bytes(patched), total_written, sections_modified
+
+
+def build_dirty_image_bytes(
+    uc: Uc,
+    original_bytes: bytes,
+    metadata: BinaryMetadata,
+    written_ranges: list[tuple[int, int]],
+    *,
+    new_oep: int | None = None,
+) -> tuple[bytes, int]:
+    """Return `(patched_image_bytes, dirty_bytes_written)` with section writes copied back to disk offsets."""
+    patched, total_written, _sections = _patch_dirty_sections(
+        uc, original_bytes, metadata, written_ranges, new_oep=new_oep
+    )
+    return patched, total_written
+
+
 class _WrittenRangeTracker:
     """Lightweight tracker of non-stack written byte intervals and dirty pages for SMC/OEP detection."""
 
@@ -535,6 +752,10 @@ def emulate_function(
     args: list[Any] | None = None,
     registers: dict[str, int] | None = None,
     read_memory: dict[str, tuple[int, int]] | None = None,
+    write_memory: dict[int, bytes] | None = None,
+    manual_iat_map: dict[int, str] | None = None,
+    dump_dirty_sections: bool = False,
+    set_oep: int | None = None,
     max_instructions: int = 10000,
     calling_convention: str | None = None,
     arch_override: str | None = None,
@@ -588,6 +809,16 @@ def emulate_function(
                 stack_top=stack_base + STACK_SIZE,
             )
         stub_engine.install_binary_imports(parsed_bin, metadata)
+        if manual_iat_map:
+            ptr_fmt = "<Q" if is_64 else "<I"
+            ptr_sz = 8 if is_64 else 4
+            for slot_va, api_name in manual_iat_map.items():
+                slot_target = stub_engine.allocate_dynamic_stub(api_name)
+                if slot_target is not None:
+                    slot_addr_i = int(slot_va)
+                    _map_range_safe(uc, mapped, slot_addr_i, ptr_sz)
+                    uc.mem_write(slot_addr_i, struct.pack(ptr_fmt, slot_target))
+                    stub_engine.patched_imports[api_name] = slot_target
     elif setup_peb and _is_x86_family(arch):
         setup_windows_peb(
             uc,
@@ -597,6 +828,8 @@ def emulate_function(
             stack_base=stack_base,
             stack_top=stack_base + STACK_SIZE,
         )
+
+    _apply_write_memory(uc, mapped, write_memory)
 
     stop_addr = end_address if end_address is not None else sentinel
     total_insn_count = 0
@@ -611,6 +844,8 @@ def emulate_function(
         else (_WrittenRangeTracker() if stop_on_smc else None)
     )
     smc_oep_entry: dict[str, Any] | None = None
+    last_mem_fault: dict[str, Any] | None = None
+    fault_entry: dict[str, Any] | None = None
 
     def _on_code(emu: Uc, address: int, size: int, _user: Any) -> None:
         nonlocal total_insn_count, phase_insn_count, stop_reason, smc_oep_entry
@@ -640,8 +875,21 @@ def emulate_function(
         if smc_tracker is not None and smc_tracker is not write_tracker and not in_pre_call:
             smc_tracker.record(addr_i, size_i)
 
+    def _on_mem_invalid(
+        emu: Uc, access: int, address: int, size: int, _value: int, _user: Any
+    ) -> bool:
+        nonlocal last_mem_fault
+        last_mem_fault = {
+            "access": _MEM_ACCESS_NAMES.get(int(access), f"INVALID({access})"),
+            "fault_address": int(address),
+            "size": int(size),
+            "pc": _read_pc(emu, arch),
+        }
+        return False
+
     uc.hook_add(UC_HOOK_CODE, _on_code)
     uc.hook_add(UC_HOOK_MEM_WRITE, _on_write)
+    uc.hook_add(UC_HOOK_MEM_INVALID, _on_mem_invalid)
 
     error_msg: str | None = None
     ok = True
@@ -676,12 +924,14 @@ def emulate_function(
 
             phase_insn_count = 0
             phase_max_instructions = pre_max
+            last_mem_fault = None
             try:
                 uc.emu_start(pre_addr, pre_stop, count=pre_max)
             except UcError as exc:
                 ok = False
                 stop_reason = "pre_call_error"
-                error_msg = f"pre_call[{idx}] at 0x{pre_addr:x} failed: {exc}"
+                diag_msg, fault_entry = _format_fault_diagnostic(uc, arch, exc, last_mem_fault)
+                error_msg = f"pre_call[{idx}] at 0x{pre_addr:x} failed: {diag_msg}"
                 break
 
             if stub_engine is not None:
@@ -721,12 +971,13 @@ def emulate_function(
             )
         phase_insn_count = 0
         phase_max_instructions = max_instructions
+        last_mem_fault = None
         try:
             uc.emu_start(start_address, stop_addr, count=max_instructions)
         except UcError as exc:
             ok = False
             stop_reason = "uc_error"
-            error_msg = str(exc)
+            error_msg, fault_entry = _format_fault_diagnostic(uc, arch, exc, last_mem_fault)
 
         if stub_engine is not None:
             if stub_engine.last_error is not None:
@@ -742,18 +993,7 @@ def emulate_function(
     merged_writes = _collect_memory_writes(uc, write_tracker)
 
     # Read requested memory ranges plus any auto-allocated buffer arguments (e.g. buf:64).
-    mem_reads: dict[str, dict[str, Any]] = {}
-    for label, (m_addr, m_len) in (read_memory or {}).items():
-        try:
-            raw = bytes(uc.mem_read(m_addr, max(1, min(m_len, 4096))))
-            mem_reads[label] = {
-                "address": m_addr,
-                "size": len(raw),
-                "hex": raw.hex(),
-                "ascii": _printable_preview(raw),
-            }
-        except UcError as exc:
-            mem_reads[label] = {"address": m_addr, "error": str(exc)}
+    mem_reads = _read_requested_memory(uc, read_memory)
 
     for label, ptr in allocated_ptrs.items():
         if label not in mem_reads:
@@ -785,6 +1025,33 @@ def emulate_function(
     if smc_oep_entry is not None:
         mem_reads["__smc_oep__"] = smc_oep_entry
 
+    if fault_entry is not None:
+        mem_reads["__fault__"] = fault_entry
+
+    if dump_dirty_sections:
+        effective_oep = set_oep
+        if (
+            effective_oep is None
+            and stop_reason == "smc_oep_reached"
+            and smc_oep_entry is not None
+        ):
+            effective_oep = int(smc_oep_entry["oep_address"])
+        patched_bytes, dirty_written, modified_sections = _patch_dirty_sections(
+            uc,
+            sample_path.read_bytes(),
+            metadata,
+            write_tracker.intervals,
+            new_oep=effective_oep,
+        )
+        dirty_entry: dict[str, Any] = {
+            "dirty_bytes_written": dirty_written,
+            "sections_modified": modified_sections,
+            "hex": patched_bytes.hex(),
+        }
+        if effective_oep is not None:
+            dirty_entry["oep_address"] = effective_oep
+        mem_reads["__dirty_image__"] = dirty_entry
+
     return EmulationResult(
         ok=ok,
         arch=arch,
@@ -808,6 +1075,7 @@ def emulate_bytes(
     args: list[Any] | None = None,
     registers: dict[str, int] | None = None,
     read_memory: dict[str, tuple[int, int]] | None = None,
+    write_memory: dict[int, bytes] | None = None,
     max_instructions: int = 10000,
     calling_convention: str | None = None,
     enable_stubs: bool = True,
@@ -871,6 +1139,8 @@ def emulate_bytes(
             stack_top=stack_base + STACK_SIZE,
         )
 
+    _apply_write_memory(uc, mapped, write_memory)
+
     if arch_l in ("x86_64", "amd64", "x64"):
         sp -= 8
         uc.mem_write(sp, struct.pack("<Q", sentinel))
@@ -905,6 +1175,8 @@ def emulate_bytes(
     write_tracker = _WrittenRangeTracker()
     smc_tracker = write_tracker if stop_on_smc else None
     smc_oep_entry: dict[str, Any] | None = None
+    last_mem_fault: dict[str, Any] | None = None
+    fault_entry: dict[str, Any] | None = None
 
     def _on_code(emu: Uc, address: int, size: int, _user: Any) -> None:
         nonlocal count, stop_reason, smc_oep_entry
@@ -927,8 +1199,21 @@ def emulate_bytes(
             return
         write_tracker.record(int(address), int(size))
 
+    def _on_mem_invalid(
+        emu: Uc, access: int, address: int, size: int, _value: int, _user: Any
+    ) -> bool:
+        nonlocal last_mem_fault
+        last_mem_fault = {
+            "access": _MEM_ACCESS_NAMES.get(int(access), f"INVALID({access})"),
+            "fault_address": int(address),
+            "size": int(size),
+            "pc": _read_pc(emu, arch),
+        }
+        return False
+
     uc.hook_add(UC_HOOK_CODE, _on_code)
     uc.hook_add(UC_HOOK_MEM_WRITE, _on_write)
+    uc.hook_add(UC_HOOK_MEM_INVALID, _on_mem_invalid)
     error_msg: str | None = None
     ok = True
     try:
@@ -936,7 +1221,7 @@ def emulate_bytes(
     except UcError as exc:
         ok = False
         stop_reason = "uc_error"
-        error_msg = str(exc)
+        error_msg, fault_entry = _format_fault_diagnostic(uc, arch, exc, last_mem_fault)
 
     if stub_engine is not None:
         if stub_engine.last_error is not None:
@@ -950,18 +1235,7 @@ def emulate_bytes(
     end_pc = regs.get("rip") or regs.get("pc") or regs.get("eip") or base_address
     merged_writes = _collect_memory_writes(uc, write_tracker)
 
-    mem_reads: dict[str, dict[str, Any]] = {}
-    for label, (m_addr, m_len) in (read_memory or {}).items():
-        try:
-            raw = bytes(uc.mem_read(m_addr, max(1, min(m_len, 4096))))
-            mem_reads[label] = {
-                "address": m_addr,
-                "size": len(raw),
-                "hex": raw.hex(),
-                "ascii": _printable_preview(raw),
-            }
-        except UcError as exc:
-            mem_reads[label] = {"address": m_addr, "error": str(exc)}
+    mem_reads = _read_requested_memory(uc, read_memory)
 
     for label, ptr in allocated_ptrs.items():
         if label not in mem_reads:
@@ -992,6 +1266,9 @@ def emulate_bytes(
 
     if smc_oep_entry is not None:
         mem_reads["__smc_oep__"] = smc_oep_entry
+
+    if fault_entry is not None:
+        mem_reads["__fault__"] = fault_entry
 
     return EmulationResult(
         ok=ok,

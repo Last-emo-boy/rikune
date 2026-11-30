@@ -37,6 +37,7 @@ from rikune.verify.unicorn_emu import (
     STACK_SIZE,
     X64_REG_MAP,
     X86_REG_MAP,
+    _apply_write_memory,
     _create_uc,
     _is_x86_family,
     _load_binary_segments,
@@ -62,10 +63,11 @@ _TRACE_ARM64_REG_MAP: dict[str, int] = {
 
 _X86_CALL_MNEMS = frozenset({"call", "callq"})
 _X86_JMP_MNEMS = frozenset({"jmp", "jmpq"})
-_ARM64_INDIRECT_MNEMS = frozenset(
-    {"blr", "br", "blraa", "blraaz", "blrab", "blrabz", "braa", "braaz", "brab", "brabz"}
-)
+_X86_RET_MNEMS = frozenset({"ret", "retq", "retn", "retf", "retfq"})
+_ARM64_INDIRECT_CALL_MNEMS = frozenset({"blr", "blraa", "blraaz", "blrab", "blrabz"})
+_ARM64_INDIRECT_JMP_MNEMS = frozenset({"br", "braa", "braaz", "brab", "brabz"})
 _ARM64_DIRECT_CALL_MNEMS = frozenset({"bl"})
+_ARM64_RET_MNEMS = frozenset({"ret", "retaa", "retab"})
 
 
 class TraceEvent(BaseModel):
@@ -138,35 +140,43 @@ def _classify_insn(
     is_x86: bool,
     address: int,
     size: int,
-) -> tuple[str, bool, bool]:
+) -> tuple[str, bool, bool, bool, bool, int]:
+    """Return `(mnemonic, is_indirect_branch, is_direct_call, is_call, is_ret, insn_size)`."""
     read_len = size if 1 <= size <= 16 else 16
     try:
         raw = bytes(emu.mem_read(address, read_len))
     except UcError:
-        return ("", False, False)
+        return ("", False, False, False, False, max(1, size))
 
     insn = next(cs.disasm(raw, address, count=1), None)
     if insn is None:
-        return ("", False, False)
+        return ("", False, False, False, False, max(1, size))
 
     mnem = str(insn.mnemonic).lower()
+    insn_size = int(insn.size) or max(1, size)
     if is_x86:
         if mnem in _X86_CALL_MNEMS:
             ops = insn.operands
             if ops and ops[0].type == X86_OP_IMM:
-                return (mnem, False, True)
-            return (mnem, True, False)
+                return (mnem, False, True, True, False, insn_size)
+            return (mnem, True, False, True, False, insn_size)
         if mnem in _X86_JMP_MNEMS:
             ops = insn.operands
             if ops and ops[0].type != X86_OP_IMM:
-                return (mnem, True, False)
-        return (mnem, False, False)
+                return (mnem, True, False, False, False, insn_size)
+        if mnem in _X86_RET_MNEMS:
+            return (mnem, False, False, False, True, insn_size)
+        return (mnem, False, False, False, False, insn_size)
 
-    if mnem in _ARM64_INDIRECT_MNEMS:
-        return (mnem, True, False)
+    if mnem in _ARM64_INDIRECT_CALL_MNEMS:
+        return (mnem, True, False, True, False, insn_size)
+    if mnem in _ARM64_INDIRECT_JMP_MNEMS:
+        return (mnem, True, False, False, False, insn_size)
     if mnem in _ARM64_DIRECT_CALL_MNEMS:
-        return (mnem, False, True)
-    return (mnem, False, False)
+        return (mnem, False, True, True, False, insn_size)
+    if mnem in _ARM64_RET_MNEMS:
+        return (mnem, False, False, False, True, insn_size)
+    return (mnem, False, False, False, False, insn_size)
 
 
 def _run_trace_session(
@@ -203,8 +213,17 @@ def _run_trace_session(
     need_disasm = trace_indirect_branches or trace_direct_calls
     cs = _build_capstone(arch) if need_disasm else None
     is_x86 = _is_x86_family(arch)
-    # Cache (mnemonic, is_indirect_branch, is_direct_call) by PC so hot loops decode once.
-    insn_cache: dict[int, tuple[str, bool, bool]] = {}
+    family = _arch_family(arch)
+    sp_reg = (
+        X64_REG_MAP["rsp"]
+        if family == "x64"
+        else X86_REG_MAP["esp"]
+        if family == "x86"
+        else ARM64_REG_MAP["sp"]
+    )
+    ptr_size = 4 if family == "x86" else 8
+    # Cache (mnemonic, is_indirect_branch, is_direct_call, is_call, is_ret, insn_size) by PC.
+    insn_cache: dict[int, tuple[str, bool, bool, bool, bool, int]] = {}
 
     stub_base = stub_engine.stub_base if stub_engine is not None else -1
     stub_end = (
@@ -222,6 +241,10 @@ def _run_trace_session(
     stop_reason = "completed"
     in_pre_call = False
     pending_branch: tuple[int, Literal["indirect_branch", "direct_call"], int, str] | None = None
+    # Lightweight shadow call-return stack storing (expected_ret_addr, ret_slot_sp).
+    shadow_stack: list[tuple[int, int]] = []
+    pending_ret: tuple[int, int, int] | None = None  # (step, ret_addr, sp_at_ret)
+    pending_stub_ret = False
 
     def _record_branch(
         branch: tuple[int, Literal["indirect_branch", "direct_call"], int, str],
@@ -229,6 +252,8 @@ def _run_trace_session(
     ) -> None:
         nonlocal events_truncated
         if target == sentinel or (stub_base <= target < stub_end):
+            return
+        if stub_engine is not None and stub_engine.is_stub_address(target):
             return
         b_step, b_kind, b_addr, b_mnem = branch
         if b_kind == "indirect_branch" and target not in seen_indirect_targets:
@@ -247,8 +272,28 @@ def _run_trace_session(
         else:
             events_truncated = True
 
+    def _resolve_pending_ret(ret_info: tuple[int, int, int], target: int) -> None:
+        ret_step, ret_addr, sp_at_ret = ret_info
+        if is_x86:
+            while shadow_stack and shadow_stack[-1][1] < sp_at_ret:
+                shadow_stack.pop()
+            if (
+                shadow_stack
+                and shadow_stack[-1][0] == target
+                and shadow_stack[-1][1] == sp_at_ret
+            ):
+                shadow_stack.pop()
+                return
+            if shadow_stack and shadow_stack[-1][1] == sp_at_ret:
+                shadow_stack.pop()
+        elif shadow_stack and shadow_stack[-1][0] == target:
+            shadow_stack.pop()
+            return
+        _record_branch((ret_step, "indirect_branch", ret_addr, "computed_ret"), target)
+
     def _on_code(emu: Uc, address: int, size: int, _user: Any) -> None:
-        nonlocal total_insn_count, phase_insn_count, stop_reason, pending_branch, events_truncated
+        nonlocal total_insn_count, phase_insn_count, stop_reason
+        nonlocal pending_branch, pending_ret, pending_stub_ret, events_truncated
 
         addr = int(address)
         if in_pre_call:
@@ -258,6 +303,15 @@ def _run_trace_session(
                 emu.emu_stop()
             return
 
+        if pending_stub_ret:
+            pending_stub_ret = False
+            if shadow_stack and shadow_stack[-1][0] == addr:
+                shadow_stack.pop()
+
+        if pending_ret is not None:
+            _resolve_pending_ret(pending_ret, addr)
+            pending_ret = None
+
         if pending_branch is not None:
             _record_branch(pending_branch, addr)
             pending_branch = None
@@ -265,7 +319,10 @@ def _run_trace_session(
         total_insn_count += 1
         phase_insn_count += 1
 
-        if stub_base <= addr < stub_end:
+        if (stub_base <= addr < stub_end) or (
+            stub_engine is not None and stub_engine.is_stub_address(addr)
+        ):
+            pending_stub_ret = True
             if phase_insn_count >= phase_max_instructions:
                 stop_reason = "max_instructions_reached"
                 emu.emu_stop()
@@ -300,7 +357,14 @@ def _run_trace_session(
             if cached is None:
                 cached = _classify_insn(emu, cs, is_x86, addr, int(size))
                 insn_cache[addr] = cached
-            mnem, is_indirect, is_direct_call = cached
+            mnem, is_indirect, is_direct_call, is_call, is_ret, insn_size = cached
+            if trace_indirect_branches:
+                if is_call:
+                    sp_now = int(emu.reg_read(sp_reg))
+                    ret_slot_sp = (sp_now - ptr_size) if is_x86 else sp_now
+                    shadow_stack.append((addr + insn_size, ret_slot_sp))
+                elif is_ret:
+                    pending_ret = (phase_insn_count, addr, int(emu.reg_read(sp_reg)))
             if is_indirect and trace_indirect_branches:
                 pending_branch = (phase_insn_count, "indirect_branch", addr, mnem)
             elif is_direct_call and trace_direct_calls:
@@ -366,6 +430,9 @@ def _run_trace_session(
                     heap_cursor = max(heap_cursor, stub_engine.heap_cursor)
         in_pre_call = False
         pending_branch = None
+        pending_ret = None
+        pending_stub_ret = False
+        shadow_stack.clear()
 
     if ok:
         heap_cursor, _ = _setup_call_frame(
@@ -411,9 +478,12 @@ def _run_trace_session(
     final_regs, ret_val = _snapshot_registers(uc, arch)
     end_pc = final_regs.get("rip") or final_regs.get("pc") or final_regs.get("eip") or start_address
 
-    # Unicorn stops before firing UC_HOOK_CODE at end_address; capture a branch that landed there.
-    if ok and pending_branch is not None and end_address is not None and end_pc == end_address:
-        _record_branch(pending_branch, end_pc)
+    # Unicorn stops before firing UC_HOOK_CODE at end_address; capture a branch/ret that landed there.
+    if ok and end_address is not None and end_pc == end_address:
+        if pending_ret is not None:
+            _resolve_pending_ret(pending_ret, end_pc)
+        if pending_branch is not None:
+            _record_branch(pending_branch, end_pc)
 
     return EmulationTraceResult(
         ok=ok,
@@ -489,6 +559,7 @@ def trace_function(
     end_address: int | None = None,
     args: list[Any] | None = None,
     registers: dict[str, int] | None = None,
+    write_memory: dict[int, bytes] | None = None,
     pre_calls: list[dict[str, Any]] | None = None,
     breakpoints: list[int] | None = None,
     watch_regs: list[str] | None = None,
@@ -529,6 +600,7 @@ def trace_function(
     )
     if stub_engine is not None:
         stub_engine.install_binary_imports(parsed_bin, metadata)
+    _apply_write_memory(uc, mapped, write_memory)
 
     return _run_trace_session(
         uc,
@@ -561,6 +633,7 @@ def trace_bytes(
     end_address: int | None = None,
     args: list[Any] | None = None,
     registers: dict[str, int] | None = None,
+    write_memory: dict[int, bytes] | None = None,
     pre_calls: list[dict[str, Any]] | None = None,
     breakpoints: list[int] | None = None,
     watch_regs: list[str] | None = None,
@@ -584,10 +657,7 @@ def trace_bytes(
     _map_range_safe(uc, mapped, base_address, max(len(code), PAGE_SIZE))
     uc.mem_write(base_address, code)
 
-    for m_addr, payload in (memory_writes or {}).items():
-        _map_range_safe(uc, mapped, int(m_addr), max(len(payload), 1))
-        if payload:
-            uc.mem_write(int(m_addr), payload)
+    _apply_write_memory(uc, mapped, memory_writes)
 
     stack_base, heap_base, sentinel, stub_engine = _init_runtime_env(
         uc,
@@ -607,6 +677,7 @@ def trace_bytes(
             if stub_target is not None:
                 _map_range_safe(uc, mapped, slot_addr, ptr_sz)
                 uc.mem_write(slot_addr, struct.pack(ptr_fmt, stub_target))
+    _apply_write_memory(uc, mapped, write_memory)
 
     return _run_trace_session(
         uc,

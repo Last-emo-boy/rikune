@@ -309,12 +309,13 @@ def solve_constraints(
         raw_vals: dict[str, int] = {}
         sols: dict[str, str] = {}
         sols_hex: dict[str, str] = {}
+        hex_width = max(1, (bitwidth + 3) // 4)
         for name in variables:
             bv = z3.BitVec(name, bitwidth)
             val = int(model.eval(bv, model_completion=True).as_long())
             raw_vals[name] = val
             sols[name] = str(val)
-            sols_hex[name] = hex(val)
+            sols_hex[name] = f"0x{val:0{hex_width}x}"
     except Exception as exc:
         return SymbolicSolveResult(
             ok=False,

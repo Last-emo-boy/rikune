@@ -146,10 +146,11 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
         section: str | None = None,
         exclude_executable: bool = False,
         min_length: int = 4,
+        max_string_length: int = 512,
         offset: int = 0,
         limit: int = 100,
     ) -> dict[str, Any]:
-        """Extract and search ASCII & UTF-16LE strings with virtual addresses, file offsets, section filtering, and optional executable-section exclusion."""
+        """Extract and search ASCII & UTF-16LE strings with virtual addresses, file offsets, section filtering, length capping, and optional executable-section exclusion."""
         resolved = eng.workspace.resolve(sample)
         hits = [
             h.model_dump()
@@ -160,6 +161,7 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
                 section=section,
                 exclude_executable=exclude_executable,
                 min_length=min_length,
+                max_string_length=max_string_length,
                 offset=offset,
                 limit=limit,
             )
@@ -499,6 +501,7 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
         end_address: str | None = None,
         registers: dict[str, int] | None = None,
         read_memory: dict[str, list[Any]] | None = None,
+        write_memory: dict[str, str] | None = None,
         pre_calls: list[dict[str, Any]] | None = None,
         max_instructions: int = 10000,
         calling_convention: str | None = None,
@@ -508,8 +511,9 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
         derive_filename: str | None = None,
         derive_memory_label: str | None = None,
         derive_write_index: int | None = None,
+        derive_dirty_image_filename: str | None = None,
     ) -> dict[str, Any]:
-        """Micro-emulate a function inside Unicorn (with libc/WinAPI stubs, synthetic Windows PEB, pre_calls initializer chaining, and optional stop_on_smc OEP trap). read_memory maps label -> [addr_hex_or_int, length]."""
+        """Micro-emulate a function inside Unicorn (with libc/WinAPI stubs, synthetic PEB with real ntdll/kernel32 export tables, write_memory seeding, pre_calls chaining, dirty-image PE dump, and stop_on_smc OEP trap)."""
         end_int = _parse_int_addr(end_address) if end_address is not None else None
         parsed_read_mem: dict[str, tuple[int, int]] | None = None
         if read_memory:
@@ -518,6 +522,12 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
                 if not isinstance(spec, list) or len(spec) != 2:
                     raise ValueError(f"read_memory[{label!r}] must be [address, length]")
                 parsed_read_mem[label] = (_parse_int_addr(spec[0]), int(spec[1]))
+        parsed_write_mem: dict[int, bytes] | None = None
+        if write_memory:
+            parsed_write_mem = {
+                _parse_int_addr(addr_s): bytes.fromhex(hex_s.replace(" ", ""))
+                for addr_s, hex_s in write_memory.items()
+            }
         res = eng.emulate(
             sample,
             target,
@@ -525,6 +535,7 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
             args=args,
             registers=registers,
             read_memory=parsed_read_mem,
+            write_memory=parsed_write_mem,
             pre_calls=pre_calls,
             max_instructions=max_instructions,
             calling_convention=calling_convention,
@@ -534,6 +545,7 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
             derive_filename=derive_filename,
             derive_memory_label=derive_memory_label,
             derive_write_index=derive_write_index,
+            derive_dirty_image_filename=derive_dirty_image_filename,
         )
         return res.model_dump()
 

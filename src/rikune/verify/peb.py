@@ -41,6 +41,74 @@ SYNTHETIC_KERNEL32_BASE_32 = 0x7702_0000
 SYNTHETIC_DYNAMIC_MOD_BASE_32 = 0x7703_0000
 SYNTHETIC_MOD_STRIDE = 0x1_0000
 
+SYNTHETIC_DLL_IMAGE_SIZE = 0x8000  # 32 KiB per synthetic DLL (fits in SYNTHETIC_MOD_STRIDE)
+SYNTHETIC_EXPORT_DIR_RVA = 0x1000
+SYNTHETIC_TRAMPOLINE_RVA = 0x2000
+SYNTHETIC_TRAMPOLINE_STRIDE = 16
+
+KERNEL32_EXPORTS: tuple[str, ...] = tuple(
+    sorted(
+        {
+            "LoadLibraryA",
+            "LoadLibraryW",
+            "LoadLibraryExA",
+            "LoadLibraryExW",
+            "GetProcAddress",
+            "GetModuleHandleA",
+            "GetModuleHandleW",
+            "VirtualAlloc",
+            "VirtualProtect",
+            "VirtualFree",
+            "GetCurrentProcess",
+            "GetCurrentThread",
+            "GetCurrentProcessId",
+            "GetCurrentThreadId",
+            "GetThreadContext",
+            "CheckRemoteDebuggerPresent",
+            "IsDebuggerPresent",
+            "QueryPerformanceCounter",
+            "GetTickCount",
+            "GetTickCount64",
+            "GetSystemTimeAsFileTime",
+            "GetLastError",
+            "SetLastError",
+            "Sleep",
+            "CloseHandle",
+            "FreeLibrary",
+            "ExitProcess",
+            "lstrlenA",
+            "lstrlenW",
+            "SetUnhandledExceptionFilter",
+            "CreateThread",
+            "GetCommandLineA",
+            "GetModuleFileNameA",
+            "GetModuleFileNameW",
+            "HeapAlloc",
+            "GetProcessHeap",
+        }
+    )
+)
+
+NTDLL_EXPORTS: tuple[str, ...] = tuple(
+    sorted(
+        {
+            "NtSetInformationThread",
+            "NtQueryInformationProcess",
+            "NtAllocateVirtualMemory",
+            "NtProtectVirtualMemory",
+            "NtWriteVirtualMemory",
+            "NtClose",
+            "RtlAddVectoredExceptionHandler",
+            "RtlRemoveVectoredExceptionHandler",
+            "RtlZeroMemory",
+            "RtlCopyMemory",
+            "NtDelayExecution",
+            "NtQuerySystemInformation",
+            "LdrLoadDll",
+        }
+    )
+)
+
 ModuleSpec = tuple[str, str, int, int]
 
 
@@ -266,6 +334,172 @@ def _populate_ldr_32(
     return str_cursor
 
 
+def _build_synthetic_dll_image(
+    dll_name: str,
+    dll_base: int,
+    export_names: tuple[str, ...],
+    *,
+    is_64: bool,
+    allocate_stub: Callable[[str], int | None] | None = None,
+) -> bytes:
+    """Build a minimal valid PE32+/PE32 image with IMAGE_EXPORT_DIRECTORY and trampolines."""
+    img = bytearray(SYNTHETIC_DLL_IMAGE_SIZE)
+    names = sorted(set(export_names))
+    num = len(names)
+
+    # 1. IMAGE_DOS_HEADER (MZ + e_lfanew = 0x80)
+    e_lfanew = 0x80
+    img[0:2] = b"MZ"
+    struct.pack_into("<I", img, 0x3C, e_lfanew)
+
+    # 2. IMAGE_EXPORT_DIRECTORY + EAT + ENT + EOT + ASCII strings at SYNTHETIC_EXPORT_DIR_RVA
+    eat_rva = SYNTHETIC_EXPORT_DIR_RVA + 0x28
+    ent_rva = eat_rva + num * 4
+    eot_rva = ent_rva + num * 4
+    str_rva = (eot_rva + num * 2 + 3) & ~3
+
+    dll_name_rva = str_rva
+    dll_name_bytes = dll_name.encode("ascii") + b"\x00"
+    img[str_rva : str_rva + len(dll_name_bytes)] = dll_name_bytes
+    str_rva += len(dll_name_bytes)
+
+    for idx, api_name in enumerate(names):
+        tramp_rva = SYNTHETIC_TRAMPOLINE_RVA + idx * SYNTHETIC_TRAMPOLINE_STRIDE
+        struct.pack_into("<I", img, eat_rva + idx * 4, tramp_rva)
+        struct.pack_into("<I", img, ent_rva + idx * 4, str_rva)
+        struct.pack_into("<H", img, eot_rva + idx * 2, idx)
+
+        api_bytes = api_name.encode("ascii") + b"\x00"
+        img[str_rva : str_rva + len(api_bytes)] = api_bytes
+        str_rva += len(api_bytes)
+
+        slot_addr = allocate_stub(api_name) if allocate_stub is not None else None
+        if slot_addr is not None:
+            if is_64:
+                # movabs rax, <slot_addr>; jmp rax; nop * 4
+                tramp = b"\x48\xb8" + struct.pack("<Q", slot_addr) + b"\xff\xe0" + b"\x90" * 4
+            else:
+                # mov eax, <slot_addr>; jmp eax; nop * 9
+                tramp = (
+                    b"\xb8"
+                    + struct.pack("<I", slot_addr & 0xFFFF_FFFF)
+                    + b"\xff\xe0"
+                    + b"\x90" * 9
+                )
+        else:
+            # xor eax, eax; ret; nop * 13
+            tramp = b"\x31\xc0\xc3" + b"\x90" * 13
+        img[tramp_rva : tramp_rva + len(tramp)] = tramp
+
+    export_dir_size = str_rva - SYNTHETIC_EXPORT_DIR_RVA
+    struct.pack_into(
+        "<IIHHIIIIIII",
+        img,
+        SYNTHETIC_EXPORT_DIR_RVA,
+        0,  # Characteristics
+        0,  # TimeDateStamp
+        0,  # MajorVersion
+        0,  # MinorVersion
+        dll_name_rva,  # Name
+        1,  # Base (ordinal base)
+        num,  # NumberOfFunctions
+        num,  # NumberOfNames
+        eat_rva,  # AddressOfFunctions
+        ent_rva,  # AddressOfNames
+        eot_rva,  # AddressOfNameOrdinals
+    )
+
+    # 3. IMAGE_NT_HEADERS64 / IMAGE_NT_HEADERS32
+    img[e_lfanew : e_lfanew + 4] = b"PE\x00\x00"
+    opt_size = 240 if is_64 else 224
+    machine = 0x8664 if is_64 else 0x014C
+    characteristics = 0x2022 if is_64 else 0x2102
+    struct.pack_into(
+        "<HHIIIHH",
+        img,
+        e_lfanew + 4,
+        machine,
+        2,  # NumberOfSections (.edata, .text)
+        0,
+        0,
+        0,
+        opt_size,
+        characteristics,
+    )
+
+    opt_off = e_lfanew + 24
+    code_size = SYNTHETIC_DLL_IMAGE_SIZE - SYNTHETIC_TRAMPOLINE_RVA
+    if is_64:
+        struct.pack_into("<H", img, opt_off + 0x00, 0x020B)  # PE32+
+        struct.pack_into("<BB", img, opt_off + 0x02, 14, 0)
+        struct.pack_into("<III", img, opt_off + 0x04, code_size, 0x1000, 0)
+        struct.pack_into(
+            "<II", img, opt_off + 0x10, SYNTHETIC_TRAMPOLINE_RVA, SYNTHETIC_TRAMPOLINE_RVA
+        )
+        struct.pack_into("<Q", img, opt_off + 0x18, dll_base)
+        struct.pack_into("<II", img, opt_off + 0x20, 0x1000, 0x200)
+        struct.pack_into("<HHHHHH", img, opt_off + 0x28, 6, 0, 0, 0, 6, 0)
+        struct.pack_into("<III", img, opt_off + 0x38, SYNTHETIC_DLL_IMAGE_SIZE, 0x400, 0)
+        struct.pack_into("<HH", img, opt_off + 0x44, 3, 0)
+        struct.pack_into("<QQQQ", img, opt_off + 0x48, 0x100000, 0x1000, 0x100000, 0x1000)
+        struct.pack_into("<II", img, opt_off + 0x68, 0, 16)
+        struct.pack_into("<II", img, opt_off + 0x70, SYNTHETIC_EXPORT_DIR_RVA, export_dir_size)
+    else:
+        struct.pack_into("<H", img, opt_off + 0x00, 0x010B)  # PE32
+        struct.pack_into("<BB", img, opt_off + 0x02, 14, 0)
+        struct.pack_into("<III", img, opt_off + 0x04, code_size, 0x1000, 0)
+        struct.pack_into(
+            "<III",
+            img,
+            opt_off + 0x10,
+            SYNTHETIC_TRAMPOLINE_RVA,
+            SYNTHETIC_TRAMPOLINE_RVA,
+            SYNTHETIC_EXPORT_DIR_RVA,
+        )
+        struct.pack_into("<I", img, opt_off + 0x1C, dll_base & 0xFFFF_FFFF)
+        struct.pack_into("<II", img, opt_off + 0x20, 0x1000, 0x200)
+        struct.pack_into("<HHHHHH", img, opt_off + 0x28, 6, 0, 0, 0, 6, 0)
+        struct.pack_into("<III", img, opt_off + 0x38, SYNTHETIC_DLL_IMAGE_SIZE, 0x400, 0)
+        struct.pack_into("<HH", img, opt_off + 0x44, 3, 0)
+        struct.pack_into("<IIII", img, opt_off + 0x48, 0x100000, 0x1000, 0x100000, 0x1000)
+        struct.pack_into("<II", img, opt_off + 0x58, 0, 16)
+        struct.pack_into("<II", img, opt_off + 0x60, SYNTHETIC_EXPORT_DIR_RVA, export_dir_size)
+
+    # 4. Section headers (.edata, .text)
+    sec_off = opt_off + opt_size
+    struct.pack_into(
+        "<8sIIIIIIHHI",
+        img,
+        sec_off,
+        b".edata\x00\x00",
+        0x1000,
+        SYNTHETIC_EXPORT_DIR_RVA,
+        0x1000,
+        SYNTHETIC_EXPORT_DIR_RVA,
+        0,
+        0,
+        0,
+        0,
+        0x40000040,
+    )
+    struct.pack_into(
+        "<8sIIIIIIHHI",
+        img,
+        sec_off + 40,
+        b".text\x00\x00\x00",
+        code_size,
+        SYNTHETIC_TRAMPOLINE_RVA,
+        code_size,
+        SYNTHETIC_TRAMPOLINE_RVA,
+        0,
+        0,
+        0,
+        0,
+        0x60000020,
+    )
+    return bytes(img)
+
+
 def setup_windows_peb(
     uc: Uc,
     *,
@@ -275,8 +509,9 @@ def setup_windows_peb(
     stack_base: int = 0,
     stack_top: int = 0,
     sample_name: str = "sample.exe",
+    allocate_stub: Callable[[str], int | None] | None = None,
 ) -> WindowsPebLayout:
-    """Map and populate a minimal Windows TEB, PEB, PEB_LDR_DATA, and segment base."""
+    """Map and populate a minimal Windows TEB, PEB, PEB_LDR_DATA, synthetic DLL images, and segment base."""
     region_base = PEB_BASE_64 if is_64 else PEB_BASE_32
     map_range(region_base, PEB_REGION_SIZE)
     uc.mem_write(region_base, b"\x00" * PEB_REGION_SIZE)
@@ -297,9 +532,28 @@ def setup_windows_peb(
 
     module_specs: list[ModuleSpec] = [
         (sample_name, f"C:\\{sample_name}", img_base, 0x10000),
-        ("ntdll.dll", "C:\\Windows\\System32\\ntdll.dll", ntdll_base, 0x200000),
-        ("kernel32.dll", "C:\\Windows\\System32\\kernel32.dll", kernel32_base, 0x100000),
+        ("ntdll.dll", "C:\\Windows\\System32\\ntdll.dll", ntdll_base, SYNTHETIC_DLL_IMAGE_SIZE),
+        (
+            "kernel32.dll",
+            "C:\\Windows\\System32\\kernel32.dll",
+            kernel32_base,
+            SYNTHETIC_DLL_IMAGE_SIZE,
+        ),
     ]
+
+    for dll_name, dll_base, exports in (
+        ("ntdll.dll", ntdll_base, NTDLL_EXPORTS),
+        ("kernel32.dll", kernel32_base, KERNEL32_EXPORTS),
+    ):
+        map_range(dll_base, SYNTHETIC_DLL_IMAGE_SIZE)
+        dll_image = _build_synthetic_dll_image(
+            dll_name,
+            dll_base,
+            exports,
+            is_64=is_64,
+            allocate_stub=allocate_stub,
+        )
+        uc.mem_write(dll_base, dll_image)
 
     if is_64:
         _populate_teb_peb_64(uc, teb_addr, peb_addr, ldr_addr, img_base, stack_base, stack_top)
@@ -477,6 +731,59 @@ def _stub_get_system_time_as_file_time(eng: StubEngine, uc: Uc) -> int:
     return 0
 
 
+def _stub_nt_query_information_process(eng: StubEngine, uc: Uc) -> int:
+    info_ptr = eng.read_arg(2)
+    info_len = min(eng.read_arg(3), 0x10000)
+    ret_len_ptr = eng.read_arg(4)
+    if info_ptr != 0 and info_len > 0:
+        with contextlib.suppress(UcError):
+            uc.mem_write(info_ptr, b"\x00" * info_len)
+    if ret_len_ptr != 0:
+        with contextlib.suppress(UcError):
+            uc.mem_write(ret_len_ptr, struct.pack("<I", info_len))
+    return 0
+
+
+def _stub_create_thread(_eng: StubEngine, _uc: Uc) -> int:
+    return 0x100
+
+
+def _stub_get_process_heap(eng: StubEngine, _uc: Uc) -> int:
+    return eng.heap_base
+
+
+def _stub_heap_alloc(eng: StubEngine, _uc: Uc) -> int:
+    dw_flags = eng.read_arg(1)
+    dw_bytes = eng.read_arg(2)
+    zero_fill = bool(dw_flags & 0x08)  # HEAP_ZERO_MEMORY
+    return eng.alloc_heap(dw_bytes, alignment=16, zero_fill=zero_fill)
+
+
+def _stub_exit_process(eng: StubEngine, uc: Uc) -> None:
+    eng.stopped_by_stub = "ExitProcess"
+    uc.emu_stop()
+    return None
+
+
+def _stub_rtl_zero_memory(eng: StubEngine, uc: Uc) -> int:
+    dst = eng.read_arg(0)
+    length = min(eng.read_arg(1), 4 * 1024 * 1024)
+    if dst != 0 and length > 0:
+        with contextlib.suppress(UcError):
+            uc.mem_write(dst, b"\x00" * length)
+    return 0
+
+
+def _stub_rtl_copy_memory(eng: StubEngine, uc: Uc) -> int:
+    dst = eng.read_arg(0)
+    src = eng.read_arg(1)
+    length = min(eng.read_arg(2), 4 * 1024 * 1024)
+    if dst != 0 and src != 0 and length > 0:
+        with contextlib.suppress(UcError):
+            uc.mem_write(dst, bytes(uc.mem_read(src, length)))
+    return 0
+
+
 WINAPI_STUBS: dict[str, StubHandler] = {
     "lstrlenA": _stub_lstrlen_a,
     "lstrlenW": _stub_lstrlen_w,
@@ -508,4 +815,16 @@ WINAPI_STUBS: dict[str, StubHandler] = {
     "FreeLibrary": _stub_return_one,
     "CloseHandle": _stub_return_one,
     "GetProcAddress": _stub_get_proc_address,
+    "NtSetInformationThread": _stub_return_zero,
+    "NtQueryInformationProcess": _stub_nt_query_information_process,
+    "NtClose": _stub_return_zero,
+    "NtDelayExecution": _stub_return_zero,
+    "RtlAddVectoredExceptionHandler": _stub_return_one,
+    "RtlRemoveVectoredExceptionHandler": _stub_return_one,
+    "RtlZeroMemory": _stub_rtl_zero_memory,
+    "RtlCopyMemory": _stub_rtl_copy_memory,
+    "CreateThread": _stub_create_thread,
+    "GetProcessHeap": _stub_get_process_heap,
+    "HeapAlloc": _stub_heap_alloc,
+    "ExitProcess": _stub_exit_process,
 }

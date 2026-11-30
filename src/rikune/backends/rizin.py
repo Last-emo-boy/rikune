@@ -13,12 +13,15 @@ from rikune.core.models import (
     BasicBlock,
     BinaryDiffEntry,
     BinaryDiffResult,
+    BinaryMetadata,
     CfgResult,
     DecompileResult,
     FunctionInfo,
     XrefEntry,
 )
 from rikune.core.store import SQLiteStore
+from rikune.static.disasm import vaddr_to_file_offset
+from rikune.static.formats import parse_binary_metadata
 
 
 def parse_address(value: str | int) -> int | None:
@@ -375,55 +378,123 @@ class RizinBackend:
     ) -> BinaryDiffResult:
         fns_a = [f for f in self.list_functions(sample_a_path, sample_a_sha256) if not f.is_import]
         fns_b = [f for f in self.list_functions(sample_b_path, sample_b_sha256) if not f.is_import]
-
-        map_a = {_strip_symbol_prefix(f.name): f for f in fns_a}
-        map_b = {_strip_symbol_prefix(f.name): f for f in fns_b}
-
-        entries: list[BinaryDiffEntry] = []
-        counts = {"matched": 0, "modified": 0, "only_a": 0, "only_b": 0}
-
-        for key in sorted(set(map_a) | set(map_b)):
-            fa = map_a.get(key)
-            fb = map_b.get(key)
-            if fa and fb:
-                max_sz = max(fa.size, fb.size, 1)
-                size_sim = 1.0 - abs(fa.size - fb.size) / max_sz
-                edge_delta = abs(fa.callees_count - fb.callees_count) + abs(
-                    fa.callers_count - fb.callers_count
-                )
-                sim = round(max(0.0, size_sim - 0.05 * edge_delta), 3)
-                status: Literal["matched", "modified", "only_a", "only_b"] = (
-                    "matched" if sim >= 0.98 and fa.size == fb.size else "modified"
-                )
-                counts[status] += 1
-                entries.append(
-                    BinaryDiffEntry(
-                        status=status,
-                        name_a=fa.name,
-                        addr_a=fa.address,
-                        name_b=fb.name,
-                        addr_b=fb.address,
-                        similarity=sim,
-                    )
-                )
-            elif fa:
-                counts["only_a"] += 1
-                entries.append(
-                    BinaryDiffEntry(status="only_a", name_a=fa.name, addr_a=fa.address, similarity=0.0)
-                )
-            elif fb:
-                counts["only_b"] += 1
-                entries.append(
-                    BinaryDiffEntry(status="only_b", name_b=fb.name, addr_b=fb.address, similarity=0.0)
-                )
-
-        return BinaryDiffResult(
-            sample_a=sample_a_sha256,
-            sample_b=sample_b_sha256,
-            backend=self.name,
-            summary=counts,
-            entries=entries,
+        return compute_function_diff(
+            sample_a_path,
+            sample_a_sha256,
+            fns_a,
+            sample_b_path,
+            sample_b_sha256,
+            fns_b,
+            self.name,
         )
+
+
+def _load_binary_for_diff(path: Path) -> tuple[bytes | None, BinaryMetadata | None]:
+    try:
+        if not path.is_file():
+            return None, None
+        raw = path.read_bytes()
+    except OSError:
+        return None, None
+    try:
+        meta = parse_binary_metadata(path)
+    except Exception:
+        meta = BinaryMetadata(file_format="raw")
+    return raw, meta
+
+
+def _slice_function_bytes(
+    fn: FunctionInfo,
+    raw: bytes | None,
+    meta: BinaryMetadata | None,
+) -> bytes:
+    if raw is None or meta is None or fn.size <= 0:
+        return b""
+    offset = vaddr_to_file_offset(fn.address, meta)
+    if offset is None and meta.file_format in ("raw", "wasm") and 0 <= fn.address < len(raw):
+        offset = fn.address
+    if offset is None or offset < 0 or offset >= len(raw):
+        return b""
+    return raw[offset : offset + fn.size]
+
+
+def compute_function_diff(
+    sample_a_path: Path,
+    sample_a_sha256: str,
+    fns_a: list[FunctionInfo],
+    sample_b_path: Path,
+    sample_b_sha256: str,
+    fns_b: list[FunctionInfo],
+    backend_name: str,
+) -> BinaryDiffResult:
+    """Compute byte-aware function diff between two samples, falling back to size+edge."""
+    raw_a, meta_a = _load_binary_for_diff(sample_a_path)
+    raw_b, meta_b = _load_binary_for_diff(sample_b_path)
+
+    map_a = {_strip_symbol_prefix(f.name): f for f in fns_a if not f.is_import}
+    map_b = {_strip_symbol_prefix(f.name): f for f in fns_b if not f.is_import}
+
+    entries: list[BinaryDiffEntry] = []
+    counts = {"matched": 0, "modified": 0, "only_a": 0, "only_b": 0}
+
+    for key in sorted(set(map_a) | set(map_b)):
+        fa = map_a.get(key)
+        fb = map_b.get(key)
+        if fa and fb:
+            max_sz = max(fa.size, fb.size, 1)
+            size_sim = 1.0 - abs(fa.size - fb.size) / max_sz
+            edge_delta = abs(fa.callees_count - fb.callees_count) + abs(
+                fa.callers_count - fb.callers_count
+            )
+
+            bytes_a = _slice_function_bytes(fa, raw_a, meta_a)
+            bytes_b = _slice_function_bytes(fb, raw_b, meta_b)
+
+            status: Literal["matched", "modified", "only_a", "only_b"]
+            if bytes_a and bytes_b:
+                if bytes_a == bytes_b and fa.size == fb.size:
+                    status = "matched"
+                    sim = 1.0
+                else:
+                    byte_sim = sum(
+                        1 for x, y in zip(bytes_a, bytes_b, strict=False) if x == y
+                    ) / max(len(bytes_a), len(bytes_b), 1)
+                    raw_sim = max(0.0, min(byte_sim, size_sim) - 0.05 * edge_delta)
+                    sim = min(0.999, round(raw_sim, 3))
+                    status = "modified"
+            else:
+                sim = round(max(0.0, size_sim - 0.05 * edge_delta), 3)
+                status = "matched" if sim >= 0.98 and fa.size == fb.size else "modified"
+
+            counts[status] += 1
+            entries.append(
+                BinaryDiffEntry(
+                    status=status,
+                    name_a=fa.name,
+                    addr_a=fa.address,
+                    name_b=fb.name,
+                    addr_b=fb.address,
+                    similarity=sim,
+                )
+            )
+        elif fa:
+            counts["only_a"] += 1
+            entries.append(
+                BinaryDiffEntry(status="only_a", name_a=fa.name, addr_a=fa.address, similarity=0.0)
+            )
+        elif fb:
+            counts["only_b"] += 1
+            entries.append(
+                BinaryDiffEntry(status="only_b", name_b=fb.name, addr_b=fb.address, similarity=0.0)
+            )
+
+    return BinaryDiffResult(
+        sample_a=sample_a_sha256,
+        sample_b=sample_b_sha256,
+        backend=backend_name,
+        summary=counts,
+        entries=entries,
+    )
 
 
 _PDG_LINE_RE = re.compile(r"^\s*(?:[│|]\s*)?(?:Usage:\s*)?pdg(?:\b|\[|\?)")

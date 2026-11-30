@@ -27,6 +27,7 @@ def extract_strings(
     exclude_executable: bool = False,
     offset: int = 0,
     limit: int = 100,
+    max_string_length: int = 512,
 ) -> list[StringHit]:
     data = path.read_bytes()
     min_len = max(2, min_length)
@@ -49,6 +50,11 @@ def extract_strings(
             return needle_lower in text.lower()
         return True
 
+    def _truncate(text: str) -> str:
+        if max_string_length > 0 and len(text) > max_string_length:
+            return f"{text[:max_string_length]}... [truncated {len(text) - max_string_length} chars]"
+        return text
+
     def _build_hit(
         file_offset: int,
         encoding: Literal["ascii", "utf-16le"],
@@ -68,7 +74,7 @@ def extract_strings(
             offset=file_offset,
             virtual_address=vaddr,
             encoding=encoding,
-            value=val,
+            value=_truncate(val),
             section=sec.name if sec is not None else None,
         )
 

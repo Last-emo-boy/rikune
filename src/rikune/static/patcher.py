@@ -16,10 +16,12 @@ from rikune.static.formats import parse_binary_metadata
 _X86_ARCHES = frozenset({"x86", "x86_64", "amd64", "x64", "i386", "ia32"})
 _ARM64_ARCHES = frozenset({"arm64", "aarch64"})
 _ARM_ARCHES = frozenset({"arm", "arm32"})
+_WASM_ARCHES = frozenset({"wasm", "wasm32", "wasm64"})
 
 _X86_NOP = b"\x90"
 _ARM64_NOP = b"\x1f\x20\x03\xd5"
 _ARM_NOP = b"\x00\xf0\x20\xe3"
+_WASM_NOP = b"\x01"
 
 _X86_JCC_MNEMONICS: tuple[str, ...] = (
     "jo", "jno", "jb", "jae", "je", "jne", "jbe", "ja",
@@ -65,6 +67,8 @@ def _normalize_arch(metadata: BinaryMetadata, sample: SampleRecord) -> str:
         return "arm64"
     if raw in _ARM_ARCHES:
         return "arm"
+    if raw in _WASM_ARCHES:
+        return "wasm32"
     return raw or "unknown"
 
 
@@ -123,6 +127,8 @@ def _build_nop_bytes(arch: str, length: int | None) -> bytes:
         if length % 4 != 0:
             raise ValueError(f"ARM NOP length must be a multiple of 4 bytes, got {length}.")
         return _ARM_NOP * (length // 4)
+    if arch in _WASM_ARCHES:
+        return _WASM_NOP * length
     raise ValueError(f"NOP patching is not supported for architecture '{arch}'.")
 
 

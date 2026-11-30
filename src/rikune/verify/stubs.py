@@ -38,10 +38,13 @@ from rikune.core.models import BinaryMetadata
 from rikune.verify.peb import (
     DEFAULT_IMAGE_BASE_32,
     DEFAULT_IMAGE_BASE_64,
+    KERNEL32_EXPORTS,
+    NTDLL_EXPORTS,
     PAGE_SIZE,
     PEB_BASE_32,
     PEB_BASE_64,
     PEB_REGION_SIZE,
+    SYNTHETIC_DLL_IMAGE_SIZE,
     SYNTHETIC_DYNAMIC_MOD_BASE_32,
     SYNTHETIC_DYNAMIC_MOD_BASE_64,
     SYNTHETIC_KERNEL32_BASE_32,
@@ -204,6 +207,7 @@ class StubEngine:
 
         # Bump allocator lives inside the isolated Unicorn heap after caller-allocated args.
         self.heap_cursor = (heap_cursor + 0xF) & ~0xF
+        self.heap_base = self.heap_cursor
         self.heap_end = heap_end
 
         self._handlers: dict[str, StubHandler] = dict(_BUILTIN_STUBS)
@@ -253,11 +257,16 @@ class StubEngine:
             stack_base=stack_base,
             stack_top=stack_top,
             sample_name=sample_name,
+            allocate_stub=self.allocate_dynamic_stub,
         )
         self.peb_layout = layout
         self._modules.sync_layout(layout)
         self.image_base = self._modules.image_base
         return layout
+
+    def is_stub_address(self, addr: int) -> bool:
+        """Return True if `addr` lies in the StubEngine trap region or a hooked import stub."""
+        return addr in self._slots_by_addr or (self.stub_base <= addr < self.stub_code_end)
 
     def resolve_module_handle(
         self,
@@ -849,6 +858,8 @@ _BUILTIN_STUBS: dict[str, StubHandler] = {
 __all__ = [
     "DEFAULT_IMAGE_BASE_32",
     "DEFAULT_IMAGE_BASE_64",
+    "KERNEL32_EXPORTS",
+    "NTDLL_EXPORTS",
     "PAGE_SIZE",
     "PEB_BASE_32",
     "PEB_BASE_64",
@@ -858,6 +869,7 @@ __all__ = [
     "STUB_CODE_SIZE",
     "STUB_DATA_SIZE",
     "STUB_SLOT_SIZE",
+    "SYNTHETIC_DLL_IMAGE_SIZE",
     "SYNTHETIC_DYNAMIC_MOD_BASE_32",
     "SYNTHETIC_DYNAMIC_MOD_BASE_64",
     "SYNTHETIC_KERNEL32_BASE_32",

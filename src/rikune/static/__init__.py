@@ -44,6 +44,7 @@ from rikune.static.unpacker import (
     is_upx_available,
     unpack_sample,
 )
+from rikune.static.wasm_parser import parse_wasm_bytes
 from rikune.static.yara_scanner import scan_yara
 
 __all__ = [
@@ -81,6 +82,7 @@ __all__ = [
     "parse_dex_bytes",
     "parse_dotnet_bytes",
     "parse_go_pclntab",
+    "parse_wasm_bytes",
     "read_sample_memory",
     "scan_crypto_bytes",
     "scan_crypto_constants",

@@ -21,8 +21,34 @@ app = typer.Typer(
     name="rikune",
     help="Rikune v2 — Verified reverse-engineering engine (CLI + MCP).",
     no_args_is_help=True,
+    pretty_exceptions_enable=False,
 )
 console = Console()
+
+
+def _parse_int_opt(raw: str, label: str) -> int:
+    val = parse_address(raw)
+    if val is None:
+        raise typer.BadParameter(f"Invalid integer/hex for {label}: {raw!r}")
+    return val
+
+
+def _parse_write_mem(items: list[str] | None) -> dict[int, bytes] | None:
+    if not items:
+        return None
+    out: dict[int, bytes] = {}
+    for item in items:
+        if ":" not in item:
+            raise typer.BadParameter(f"Invalid --write-mem '{item}'; expected ADDR:HEX")
+        addr_s, hex_s = item.split(":", 1)
+        addr = parse_address(addr_s)
+        if addr is None:
+            raise typer.BadParameter(f"Invalid address '{addr_s}' in --write-mem '{item}'")
+        try:
+            out[addr] = bytes.fromhex(hex_s.replace(" ", ""))
+        except ValueError as exc:
+            raise typer.BadParameter(f"Invalid hex payload in --write-mem '{item}': {exc}") from exc
+    return out
 
 
 def _emit(data: Any, *, as_json: bool) -> None:
@@ -164,9 +190,10 @@ def strings(
 @app.command("mem")
 def mem_cmd(
     sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    target: str | None = typer.Argument(None, help="Optional positional virtual address (hex/int)."),
     address: str | None = typer.Option(None, "--addr", "-a", help="Virtual address (hex/int)."),
-    offset: int | None = typer.Option(None, "--offset", help="Raw file offset."),
-    length: int = typer.Option(256, "--length", "-l", help="Bytes to read."),
+    offset: str | None = typer.Option(None, "--offset", help="Raw file offset (hex/int)."),
+    length: str = typer.Option("256", "--length", "-l", help="Bytes to read (dec or 0x hex)."),
     fmt: str = typer.Option("hexdump", "--format", "-f", help="hexdump | hex | u32 | u64 | ascii | utf16"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
@@ -176,8 +203,11 @@ def mem_cmd(
     mem_fmt: MemoryFormat = fmt  # type: ignore[assignment]
     eng = _engine()
     try:
-        addr_int = parse_address(address) if address is not None else None
-        res = eng.read_memory(sample, address=addr_int, file_offset=offset, length=length, fmt=mem_fmt)
+        raw_addr = address if address is not None else target
+        addr_int = _parse_int_opt(raw_addr, "address") if raw_addr is not None else None
+        off_int = _parse_int_opt(offset, "--offset") if offset is not None else None
+        len_int = _parse_int_opt(length, "--length")
+        res = eng.read_memory(sample, address=addr_int, file_offset=off_int, length=len_int, fmt=mem_fmt)
         if as_json:
             _emit(res.model_dump(), as_json=True)
             return
@@ -207,23 +237,27 @@ def yara(
 @app.command()
 def disasm(
     sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    target: str | None = typer.Argument(None, help="Optional positional virtual address (hex/int)."),
     address: str | None = typer.Option(None, "--addr", "-a", help="Virtual address (hex/int)."),
-    offset: int | None = typer.Option(None, "--offset", help="Raw file offset."),
-    length: int = typer.Option(128, "--bytes", "-b"),
+    offset: str | None = typer.Option(None, "--offset", help="Raw file offset (hex/int)."),
+    length: str = typer.Option("128", "--bytes", "-b", help="Byte length (dec or 0x hex)."),
     count: int = typer.Option(40, "--count", "-n"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """Disassemble bytes via Capstone with RIP-relative VA & symbol annotations."""
     eng = _engine()
     try:
-        addr_int = parse_address(address) if address is not None else None
+        raw_addr = address if address is not None else target
+        addr_int = _parse_int_opt(raw_addr, "address") if raw_addr is not None else None
+        off_int = _parse_int_opt(offset, "--offset") if offset is not None else None
+        len_int = _parse_int_opt(length, "--bytes")
         insns = [
             i.model_dump()
             for i in eng.disassemble(
                 sample,
                 address=addr_int,
-                file_offset=offset,
-                byte_length=length,
+                file_offset=off_int,
+                byte_length=len_int,
                 max_instructions=count,
             )
         ]
@@ -348,6 +382,9 @@ def emulate(
     read_mem: list[str] = typer.Option(
         None, "--read-mem", help="Read memory after run as LABEL:ADDR:LEN (e.g. out:0x1400277d0:8)."
     ),
+    write_mem: list[str] = typer.Option(
+        None, "--write-mem", help="Seed memory before run as ADDR:HEX (e.g. 0x14000e060:deadbeef)."
+    ),
     pre_call: list[str] = typer.Option(
         None, "--pre-call", help="Initializer function/address to run first in the same Unicorn context."
     ),
@@ -360,6 +397,9 @@ def emulate(
     annotate: bool = typer.Option(False, "--annotate", help="Record verified result as a live annotation."),
     derive_as: str | None = typer.Option(
         None, "--derive-as", help="Capture emulation output buffer as a derived child sample filename."
+    ),
+    derive_image: str | None = typer.Option(
+        None, "--derive-image", help="Write all dirty section modifications back to a derived full binary."
     ),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
@@ -391,6 +431,7 @@ def emulate(
                 raise typer.BadParameter(f"Invalid address/length in --read-mem '{item}'")
             mem_map[label.strip()] = (m_addr, m_len)
 
+        wmem_map = _parse_write_mem(write_mem)
         pre_call_specs = [{"target": pc} for pc in (pre_call or [])]
 
         res = eng.emulate(
@@ -400,6 +441,7 @@ def emulate(
             args=parsed_args,
             registers=reg_map or None,
             read_memory=mem_map or None,
+            write_memory=wmem_map,
             pre_calls=pre_call_specs or None,
             calling_convention=cc,
             max_instructions=max_instructions,
@@ -407,6 +449,7 @@ def emulate(
             stop_on_smc=stop_on_smc,
             record_decoded_as_annotation=annotate,
             derive_filename=derive_as,
+            derive_dirty_image_filename=derive_image,
         )
         _emit(res.model_dump(), as_json=as_json)
     finally:
@@ -521,17 +564,16 @@ def search_bytes_cmd(
 def data_xrefs_cmd(
     sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
     target_va: str = typer.Argument(..., help="Target virtual address (hex/int)."),
-    range_size: int = typer.Option(1, "--range", "-r", help="Match references into [va, va+range)."),
+    range_size: str = typer.Option("1", "--range", "-r", help="Match references into [va, va+range) (dec or 0x hex)."),
     limit: int = typer.Option(100, "--limit", "-n"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """Find code instructions referencing a static data address or table range."""
-    addr = parse_address(target_va)
-    if addr is None:
-        raise typer.BadParameter(f"Invalid target VA: {target_va}")
+    addr = _parse_int_opt(target_va, "target_va")
+    r_int = _parse_int_opt(range_size, "--range")
     eng = _engine()
     try:
-        hits = [h.model_dump() for h in eng.data_xrefs(sample, addr, range_size=range_size, limit=limit)]
+        hits = [h.model_dump() for h in eng.data_xrefs(sample, addr, range_size=r_int, limit=limit)]
         _emit({"count": len(hits), "xrefs": hits}, as_json=as_json)
     finally:
         eng.close()
@@ -651,6 +693,22 @@ def annotate(
         eng.close()
 
 
+@app.command("solve-z3")
+def solve_z3_cmd(
+    var: list[str] = typer.Option(..., "--var", "-v", help="Bitvector variable name(s)."),
+    assertion: list[str] = typer.Option(..., "--assert", "-a", help="SMT-LIB2 assertion expression(s)."),
+    bitwidth: int = typer.Option(32, "--bits", "-b", help="Bitvector width (default 32)."),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Solve bitvector SMT-LIB2 constraints via Z3."""
+    eng = _engine()
+    try:
+        res = eng.solve_z3(variables=var, smt2_assertions=assertion, bitwidth=bitwidth)
+        _emit(res.model_dump(), as_json=as_json)
+    finally:
+        eng.close()
+
+
 @app.command()
 def mcp(
     transport: str = typer.Option("stdio", "--transport", "-t", help="stdio | streamable-http"),
@@ -666,7 +724,18 @@ def mcp(
 
 
 def main() -> None:
-    app()
+    import sys
+
+    try:
+        app()
+    except (ValueError, KeyError, FileNotFoundError, RuntimeError) as exc:
+        if "--json" in sys.argv:
+            typer.echo(
+                json.dumps({"ok": False, "error_type": type(exc).__name__, "error": str(exc)}, indent=2)
+            )
+        else:
+            typer.echo(f"Error ({type(exc).__name__}): {exc}", err=True)
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":

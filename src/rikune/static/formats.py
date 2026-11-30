@@ -1,4 +1,4 @@
-"""Unified PE / ELF / Mach-O static metadata parser built on LIEF."""
+"""Unified PE / ELF / Mach-O / WebAssembly static metadata parser."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from typing import Any, Literal
 import lief
 
 from rikune.core.models import BinaryMetadata, ExportEntry, ImportEntry, SectionInfo
+from rikune.static.wasm_parser import parse_wasm_bytes
 
 lief.logging.disable()
 
@@ -429,9 +430,15 @@ def _parse_macho(binary: lief.MachO.Binary, raw_bytes: bytes, slices: list[str])
 
 
 def parse_binary_metadata(path: Path) -> BinaryMetadata:
-    """Parse PE, ELF, or Mach-O metadata; gracefully fall back to raw metadata."""
+    """Parse PE, ELF, Mach-O, or WebAssembly metadata; gracefully fall back to raw metadata."""
     raw_bytes = path.read_bytes()
     header = raw_bytes[:16]
+
+    if header.startswith(b"\x00asm"):
+        try:
+            return parse_wasm_bytes(raw_bytes)
+        except ValueError:
+            pass
 
     if header[:4] in (
         b"\xfe\xed\xfa\xce",

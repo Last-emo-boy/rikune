@@ -28,6 +28,8 @@ def quick_sniff_format(header: bytes) -> str:
         return "pe"
     if header.startswith(b"\x7fELF"):
         return "elf"
+    if header.startswith(b"\x00asm"):
+        return "wasm"
     if header[:4] in (
         b"\xfe\xed\xfa\xce",
         b"\xce\xfa\xed\xfe",

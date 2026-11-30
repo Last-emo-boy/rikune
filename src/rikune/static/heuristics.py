@@ -335,9 +335,16 @@ def build_static_triage(
         min_length=5,
         exclude_executable=True,
         limit=30,
+        max_string_length=200,
     )
     if not hits:
-        hits = extract_strings(path, metadata=metadata, min_length=5, limit=30)
+        hits = extract_strings(
+            path,
+            metadata=metadata,
+            min_length=5,
+            limit=30,
+            max_string_length=200,
+        )
     top_strings = [h.value for h in hits]
 
     return StaticTriageReport(

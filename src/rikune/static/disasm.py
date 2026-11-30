@@ -46,7 +46,7 @@ _STRING_PREVIEW_MAX_LEN = 64
 
 
 def _capstone_engine(arch: str, bits: int = 64, endianness: str = "little") -> Cs:
-    a = arch.lower()
+    a = arch.strip().lower()
     endian = CS_MODE_BIG_ENDIAN if endianness == "big" else CS_MODE_LITTLE_ENDIAN
     if a in ("x86_64", "amd64", "x64"):
         cs = Cs(CS_ARCH_X86, CS_MODE_64)
@@ -63,7 +63,10 @@ def _capstone_engine(arch: str, bits: int = 64, endianness: str = "little") -> C
     elif a == "riscv32":
         cs = Cs(CS_ARCH_RISCV, CS_MODE_RISCV32)
     else:
-        cs = Cs(CS_ARCH_X86, CS_MODE_64 if bits >= 64 else CS_MODE_32)
+        raise ValueError(
+            f"Unsupported Capstone architecture: '{arch}'. "
+            "Use Rizin/Ghidra backend for non-Capstone ISAs."
+        )
     cs.detail = True
     return cs
 
@@ -75,15 +78,16 @@ def _arm64_reg_key(insn: Any, reg_id: int) -> str:
     return name
 
 
-def _resolve_x86_target(insn: Any) -> tuple[int | None, bool]:
+def _resolve_x86_target(insn: Any, *, bits: int = 64) -> tuple[int | None, bool]:
+    mask = (1 << 64) - 1 if bits >= 64 else 0xFFFFFFFF
     for op in insn.operands:
         if op.type == X86_OP_MEM and op.mem.base == X86_REG_RIP:
-            return int(insn.address + insn.size + op.mem.disp), True
+            return int(insn.address + insn.size + op.mem.disp) & mask, True
 
     if any(g in _BRANCH_GROUPS for g in insn.groups):
         for op in insn.operands:
             if op.type == X86_OP_IMM:
-                return int(op.imm), False
+                return int(op.imm) & mask, False
 
     return None, False
 
@@ -253,45 +257,76 @@ def disassemble_bytes(
     metadata: BinaryMetadata | None = None,
     raw_bytes: bytes | None = None,
     annotations: list[AnnotationRecord] | None = None,
+    resync_on_invalid: bool = True,
 ) -> list[DisasmInstruction]:
     cs = _capstone_engine(arch, bits=bits, endianness=endianness)
     ann_labels, import_map, export_map = _build_lookup_tables(metadata, annotations)
     adrp_pages: dict[str, int] = {}
+    x86_bits = 64 if (cs.mode & CS_MODE_64) else 32
 
     out: list[DisasmInstruction] = []
-    for insn in cs.disasm(code, base_address):
-        target_address: int | None = None
-        is_relative_calc = False
-        if cs.arch == CS_ARCH_X86:
-            target_address, is_relative_calc = _resolve_x86_target(insn)
-        elif cs.arch == CS_ARCH_ARM64:
-            target_address, is_relative_calc = _resolve_arm64_target(insn, adrp_pages)
+    offset = 0
+    total_len = len(code)
 
-        comment: str | None = None
-        if target_address is not None:
-            comment = _build_target_comment(
-                target_address,
-                is_relative_calc=is_relative_calc,
-                ann_labels=ann_labels,
-                import_map=import_map,
-                export_map=export_map,
-                metadata=metadata,
-                raw_bytes=raw_bytes,
+    while offset < total_len and len(out) < max_instructions:
+        cur_addr = base_address + offset
+        remaining = max_instructions - len(out)
+        for insn in cs.disasm(code[offset:], cur_addr, count=remaining):
+            target_address: int | None = None
+            is_relative_calc = False
+            if cs.arch == CS_ARCH_X86:
+                target_address, is_relative_calc = _resolve_x86_target(insn, bits=x86_bits)
+            elif cs.arch == CS_ARCH_ARM64:
+                target_address, is_relative_calc = _resolve_arm64_target(insn, adrp_pages)
+                if target_address is not None:
+                    target_address &= (1 << 64) - 1
+
+            comment: str | None = None
+            if target_address is not None:
+                comment = _build_target_comment(
+                    target_address,
+                    is_relative_calc=is_relative_calc,
+                    ann_labels=ann_labels,
+                    import_map=import_map,
+                    export_map=export_map,
+                    metadata=metadata,
+                    raw_bytes=raw_bytes,
+                )
+
+            out.append(
+                DisasmInstruction(
+                    address=int(insn.address),
+                    mnemonic=insn.mnemonic,
+                    op_str=insn.op_str,
+                    bytes_hex=insn.bytes.hex(),
+                    size=int(insn.size),
+                    target_address=target_address,
+                    comment=comment,
+                )
             )
+            offset += int(insn.size)
+            if len(out) >= max_instructions:
+                break
 
+        if len(out) >= max_instructions or offset >= total_len:
+            break
+        if not resync_on_invalid:
+            break
+
+        b = code[offset]
+        adrp_pages.clear()
         out.append(
             DisasmInstruction(
-                address=int(insn.address),
-                mnemonic=insn.mnemonic,
-                op_str=insn.op_str,
-                bytes_hex=insn.bytes.hex(),
-                size=int(insn.size),
-                target_address=target_address,
-                comment=comment,
+                address=base_address + offset,
+                mnemonic=".byte",
+                op_str=f"0x{b:02x}",
+                bytes_hex=f"{b:02x}",
+                size=1,
+                comment="invalid/unrecognized opcode",
             )
         )
-        if len(out) >= max_instructions:
-            break
+        offset += 1
+
     return out
 
 
@@ -315,6 +350,7 @@ def disassemble_sample(
     max_instructions: int = 64,
     arch_override: str | None = None,
     annotations: list[AnnotationRecord] | None = None,
+    resync_on_invalid: bool = True,
 ) -> list[DisasmInstruction]:
     data = path.read_bytes()
     if file_offset is not None:
@@ -344,4 +380,5 @@ def disassemble_sample(
         metadata=metadata,
         raw_bytes=data,
         annotations=annotations,
+        resync_on_invalid=resync_on_invalid,
     )

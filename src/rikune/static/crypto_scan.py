@@ -139,6 +139,11 @@ _TEA_DELTA: int = 0x9E3779B9
 _TEA_NEG_DELTA: int = 0x61C88647
 _TEA_SUM32: int = 0xC6EF3720
 _TEA_CONTEXT_WINDOW: int = 512
+# Lower 32 bits of the 64-bit SplitMix/Knuth golden-ratio constant 0x9e3779b97f4a7c15.
+_SPLITMIX64_LO_LE: bytes = struct.pack("<I", 0x7F4A7C15)
+_SPLITMIX64_LO_BE: bytes = struct.pack(">I", 0x7F4A7C15)
+_TEA_DELTA_LE: bytes = struct.pack("<I", _TEA_DELTA)
+_TEA_DELTA_BE: bytes = struct.pack(">I", _TEA_DELTA)
 
 
 def _pack_u32(words: tuple[int, ...] | list[int], endian: Literal["<", ">"]) -> bytes:
@@ -462,6 +467,32 @@ def _is_code_or_data_section(sec: SectionInfo | None) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _is_splitmix64_part(data: bytes, offset: int, signature: str) -> bool:
+    """Return True when a 32-bit 0x9e3779b9 match is the upper half of 0x9e3779b97f4a7c15."""
+    if signature == "tea_delta_le":
+        return offset >= 4 and data[offset - 4 : offset] == _SPLITMIX64_LO_LE
+    if signature == "tea_delta_be":
+        return offset + 8 <= len(data) and data[offset + 4 : offset + 8] == _SPLITMIX64_LO_BE
+    return False
+
+
+def _find_non_splitmix(data: bytes, needle: bytes, start: int, end: int) -> bool:
+    sig = (
+        "tea_delta_le"
+        if needle == _TEA_DELTA_LE
+        else ("tea_delta_be" if needle == _TEA_DELTA_BE else "")
+    )
+    pos = start
+    while pos < end:
+        idx = data.find(needle, pos, end)
+        if idx == -1:
+            return False
+        if not sig or not _is_splitmix64_part(data, idx, sig):
+            return True
+        pos = idx + 4
+    return False
+
+
 def _has_tea_context(
     data: bytes,
     offset: int,
@@ -472,9 +503,11 @@ def _has_tea_context(
     hi = bounds[1] if bounds is not None else len(data)
     win_start = max(lo, offset - _TEA_CONTEXT_WINDOW)
     win_end = min(hi, offset + 4 + _TEA_CONTEXT_WINDOW)
-    before = data[win_start:offset]
-    after = data[offset + 4 : win_end]
-    return any(needle in before or needle in after for needle in companions)
+    return any(
+        _find_non_splitmix(data, needle, win_start, offset)
+        or _find_non_splitmix(data, needle, offset + 4, win_end)
+        for needle in companions
+    )
 
 
 def _scan_tea_xtea(
@@ -492,6 +525,8 @@ def _scan_tea_xtea(
             if idx == -1:
                 break
             pos = idx + 4
+            if _is_splitmix64_part(data, idx, signature):
+                continue
 
             va, sec_name, sec = _resolve_location(idx, metadata)
             if has_sections:

@@ -225,6 +225,7 @@ class RikuneEngine:
         regex: bool = False,
         section: str | None = None,
         exclude_executable: bool = False,
+        max_string_length: int = 512,
         offset: int = 0,
         limit: int = 100,
     ) -> list[StringHit]:
@@ -238,6 +239,7 @@ class RikuneEngine:
             regex=regex,
             section=section,
             exclude_executable=exclude_executable,
+            max_string_length=max_string_length,
             offset=offset,
             limit=limit,
         )
@@ -378,6 +380,35 @@ class RikuneEngine:
     # Decompilation, Xrefs, CFG, Diff & Call-Graph Slicing
     # ------------------------------------------------------------------
 
+    def _resolve_symbol_target(self, sample_sha256: str, target: str) -> str:
+        """Resolve live rename annotations, WASM exports, and PE exports to canonical hex addresses."""
+        if parse_address(target) is not None:
+            return target
+        needle = target.strip()
+        needle_lower = needle.lower()
+
+        # 1. Live analyst rename annotations win.
+        anns = self.store.list_annotations(sample_sha256, kind="rename")
+        for ann in reversed(anns):
+            if ann.value == needle or ann.value.lower() == needle_lower:
+                return hex(ann.address)
+
+        # 2. WASM function exports / PE/ELF exports / .pdata names.
+        meta = self.get_metadata(sample_sha256)
+        for wf in meta.extra.get("wasm_functions", []):
+            wname = str(wf.get("name", ""))
+            if wname and (wname == needle or wname.lower() == needle_lower):
+                return hex(int(wf["address"]))
+        for exp in meta.exports:
+            if exp.name == needle or exp.name.lower() == needle_lower:
+                return hex(exp.address)
+        for pf in meta.extra.get("pdata_functions", []):
+            pname = str(pf.get("name", ""))
+            if pname and pname.lower() == needle_lower:
+                return hex(int(pf["address"]))
+
+        return target
+
     def list_functions(
         self,
         sample_id_or_path: str,
@@ -395,6 +426,40 @@ class RikuneEngine:
         be = self.backends.get(backend)
         fns = list(be.list_functions(path, sample.sha256))
         meta = self.get_metadata(sample.sha256)
+
+        # Overlay WASM export names/signatures onto matching code-body addresses.
+        wasm_by_addr = {
+            int(wf["address"]): wf for wf in meta.extra.get("wasm_functions", []) if wf.get("address")
+        }
+        if wasm_by_addr:
+            updated_fns: list[FunctionInfo] = []
+            seen_addrs: set[int] = set()
+            for fn in fns:
+                seen_addrs.add(fn.address)
+                wf = wasm_by_addr.get(fn.address)
+                if wf:
+                    wname = str(wf.get("name", ""))
+                    wsig = wf.get("signature")
+                    updates: dict[str, Any] = {}
+                    if wname and not wname.startswith("func_"):
+                        updates["display_name"] = wname
+                    if wsig and not fn.signature:
+                        updates["signature"] = str(wsig)
+                    updated_fns.append(fn.model_copy(update=updates) if updates else fn)
+                else:
+                    updated_fns.append(fn)
+            for addr, wf in wasm_by_addr.items():
+                if addr not in seen_addrs:
+                    updated_fns.append(
+                        FunctionInfo(
+                            address=addr,
+                            name=str(wf.get("name", f"wasm_{addr:x}")),
+                            size=int(wf.get("size", 0)),
+                            signature=wf.get("signature"),
+                            tags=["wasm"],
+                        )
+                    )
+            fns = updated_fns
 
         if include_pdata:
             known_addrs = {f.address for f in fns}
@@ -449,7 +514,8 @@ class RikuneEngine:
         sample = self.workspace.resolve(sample_id_or_path)
         be = self.backends.get(backend)
         path = self.workspace.sample_path(sample)
-        res = be.decompile(path, sample.sha256, target, include_disasm=include_disasm)
+        resolved_target = self._resolve_symbol_target(sample.sha256, target)
+        res = be.decompile(path, sample.sha256, resolved_target, include_disasm=include_disasm)
         anns = self.store.list_annotations(sample.sha256)
         known = be.list_functions(path, sample.sha256)
         return apply_overlay_to_decompile(res, anns, known_functions=known)
@@ -463,7 +529,8 @@ class RikuneEngine:
     ) -> dict[str, list[XrefEntry]]:
         sample = self.workspace.resolve(sample_id_or_path)
         be = self.backends.get(backend)
-        return be.xrefs(self.workspace.sample_path(sample), sample.sha256, target)
+        resolved_target = self._resolve_symbol_target(sample.sha256, target)
+        return be.xrefs(self.workspace.sample_path(sample), sample.sha256, resolved_target)
 
     def cfg(
         self,
@@ -474,7 +541,8 @@ class RikuneEngine:
     ) -> CfgResult:
         sample = self.workspace.resolve(sample_id_or_path)
         be = self.backends.get(backend)
-        return be.cfg(self.workspace.sample_path(sample), sample.sha256, target)
+        resolved_target = self._resolve_symbol_target(sample.sha256, target)
+        return be.cfg(self.workspace.sample_path(sample), sample.sha256, resolved_target)
 
     def diff_binaries(
         self,
@@ -646,6 +714,17 @@ class RikuneEngine:
     # Verification: Unicorn Micro-Emulation & angr/Z3 Symbolic Solving
     # ------------------------------------------------------------------
 
+    def _extract_imp_annotations(self, sample_sha256: str) -> dict[int, str]:
+        """Collect manual IAT bindings from `imp_<api>` / `imp.<api>` rename annotations."""
+        mapping: dict[int, str] = {}
+        for ann in self.store.list_annotations(sample_sha256, kind="rename"):
+            val = ann.value.strip()
+            if val.startswith(("imp_", "imp.")):
+                api = val[4:].strip()
+                if api:
+                    mapping[ann.address] = api
+        return mapping
+
     def emulate(
         self,
         sample_id_or_path: str,
@@ -655,6 +734,9 @@ class RikuneEngine:
         args: list[Any] | None = None,
         registers: dict[str, int] | None = None,
         read_memory: dict[str, tuple[int, int]] | None = None,
+        write_memory: dict[int, bytes] | None = None,
+        manual_iat_map: dict[int, str] | None = None,
+        auto_bind_imp_annotations: bool = True,
         pre_calls: list[dict[str, Any]] | None = None,
         max_instructions: int = 10000,
         calling_convention: str | None = None,
@@ -664,13 +746,16 @@ class RikuneEngine:
         derive_filename: str | None = None,
         derive_memory_label: str | None = None,
         derive_write_index: int | None = None,
+        derive_dirty_image_filename: str | None = None,
+        set_oep: int | None = None,
     ) -> EmulationResult:
         sample = self.workspace.resolve(sample_id_or_path)
         path = self.workspace.sample_path(sample)
         meta = self.get_metadata(sample.sha256)
 
         def _resolve_target_addr(spec: str | int) -> int:
-            addr = parse_address(spec)
+            resolved_str = self._resolve_symbol_target(sample.sha256, str(spec))
+            addr = parse_address(resolved_str)
             if addr is not None:
                 return addr
             be = self.backends.get("auto")
@@ -709,6 +794,12 @@ class RikuneEngine:
                     entry["end_address"] = _resolve_target_addr(entry["end_address"])
                 resolved_pre_calls.append(entry)
 
+        merged_iat: dict[int, str] = {}
+        if auto_bind_imp_annotations:
+            merged_iat.update(self._extract_imp_annotations(sample.sha256))
+        if manual_iat_map:
+            merged_iat.update(manual_iat_map)
+
         result = emulate_function(
             path,
             meta,
@@ -717,11 +808,15 @@ class RikuneEngine:
             args=args,
             registers=registers,
             read_memory=read_memory,
+            write_memory=write_memory,
+            manual_iat_map=merged_iat or None,
             pre_calls=resolved_pre_calls,
             max_instructions=max_instructions,
             calling_convention=calling_convention,
             enable_stubs=enable_stubs,
             stop_on_smc=stop_on_smc,
+            dump_dirty_sections=bool(derive_dirty_image_filename),
+            set_oep=set_oep,
         )
 
         if record_decoded_as_annotation and result.ok:
@@ -747,7 +842,31 @@ class RikuneEngine:
                 source="unicorn",
             )
 
-        if derive_filename and result.ok:
+        if derive_dirty_image_filename and "__dirty_image__" in result.memory_reads:
+            dirty_info = result.memory_reads["__dirty_image__"]
+            raw_hex = dirty_info.get("hex", "")
+            if raw_hex:
+                img_bytes = bytes.fromhex(raw_hex)
+                child = self.derive_sample(
+                    sample.sha256,
+                    data=img_bytes,
+                    filename=derive_dirty_image_filename,
+                    derivation_note=(
+                        f"dirty image dump ({dirty_info.get('dirty_bytes_written', 0)} bytes in "
+                        f"{dirty_info.get('sections_modified', [])})"
+                    ),
+                )
+                # Strip huge image hex from JSON response once persisted as derived sample!
+                dirty_info.pop("hex", None)
+                result.memory_reads["__derived_sample__"] = {
+                    "sha256": child.sha256,
+                    "filename": child.filename,
+                    "size": child.size,
+                    "file_format": child.file_format,
+                    "dirty_bytes_written": dirty_info.get("dirty_bytes_written", 0),
+                    "sections_modified": dirty_info.get("sections_modified", []),
+                }
+        elif derive_filename and result.ok:
             effective_label = derive_memory_label
             if effective_label is None and stop_on_smc and "__smc_oep__" in result.memory_reads:
                 effective_label = "__smc_oep__"
@@ -780,6 +899,7 @@ class RikuneEngine:
         end_address: int | None = None,
         args: list[Any] | None = None,
         registers: dict[str, int] | None = None,
+        write_memory: dict[int, bytes] | None = None,
         pre_calls: list[dict[str, Any]] | None = None,
         breakpoints: list[int] | None = None,
         watch_regs: list[str] | None = None,
@@ -796,7 +916,8 @@ class RikuneEngine:
         meta = self.get_metadata(sample.sha256)
 
         def _resolve_target_addr(spec: str | int) -> int:
-            addr = parse_address(spec)
+            resolved_str = self._resolve_symbol_target(sample.sha256, str(spec))
+            addr = parse_address(resolved_str)
             if addr is not None:
                 return addr
             be = self.backends.get("auto")
@@ -841,6 +962,7 @@ class RikuneEngine:
             end_address=end_address,
             args=args,
             registers=registers,
+            write_memory=write_memory,
             pre_calls=resolved_pre_calls,
             breakpoints=breakpoints,
             watch_regs=watch_regs,
@@ -867,12 +989,13 @@ class RikuneEngine:
         path = self.workspace.sample_path(sample)
         meta = self.get_metadata(sample.sha256)
         be = self.backends.get(backend)
+        resolved_target = self._resolve_symbol_target(sample.sha256, target)
         return batch_decrypt_callsites(
             path,
             sample.sha256,
             meta,
             be,
-            target,
+            resolved_target,
             store=self.store if persist_annotations else None,
             persist_annotations=persist_annotations,
             max_call_sites=max_call_sites,

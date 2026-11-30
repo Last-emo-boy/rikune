@@ -60,11 +60,10 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Literal
 
-from rikune.backends.rizin import _dedup_xrefs, _strip_symbol_prefix, parse_address
+from rikune.backends.rizin import _dedup_xrefs, compute_function_diff, parse_address
 from rikune.core.models import (
     AnnotationRecord,
     BasicBlock,
-    BinaryDiffEntry,
     BinaryDiffResult,
     CfgResult,
     DecompileResult,
@@ -661,58 +660,14 @@ class ExternalBridgeBackend:
     ) -> BinaryDiffResult:
         fns_a = [f for f in self.list_functions(sample_a_path, sample_a_sha256) if not f.is_import]
         fns_b = [f for f in self.list_functions(sample_b_path, sample_b_sha256) if not f.is_import]
-
-        map_a = {_strip_symbol_prefix(f.name): f for f in fns_a}
-        map_b = {_strip_symbol_prefix(f.name): f for f in fns_b}
-
-        entries: list[BinaryDiffEntry] = []
-        counts = {"matched": 0, "modified": 0, "only_a": 0, "only_b": 0}
-
-        for key in sorted(set(map_a) | set(map_b)):
-            fa = map_a.get(key)
-            fb = map_b.get(key)
-            if fa and fb:
-                max_sz = max(fa.size, fb.size, 1)
-                size_sim = 1.0 - abs(fa.size - fb.size) / max_sz
-                edge_delta = abs(fa.callees_count - fb.callees_count) + abs(
-                    fa.callers_count - fb.callers_count
-                )
-                sim = round(max(0.0, size_sim - 0.05 * edge_delta), 3)
-                status: Literal["matched", "modified", "only_a", "only_b"] = (
-                    "matched" if sim >= 0.98 and fa.size == fb.size else "modified"
-                )
-                counts[status] += 1
-                entries.append(
-                    BinaryDiffEntry(
-                        status=status,
-                        name_a=fa.name,
-                        addr_a=fa.address,
-                        name_b=fb.name,
-                        addr_b=fb.address,
-                        similarity=sim,
-                    )
-                )
-            elif fa:
-                counts["only_a"] += 1
-                entries.append(
-                    BinaryDiffEntry(
-                        status="only_a", name_a=fa.name, addr_a=fa.address, similarity=0.0
-                    )
-                )
-            elif fb:
-                counts["only_b"] += 1
-                entries.append(
-                    BinaryDiffEntry(
-                        status="only_b", name_b=fb.name, addr_b=fb.address, similarity=0.0
-                    )
-                )
-
-        return BinaryDiffResult(
-            sample_a=sample_a_sha256,
-            sample_b=sample_b_sha256,
-            backend=self.name,
-            summary=counts,
-            entries=entries,
+        return compute_function_diff(
+            sample_a_path,
+            sample_a_sha256,
+            fns_a,
+            sample_b_path,
+            sample_b_sha256,
+            fns_b,
+            self.name,
         )
 
     # ------------------------------------------------------------------
