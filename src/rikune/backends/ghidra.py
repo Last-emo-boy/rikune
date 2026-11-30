@@ -166,6 +166,7 @@ class GhidraBackend:
             address=addr,
             name=str(data.get("name", target)),
             signature=data.get("signature"),
+            output_kind="pseudocode",
             pseudocode=str(data.get("pseudocode") or data.get("code") or ""),
             disassembly=data.get("disassembly") if include_disasm else None,
             callers=callers,

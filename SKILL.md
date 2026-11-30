@@ -10,10 +10,13 @@ Use Rikune's orthogonal primitives instead of guessing from raw dumps. Every non
 ## 1. Intake & Static Triage
 
 1. Call `sample_open(path)` to ingest the binary into the SHA-256 read-only workspace.
-2. Call `static_triage(sample)` to inspect format (PE/ELF/Mach-O), architecture, hardening, high-entropy sections, suspicious imports, and heuristic findings.
-3. If the binary looks packed or has suspicious markers:
-   - Run `yara_scan(sample)` with built-in or custom rules.
-   - Run `strings_search(sample, query=...)` for targeted keywords (URLs, keys, error messages, format markers).
+2. Call `static_triage(sample)` to inspect format (PE/ELF/Mach-O), architecture, hardening, high-entropy sections, suspicious imports, crypto constants, PE64 `.pdata` counts, Go/Rust metadata, and clean non-executable top strings.
+3. Inspect targeted data & patterns:
+   - Run `strings_search(sample, section=".rdata", exclude_executable=True)` to avoid `.text` noise and get virtual addresses.
+   - Run `memory_read(sample, address="0x...", length=256, fmt="hexdump" | "u64" | "u32" | "ascii")` to inspect VM bytecode tables, S-Boxes, jump tables, or `.bss` regions directly by VA.
+   - Run `disassemble_bytes(sample, address="0x...")` for RIP-relative / ADRP target VA resolution with inline import/annotation/string comments.
+   - Run `yara_scan(sample)` with built-in or inline rules.
+   - Use `tool_search(query=...)` anytime to find the best tool for a specific reverse-engineering goal.
 
 ## 2. Token-Efficient Code Exploration
 
@@ -29,17 +32,18 @@ Avoid dumping hundreds of functions blindly:
 
 When you identify a decryption routine, checksum, hash, or validation gate:
 
-1. **Micro-emulate with Unicorn (with libc/WinAPI stubs + synthetic Windows TEB/PEB + SMC/OEP trap)**:
-   - Call `emulate_function(sample, target, args=[...], enable_stubs=True, stop_on_smc=False, record_annotation=True)`.
+1. **Micro-emulate with Unicorn (with libc/WinAPI stubs + synthetic Windows TEB/PEB + `pre_calls` + SMC/OEP trap)**:
+   - Call `emulate_function(sample, target, args=[...], pre_calls=[...], read_memory={...}, enable_stubs=True, stop_on_smc=False, record_annotation=True)`.
+   - Use `pre_calls=[{"target": "0x..."}]` when a binary needs an initializer (e.g., VM dispatch table setup) run in the same Unicorn memory context before calling `target`.
    - Set `stop_on_smc=True` on self-decrypting stubs/packers to pause automatically when execution enters freshly written code (OEP) and capture the decrypted stage into `__smc_oep__` (auto-selected when `derive_filename` is provided).
-   - Common imports (`strlen`, `strcmp`, `memcpy`, `memset`, `malloc`, `fwrite`, `VirtualAlloc`, `VirtualProtect`, `IsDebuggerPresent`, `LoadLibraryA/W`, `GetModuleHandleA/W`, `GetProcAddress`, `dlopen`, `dlsym`, etc.) and `gs:[0x60]` / `fs:[0x30]` PEB walks are automatically supported.
+   - Common imports (`strlen`, `strcmp`, `memcpy`, `memset`, `malloc`, `fwrite`, `VirtualAlloc`, `VirtualProtect`, `IsDebuggerPresent`, `CheckRemoteDebuggerPresent`, `GetCurrentProcess`, `GetCurrentThread`, `GetThreadContext`, `QueryPerformanceCounter`, `LoadLibraryA/W`, `GetModuleHandleA/W`, `GetProcAddress`, `dlopen`, `dlsym`, etc.) and `gs:[0x60]` / `fs:[0x30]` PEB walks are automatically supported; unimplemented PE IAT slots safely log and return `0` instead of crashing.
    - Pass integers directly, strings as plain strings, hex payloads as `"hex:deadbeef"`, or output scratch buffers as `"buf:128"`.
    - Pass `derive_filename="stage2.bin"` to directly register captured output memory as a derived child sample in `sample_lineage`.
 2. **Batch call-site decryption & API hash resolution**:
    - Call `emulate_batch_decrypt(sample, target)` on any string/config decryptor to automatically recover caller arguments, execute every call-site in Unicorn, and persist `[VERIFIED]` decoded strings.
    - Call `resolve_api_hashes(sample, hashes=[...], scan_function=..., hash_function=...)` to invert ROR13/ROR7/DJB2/SDBM/FNV1a/CRC32 constants or dynamically emulate custom binary hash functions in Unicorn.
-3. **Symbolic path solving (when `angr` extra is installed)**:
-   - Call `solve_symbolic(sample, start_address, find_addresses=[...], avoid_addresses=[...], verify_with_unicorn=True)` to invert multi-branch checks and cross-verify the solved input in Unicorn.
+3. **Symbolic & SMT constraint solving**:
+   - Call `solve_z3(variables=[...], smt2_assertions=[...], bitwidth=8)` for direct bitvector inversion (keygen/checksum constraints), or `solve_symbolic(sample, start_address, find_addresses=[...], avoid_addresses=[...], verify_with_unicorn=True)` when `angr` is installed.
 4. **Unpack & derive child samples**:
    - Call `unpack_sample(sample)` for supported packers (e.g., UPX), or `sample_derive(parent_sample, hex_bytes, filename, derivation_note)` for carved payloads, so lineage is tracked in `sample_lineage(sample)`.
 

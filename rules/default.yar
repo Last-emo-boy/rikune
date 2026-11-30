@@ -1,33 +1,54 @@
 /*
     Default YARA Rule Set
-    
-    This is a basic rule set for testing purposes.
-    Contains simple rules to detect common patterns.
-*/
 
-rule Test_Rule
-{
-    meta:
-        description = "Test rule for YARA scanning"
-        author = "MCP Server"
-        date = "2024-01-01"
-        
-    strings:
-        $test_string = "This program cannot be run in DOS mode" ascii
-        
-    condition:
-        $test_string
-}
+    Clean structural rules for basic binary format identification.
+*/
 
 rule PE_File
 {
     meta:
-        description = "Detects PE files"
-        author = "MCP Server"
-        
+        description = "Detects PE files by MZ header magic"
+        author = "Rikune"
+
     strings:
         $mz = "MZ"
-        
+
     condition:
         $mz at 0
+}
+
+rule ELF_File
+{
+    meta:
+        description = "Detects ELF binaries by 0x7F ELF magic"
+        author = "Rikune"
+
+    strings:
+        $elf = { 7F 45 4C 46 }
+
+    condition:
+        $elf at 0
+}
+
+rule MachO_File
+{
+    meta:
+        description = "Detects Mach-O and Fat Mach-O binaries by header magic"
+        author = "Rikune"
+
+    strings:
+        $mh_magic = { FE ED FA CE }
+        $mh_cigam = { CE FA ED FE }
+        $mh_magic_64 = { FE ED FA CF }
+        $mh_cigam_64 = { CF FA ED FE }
+        $fat_magic = { CA FE BA BE }
+        $fat_cigam = { BE BA FE CA }
+
+    condition:
+        $mh_magic at 0 or
+        $mh_cigam at 0 or
+        $mh_magic_64 at 0 or
+        $mh_cigam_64 at 0 or
+        $fat_magic at 0 or
+        $fat_cigam at 0
 }

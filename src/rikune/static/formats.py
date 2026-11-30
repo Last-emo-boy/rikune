@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import platform
+import struct
 import warnings
 from pathlib import Path
 from typing import Any, Literal
@@ -87,11 +88,84 @@ def _detect_compiler_hints(raw_bytes: bytes, section_names: list[str]) -> list[s
     return hints
 
 
+_MAX_PDATA_FUNCTIONS = 10_000
+_MAX_PDATA_FUNC_SIZE = 0x1000000
+
+
+def _extract_pe64_pdata(
+    binary: lief.PE.Binary,
+    raw_bytes: bytes,
+    image_base: int,
+    *,
+    max_entries: int = _MAX_PDATA_FUNCTIONS,
+) -> list[dict[str, Any]]:
+    """Parse PE32+ .pdata RUNTIME_FUNCTION records (12-byte begin/end/unwind RVAs)."""
+    if binary.optional_header.magic != lief.PE.PE_TYPE.PE32_PLUS:
+        return []
+
+    pdata_bytes = b""
+    try:
+        exc_dir = binary.data_directory(lief.PE.DataDirectory.TYPES.EXCEPTION_TABLE)
+    except Exception:
+        exc_dir = None
+
+    if exc_dir is not None and exc_dir.rva > 0 and exc_dir.size >= 12:
+        try:
+            file_off = binary.rva_to_offset(int(exc_dir.rva))
+        except Exception:
+            file_off = -1
+        if isinstance(file_off, int) and 0 <= file_off < len(raw_bytes):
+            end_off = min(len(raw_bytes), file_off + int(exc_dir.size))
+            pdata_bytes = raw_bytes[file_off:end_off]
+
+    if len(pdata_bytes) < 12:
+        for sec in binary.sections:
+            if _as_str(sec.name).lower() == ".pdata":
+                sec_off = int(sec.offset)
+                sec_raw_size = int(sec.size)
+                sec_vsize = int(sec.virtual_size)
+                read_len = min(sec_vsize, sec_raw_size) if sec_vsize > 0 else sec_raw_size
+                if 0 <= sec_off < len(raw_bytes) and read_len >= 12:
+                    pdata_bytes = raw_bytes[sec_off : min(len(raw_bytes), sec_off + read_len)]
+                break
+
+    if len(pdata_bytes) < 12:
+        return []
+
+    entries: list[dict[str, Any]] = []
+    seen_addrs: set[int] = set()
+    limit_bytes = (len(pdata_bytes) // 12) * 12
+    for off in range(0, limit_bytes, 12):
+        begin_rva, end_rva, _unwind_rva = struct.unpack_from("<III", pdata_bytes, off)
+        if not (0 < begin_rva < end_rva):
+            continue
+        func_size = end_rva - begin_rva
+        if func_size > _MAX_PDATA_FUNC_SIZE:
+            continue
+        va = image_base + begin_rva
+        if va in seen_addrs:
+            continue
+        seen_addrs.add(va)
+        entries.append(
+            {
+                "address": va,
+                "size": func_size,
+                "name": f"pdata_{va:x}",
+            }
+        )
+        if len(entries) >= max_entries:
+            break
+
+    return entries
+
+
 def _parse_pe(binary: lief.PE.Binary, raw_bytes: bytes) -> BinaryMetadata:
     machine = str(binary.header.machine)
     arch, bits = _normalize_arch(machine)
     if bits == 0:
         bits = 64 if binary.optional_header.magic == lief.PE.PE_TYPE.PE32_PLUS else 32
+
+    image_base = int(binary.optional_header.imagebase)
 
     sections: list[SectionInfo] = []
     for sec in binary.sections:
@@ -103,7 +177,7 @@ def _parse_pe(binary: lief.PE.Binary, raw_bytes: bytes) -> BinaryMetadata:
         sections.append(
             SectionInfo(
                 name=_as_str(sec.name),
-                virtual_address=int(binary.optional_header.imagebase + sec.virtual_address),
+                virtual_address=int(image_base + sec.virtual_address),
                 virtual_size=int(sec.virtual_size),
                 raw_offset=int(sec.offset),
                 raw_size=int(sec.size),
@@ -119,11 +193,16 @@ def _parse_pe(binary: lief.PE.Binary, raw_bytes: bytes) -> BinaryMetadata:
         libraries.append(lib_name)
         for entry in imp.entries:
             fn_name = _as_str(entry.name) or f"ordinal_{entry.ordinal}"
+            raw_iat = int(getattr(entry, "iat_address", 0) or 0)
+            if raw_iat > 0:
+                iat_va: int | None = raw_iat if raw_iat >= image_base else image_base + raw_iat
+            else:
+                iat_va = None
             imports.append(
                 ImportEntry(
                     library=lib_name,
                     name=fn_name,
-                    address=int(entry.iat_address) if getattr(entry, "iat_address", 0) else None,
+                    address=iat_va,
                 )
             )
 
@@ -135,7 +214,7 @@ def _parse_pe(binary: lief.PE.Binary, raw_bytes: bytes) -> BinaryMetadata:
                 exports.append(
                     ExportEntry(
                         name=_as_str(e.name) or f"ordinal_{e.ordinal}",
-                        address=int(binary.optional_header.imagebase + e.address),
+                        address=int(image_base + e.address),
                         ordinal=int(e.ordinal),
                     )
                 )
@@ -145,12 +224,15 @@ def _parse_pe(binary: lief.PE.Binary, raw_bytes: bytes) -> BinaryMetadata:
     is_nx = bool(dll_chars & 0x0100)
     has_canary = bool(binary.has_configuration and getattr(binary.load_configuration, "security_cookie", 0))
 
+    pdata_functions = _extract_pe64_pdata(binary, raw_bytes, image_base)
+
     extra: dict[str, Any] = {
         "subsystem": str(binary.optional_header.subsystem),
         "has_signature": bool(getattr(binary, "has_signatures", False)),
         "has_tls": bool(binary.has_tls),
         "has_debug": bool(binary.has_debug),
         "timestamp": int(binary.header.time_date_stamps),
+        "pdata_functions": pdata_functions,
     }
 
     return BinaryMetadata(
@@ -158,8 +240,8 @@ def _parse_pe(binary: lief.PE.Binary, raw_bytes: bytes) -> BinaryMetadata:
         arch=arch,
         bits=bits,
         endianness="little",
-        entry_point=int(binary.optional_header.imagebase + binary.optional_header.addressof_entrypoint),
-        image_base=int(binary.optional_header.imagebase),
+        entry_point=int(image_base + binary.optional_header.addressof_entrypoint),
+        image_base=image_base,
         is_pie=is_pie,
         is_nx=is_nx,
         has_canary=has_canary,

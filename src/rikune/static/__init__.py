@@ -16,6 +16,7 @@ from rikune.static.lang_symbols import (
     extract_language_metadata,
     parse_go_pclntab,
 )
+from rikune.static.memory import MemoryReadResult, read_sample_memory
 from rikune.static.strings import extract_strings
 from rikune.static.unpacker import (
     UnpackResult,
@@ -29,6 +30,7 @@ from rikune.static.yara_scanner import scan_yara
 __all__ = [
     "CryptoConstantHit",
     "LanguageMetadata",
+    "MemoryReadResult",
     "RecoveredSymbol",
     "UnpackResult",
     "build_static_triage",
@@ -43,6 +45,7 @@ __all__ = [
     "is_upx_available",
     "parse_binary_metadata",
     "parse_go_pclntab",
+    "read_sample_memory",
     "scan_crypto_bytes",
     "scan_crypto_constants",
     "scan_yara",

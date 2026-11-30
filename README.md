@@ -12,7 +12,7 @@ Single-tool MCP bridges (IDA MCP, Binary Ninja MCP, GhidraMCP, r2mcp) are great 
 2. **Token-Aware Call-Graph Slicing (`call_graph_slice`)**: Instead of dumping thousands of functions into an LLM context, rank high-signal code and slice shortest Entry → Sink paths from string, suspicious API, or detected cryptographic constant anchors (`AES`/`ChaCha20`/`SHA256`/`CRC32`/`SM4`/`TEA`).
 3. **Live Symbol & Type Overlay + Two-Way IDE Interop**: Persisted renames, C prototypes/structs, comments, and `[VERIFIED]` micro-emulation results are overlaid onto every subsequent read, exported safely to IDA Python / Ghidra / Rizin / Markdown, or pushed directly back into live IDA Pro / Ghidra GUI sessions via [`bridges/`](./bridges/README.md).
 4. **Sample Derivation Lineage (`sample_derive` / `sample_lineage` / `unpack_sample`)**: Unpack UPX binaries or capture Unicorn memory/OEP payloads directly as child samples linked to their parent in a SHA-256 read-only vault.
-5. **Native, Lean & Safe**: Runs natively on macOS (Apple Silicon & Intel), Linux, and Windows via Python + `uv` (23 orthogonal MCP tools, built-in prompt-injection guard on untrusted binary output, optional multi-arch Docker).
+5. **Native, Lean & Safe**: Runs natively on macOS (Apple Silicon & Intel), Linux, and Windows via Python + `uv` (27 real orthogonal MCP primitives + `tool_search`, zero stub/plan-only plugins, built-in prompt-injection guard on untrusted binary output, optional multi-arch Docker).
 
 ## Quick Start
 
@@ -34,18 +34,19 @@ uv run rikune status
 uv run rikune open /path/to/binary
 uv run rikune triage /path/to/binary --json
 
-# Search strings, scan YARA, disassemble at entrypoint or address
-uv run rikune strings /path/to/binary -q http
+# Search strings (with VA & section filtering), read memory tables, scan YARA, smart RIP-annotated disasm
+uv run rikune strings /path/to/binary --section .rdata --exclude-exec
+uv run rikune mem /path/to/binary --addr 0x14001f000 --length 64 --format u64
 uv run rikune yara /path/to/binary
-uv run rikune disasm /path/to/binary --count 30
+uv run rikune disasm /path/to/binary --addr 0x140001bb0 --count 30
 
-# Rank functions (with Go pclntab / Rust/C++ demangling), anchor-slice call graph, and decompile
+# Rank functions (merges PE64 .pdata + Go pclntab / Rust/C++ demangling), direct-IAT/crypto slice, decompile
 uv run rikune functions /path/to/binary
 uv run rikune slice /path/to/binary --api-anchor suspicious --crypto-anchors --json
 uv run rikune decompile /path/to/binary validate_candidate
 
-# Micro-emulate (libc/WinAPI stubs + synthetic Windows PEB + optional --stop-on-smc OEP trap)
-uv run rikune emulate /path/to/binary validate_candidate --arg "ABCD-1234-EFGH-5678-IJKL" --annotate --json
+# Micro-emulate (WinAPI/libc stubs + synthetic PEB + --pre-call chaining + --read-mem + --stop-on-smc)
+uv run rikune emulate /path/to/binary 0x140001f00 --pre-call 0x140002290 --read-mem verdict:0x1400277d0:8 --json
 uv run rikune batch-decrypt /path/to/binary emit_encoded --json
 uv run rikune api-hash /path/to/binary --scan-fn resolve_imports --json
 uv run rikune export /path/to/binary --format ida -o apply_symbols.py
@@ -68,12 +69,12 @@ uv run rikune mcp --transport stdio
 }
 ```
 
-MCP exposes **23 orthogonal first-class tools** (strictly bounded <= 25; zero hidden catalogs), plus **3 native MCP Prompts** and **3 read-only MCP Resources**:
-- **Workspace & Unpack**: `engine_status`, `sample_open`, `sample_list`, `sample_derive`, `sample_lineage`, `unpack_sample`
-- **Static**: `static_triage` (incl. crypto constants & Go/Rust metadata), `strings_search`, `yara_scan`, `disassemble_bytes`
-- **Code, Graph & Export**: `functions_list`, `call_graph_slice` (seed/string/API/crypto anchors), `function_decompile`, `function_xrefs`, `binary_diff`, `annotate_symbol` (`rename`/`comment`/`decoded_value`/`tag`/`type`), `export_annotations` (IDA/Ghidra/Rizin/Markdown + optional live IDE bridge push)
-- **Verification**: `emulate_function` (Unicorn + libc/WinAPI stubs + synthetic PEB/TEB + `stop_on_smc` OEP capture + derive), `emulate_batch_decrypt`, `resolve_api_hashes`, `solve_symbolic`
-- **Async & Pagination**: `job_manage`, `artifact_read` (with built-in untrusted-binary prompt-injection guard)
+MCP exposes **27 real executable tools** (zero fake/plan-only stubs, zero hidden proxy layers), plus **3 native MCP Prompts** and **3 read-only MCP Resources**:
+- **Workspace & Unpack**: `engine_status` (incl. Rizin decompiler capability), `sample_open`, `sample_list`, `sample_derive`, `sample_lineage`, `unpack_sample`
+- **Static**: `static_triage` (incl. PE64 `.pdata`, crypto constants & Go/Rust metadata), `strings_search` (VA/section/`exclude_executable`), `memory_read` (`hexdump`/`hex`/`u32`/`u64`/`ascii`/`utf16`), `yara_scan`, `disassemble_bytes` (RIP/ADRP VA + symbol/string inline comments)
+- **Code, Graph & Export**: `functions_list`, `call_graph_slice` (seed/string/direct-IAT API/crypto anchors), `function_decompile` (explicit `output_kind`), `function_xrefs`, `function_cfg`, `binary_diff`, `annotate_symbol` (`rename`/`comment`/`decoded_value`/`tag`/`type`), `export_annotations` (IDA/Ghidra/Rizin/Markdown + optional live IDE bridge push)
+- **Verification**: `emulate_function` (Unicorn + anti-debug/WinAPI/libc stubs + default IAT fallback + synthetic PEB/TEB + `pre_calls` chaining + `stop_on_smc` OEP capture + derive), `emulate_batch_decrypt`, `resolve_api_hashes`, `solve_symbolic`, `solve_z3`
+- **Discovery, Async & Pagination**: `tool_search` (advisory intent lookup), `job_manage`, `artifact_read` (with built-in untrusted-binary prompt-injection guard)
 - **MCP Prompts**: `triage-binary`, `decrypt-and-verify`, `diff-security-patch`
 - **MCP Resources**: `rikune://status`, `rikune://samples`, `rikune://sample/{sha256}/report.md`
 

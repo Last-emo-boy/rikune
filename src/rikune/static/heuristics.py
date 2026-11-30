@@ -66,7 +66,16 @@ IMPORT_CATEGORIES: dict[str, tuple[str, ...]] = {
         "ntqueryinformationprocess",
         "outputdebugstring",
         "gettickcount",
+        "gettickcount64",
         "queryperformancecounter",
+        "getthreadcontext",
+        "setthreadcontext",
+    ),
+    "memory_protection": (
+        "virtualprotect",
+        "virtualprotectex",
+        "ntprotectvirtualmemory",
+        "mprotect",
     ),
     "execution": (
         "createprocess",
@@ -184,9 +193,13 @@ def build_static_triage(
 
     if suspicious_imports:
         for cat, names in suspicious_imports.items():
-            sev: Literal["info", "low", "medium", "high"] = (
-                "high" if cat in ("process_injection", "anti_debug") else "low"
-            )
+            sev: Literal["info", "low", "medium", "high"]
+            if cat in ("process_injection", "anti_debug"):
+                sev = "high"
+            elif cat == "memory_protection":
+                sev = "medium"
+            else:
+                sev = "low"
             findings.append(
                 HeuristicFinding(
                     kind=f"imports_{cat}",
@@ -267,7 +280,15 @@ def build_static_triage(
             )
         )
 
-    hits = extract_strings(path, metadata=metadata, min_length=5, limit=30)
+    hits = extract_strings(
+        path,
+        metadata=metadata,
+        min_length=5,
+        exclude_executable=True,
+        limit=30,
+    )
+    if not hits:
+        hits = extract_strings(path, metadata=metadata, min_length=5, limit=30)
     top_strings = [h.value for h in hits]
 
     return StaticTriageReport(

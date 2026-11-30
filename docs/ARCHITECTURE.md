@@ -17,7 +17,7 @@ src/rikune/
 ├── config.py              # Immutable runtime configuration (paths, backend detection, budgets)
 ├── engine.py              # RikuneEngine facade composing all subsystems
 ├── cli.py                 # Typer CLI (human Rich tables + `--json` for scripts/agents)
-├── mcp_server.py          # Thin MCPServer (23 orthogonal tools + 3 prompts + 3 resources, stdio & streamable-http)
+├── mcp_server.py          # Thin MCPServer (27 real executable tools + tool_search + 3 prompts + 3 resources)
 ├── core/
 │   ├── models.py          # Pure Pydantic domain schemas (no I/O)
 │   ├── store.py           # Minimal 5-table SQLite persistence (samples, annotations, artifacts, jobs, backend_cache)
@@ -25,12 +25,13 @@ src/rikune/
 │   ├── guard.py           # Response size cap -> artifact spill + untrusted-binary prompt-injection guard
 │   └── jobs.py            # Lightweight ThreadPoolExecutor background runner
 ├── static/
-│   ├── formats.py         # Unified PE / ELF / Mach-O parser (LIEF, truncated-ELF safe)
+│   ├── formats.py         # Unified PE/ELF/Mach-O parser (LIEF, PE VA imports + PE64 .pdata recovery)
+│   ├── memory.py          # VA/offset static memory reader (hexdump/hex/u32/u64/ascii/utf16 + .bss zero-fill)
 │   ├── crypto_scan.py     # Zero-dependency crypto & compression constant scanner (AES/ChaCha20/SHA256/CRC32/SM4/TEA)
 │   ├── lang_symbols.py    # Go .gopclntab recovery + pure-Python Rust/Itanium C++ demangler
 │   ├── heuristics.py      # Shannon entropy, suspicious import tagging, crypto & language findings, packer hints
-│   ├── strings.py         # ASCII & UTF-16LE string extractor with section mapping
-│   ├── disasm.py          # Capstone raw/offset/virtual-address disassembler
+│   ├── strings.py         # ASCII & UTF-16LE string extractor with VA, section, and exclude_executable filters
+│   ├── disasm.py          # Capstone disassembler with RIP/ADRP target VA resolution + inline symbol/string comments
 │   ├── unpacker.py        # Real UPX unpacker + emulation memory payload extraction -> derived samples
 │   └── yara_scanner.py    # YARA-X scanner (inline rules or rules directory)
 ├── backends/

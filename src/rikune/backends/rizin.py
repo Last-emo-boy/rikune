@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from pathlib import Path
 from typing import Any, Literal
@@ -44,9 +45,62 @@ class RizinBackend:
         self.store = store
         # Lightweight in-memory function-table cache keyed by sample sha256.
         self._fn_cache: dict[str, list[dict[str, Any]]] = {}
+        self._decompiler_status: dict[str, Any] | None = None
 
     def is_available(self) -> bool:
         return bool(self.config.rizin_bin)
+
+    def decompiler_status(self) -> dict[str, Any]:
+        """Probe available Rizin decompiler plugins once and cache on the instance."""
+        if self._decompiler_status is not None:
+            return dict(self._decompiler_status)
+
+        unavailable: dict[str, Any] = {
+            "available": False,
+            "has_pdg": False,
+            "has_pdc": False,
+            "mode": "disassembly_only",
+        }
+        if not self.config.rizin_bin:
+            self._decompiler_status = unavailable
+            return dict(unavailable)
+
+        try:
+            proc = subprocess.run(
+                [
+                    self.config.rizin_bin,
+                    "-q",
+                    "-e",
+                    "scr.color=0",
+                    "-c",
+                    "Lc; pd?",
+                    "--",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=min(self.config.command_timeout_s, 15),
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            self._decompiler_status = unavailable
+            return dict(unavailable)
+
+        if proc.returncode != 0 and not proc.stdout.strip():
+            self._decompiler_status = unavailable
+            return dict(unavailable)
+
+        has_pdg, has_pdc = _parse_decompiler_probe(proc.stdout)
+        mode: Literal["pdg", "pdc", "disassembly_only"] = (
+            "pdg" if has_pdg else ("pdc" if has_pdc else "disassembly_only")
+        )
+        status: dict[str, Any] = {
+            "available": True,
+            "has_pdg": has_pdg,
+            "has_pdc": has_pdc,
+            "mode": mode,
+        }
+        self._decompiler_status = status
+        return dict(status)
 
     def _run(self, sample_path: Path, commands: str, *, timeout: int | None = None) -> str:
         if not self.config.rizin_bin:
@@ -173,13 +227,22 @@ class RizinBackend:
                 return DecompileResult.model_validate(cached)
 
         # Try rz-ghidra (`pdg`), fall back to built-in `pdc`, then annotated disassembly (`pdf`).
+        output_kind: Literal["pseudocode", "disassembly_fallback"] = "pseudocode"
         pseudocode = self._run(sample_path, f"aaa; pdg @ {addr}").strip()
-        if not pseudocode or "Unknown command" in pseudocode or len(pseudocode) < 12:
+        if not _is_valid_decompile_output(pseudocode, "pdg"):
             pseudocode = self._run(sample_path, f"aaa; pdc @ {addr}").strip()
-        if not pseudocode or len(pseudocode) < 12:
-            pseudocode = self._run(sample_path, f"aaa; pdf @ {addr}").strip()
+            if not _is_valid_decompile_output(pseudocode, "pdc"):
+                pseudocode = self._run(sample_path, f"aaa; pdf @ {addr}").strip()
+                output_kind = "disassembly_fallback"
 
-        disasm = self._run(sample_path, f"aaa; pdf @ {addr}").strip() if include_disasm else None
+        if include_disasm:
+            disasm: str | None = (
+                pseudocode
+                if output_kind == "disassembly_fallback"
+                else self._run(sample_path, f"aaa; pdf @ {addr}").strip()
+            )
+        else:
+            disasm = None
         xref_map = self.xrefs(sample_path, sample_sha256, hex(addr))
 
         result = DecompileResult(
@@ -187,6 +250,7 @@ class RizinBackend:
             address=addr,
             name=name,
             signature=raw_fn.get("signature") if raw_fn else None,
+            output_kind=output_kind,
             pseudocode=pseudocode,
             disassembly=disasm,
             callers=xref_map["callers"],
@@ -360,6 +424,40 @@ class RizinBackend:
             summary=counts,
             entries=entries,
         )
+
+
+_PDG_LINE_RE = re.compile(r"^\s*(?:[│|]\s*)?(?:Usage:\s*)?pdg(?:\b|\[|\?)")
+_PDC_LINE_RE = re.compile(r"^\s*(?:[│|]\s*)?(?:Usage:\s*)?pdc(?:\b|\[|\?)")
+_GHIDRA_PLUGIN_RE = re.compile(r"^\s*(?:rz-)?ghidra\s*:", re.IGNORECASE)
+
+
+def _is_valid_decompile_output(text: str, cmd: str) -> bool:
+    stripped = text.strip()
+    if not stripped or len(stripped) < 12:
+        return False
+    low = stripped.lower()
+    error_markers = (
+        f"command '{cmd}' does not exist",
+        "unknown command",
+        "error while executing command",
+        "displaying the help of command 'pd'",
+        "usage: pd[?]",
+    )
+    return not any(marker in low for marker in error_markers)
+
+
+def _parse_decompiler_probe(stdout: str) -> tuple[bool, bool]:
+    has_pdg = False
+    has_pdc = False
+    for line in stdout.splitlines():
+        low = line.lower()
+        if "does not exist" in low or "unknown command" in low or "error while" in low:
+            continue
+        if _PDG_LINE_RE.match(line) or _GHIDRA_PLUGIN_RE.match(line):
+            has_pdg = True
+        if _PDC_LINE_RE.match(line):
+            has_pdc = True
+    return has_pdg, has_pdc
 
 
 def _strip_symbol_prefix(name: str) -> str:

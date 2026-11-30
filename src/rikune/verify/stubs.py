@@ -219,8 +219,20 @@ class StubEngine:
         self.resolved_procs: dict[str, int] = {}
         self.stopped_by_stub: str | None = None
         self.last_error: str | None = None
+        self._qpc_counter = 1_000_000
+        self._tick_counter = 10_000
 
         self._init_pages()
+
+    def next_qpc(self, step: int = 1000) -> int:
+        """Return a monotonically increasing 64-bit performance counter value."""
+        self._qpc_counter += step
+        return self._qpc_counter
+
+    def next_tick(self, step: int = 15) -> int:
+        """Return a monotonically increasing millisecond tick count."""
+        self._tick_counter += step
+        return self._tick_counter
 
     def setup_peb(
         self,
@@ -346,7 +358,13 @@ class StubEngine:
         )
         self._hook_installed = True
 
-    def _patch_pointer_slot(self, slot_addr: int, raw_name: str) -> bool:
+    def _patch_pointer_slot(
+        self,
+        slot_addr: int,
+        raw_name: str,
+        *,
+        allow_fallback: bool = False,
+    ) -> bool:
         canonical = normalize_symbol_name(raw_name)
         if not canonical or slot_addr <= 0:
             return False
@@ -356,6 +374,8 @@ class StubEngine:
             target_addr = self._data_addrs.get(canonical)
         else:
             target_addr = self.allocate_stub_slot(raw_name)
+            if target_addr is None and allow_fallback:
+                target_addr = self.allocate_dynamic_stub(raw_name, default_return=0)
 
         if target_addr is None:
             return False
@@ -381,14 +401,18 @@ class StubEngine:
             self._install_pe(parsed, patched_slots, patched_symbols)
 
         # Fallback: patch any import entries with explicit addresses in BinaryMetadata.
+        is_pe = metadata.file_format == "pe" or isinstance(parsed, lief.PE.Binary)
         for imp in metadata.imports:
-            if imp.address and imp.address not in patched_slots:
-                addr = int(imp.address)
-                if metadata.file_format == "pe" and metadata.image_base and addr < metadata.image_base:
-                    addr = metadata.image_base + addr
-                if self._patch_pointer_slot(addr, imp.name):
-                    patched_slots.add(addr)
-                    patched_symbols.add(normalize_symbol_name(imp.name))
+            if not imp.address:
+                continue
+            addr = int(imp.address)
+            if is_pe and metadata.image_base and addr < metadata.image_base:
+                addr = metadata.image_base + addr
+            if addr not in patched_slots and self._patch_pointer_slot(
+                addr, imp.name, allow_fallback=is_pe
+            ):
+                patched_slots.add(addr)
+                patched_symbols.add(normalize_symbol_name(imp.name))
 
         return len(patched_slots)
 
@@ -523,19 +547,28 @@ class StubEngine:
             import_lists.extend(binary.delay_imports)
 
         for imp in import_lists:
-            for entry in imp.entries:
+            dll_name = _as_str(getattr(imp, "name", ""))
+            delay_iat_base = int(getattr(imp, "iat", 0) or 0)
+            for idx, entry in enumerate(imp.entries):
                 raw_name = _as_str(getattr(entry, "name", ""))
+                if not raw_name and getattr(entry, "is_ordinal", False):
+                    ordinal = int(getattr(entry, "ordinal", 0) or 0)
+                    if ordinal:
+                        prefix = f"{dll_name}!" if dll_name else ""
+                        raw_name = f"{prefix}ordinal_{ordinal}"
                 if not raw_name:
                     continue
                 iat_addr = int(getattr(entry, "iat_address", 0) or 0)
+                if iat_addr == 0 and delay_iat_base != 0:
+                    iat_addr = delay_iat_base + idx * self.ptr_size
                 if iat_addr == 0:
                     continue
                 slot_addr = iat_addr if iat_addr >= imagebase else imagebase + iat_addr
                 if slot_addr not in patched_slots and self._patch_pointer_slot(
-                    slot_addr, raw_name
+                    slot_addr, raw_name, allow_fallback=True
                 ):
                     patched_slots.add(slot_addr)
-                    patched_symbols.add(normalize_symbol_name(raw_name))
+                    patched_symbols.add(normalize_symbol_name(raw_name) or raw_name)
 
     # ------------------------------------------------------------------
     # ABI helpers

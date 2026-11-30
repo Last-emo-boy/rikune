@@ -479,12 +479,22 @@ class ExternalBridgeBackend:
             target_name=name,
         )
 
+        raw_pseudocode = str(data.get("pseudocode") or data.get("code") or "")
+        raw_disasm = str(disasm_val) if disasm_val is not None else ""
+        output_kind: Literal["pseudocode", "disassembly_fallback"] = "pseudocode"
+        if not raw_pseudocode.strip() and raw_disasm.strip():
+            raw_pseudocode = raw_disasm
+            output_kind = "disassembly_fallback"
+        elif data.get("output_kind") in ("pseudocode", "disassembly_fallback"):
+            output_kind = data["output_kind"]
+
         result = DecompileResult(
             backend=self.name,
             address=addr,
             name=name,
             signature=data.get("signature"),
-            pseudocode=str(data.get("pseudocode") or data.get("code") or ""),
+            output_kind=output_kind,
+            pseudocode=raw_pseudocode,
             disassembly=disassembly,
             callers=callers,
             callees=callees,

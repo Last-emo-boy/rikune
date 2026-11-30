@@ -106,6 +106,7 @@ class StaticTriageReport(BaseModel):
 
 class StringHit(BaseModel):
     offset: int
+    virtual_address: int | None = None
     encoding: Literal["ascii", "utf-16le"]
     value: str
     section: str | None = None
@@ -125,6 +126,8 @@ class DisasmInstruction(BaseModel):
     op_str: str
     bytes_hex: str
     size: int
+    target_address: int | None = None
+    comment: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -161,6 +164,7 @@ class DecompileResult(BaseModel):
     name: str
     display_name: str | None = None
     signature: str | None = None
+    output_kind: Literal["pseudocode", "disassembly_fallback"] = "pseudocode"
     pseudocode: str
     disassembly: str | None = None
     callers: list[XrefEntry] = Field(default_factory=list)

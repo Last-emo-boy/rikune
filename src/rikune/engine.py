@@ -46,6 +46,7 @@ from rikune.static.lang_symbols import (
     enrich_functions_with_lang_symbols,
     extract_language_metadata,
 )
+from rikune.static.memory import MemoryFormat, MemoryReadResult, read_sample_memory
 from rikune.static.strings import extract_strings
 from rikune.static.unpacker import (
     UnpackResult,
@@ -77,7 +78,8 @@ class RikuneEngine:
         self.jobs = JobRunner(self.store, self.guard, max_workers=self.config.max_workers)
 
         self.backends = BackendRegistry()
-        self.backends.register(RizinBackend(self.config, store=self.store))
+        self._rizin_backend = RizinBackend(self.config, store=self.store)
+        self.backends.register(self._rizin_backend)
         self.backends.register(GhidraBackend(self.config, store=self.store))
         self._bridge_backend = ExternalBridgeBackend(
             self.config.bridge_url,
@@ -101,6 +103,7 @@ class RikuneEngine:
         return {
             "home": str(self.config.home),
             "backends": self.backends.status(),
+            "rizin_decompiler": self._rizin_backend.decompiler_status(),
             "verification": {
                 "unicorn": True,
                 "unicorn_stubs": True,
@@ -210,6 +213,8 @@ class RikuneEngine:
         min_length: int = 4,
         query: str | None = None,
         regex: bool = False,
+        section: str | None = None,
+        exclude_executable: bool = False,
         offset: int = 0,
         limit: int = 100,
     ) -> list[StringHit]:
@@ -221,8 +226,30 @@ class RikuneEngine:
             min_length=min_length,
             query=query,
             regex=regex,
+            section=section,
+            exclude_executable=exclude_executable,
             offset=offset,
             limit=limit,
+        )
+
+    def read_memory(
+        self,
+        sample_id_or_path: str,
+        *,
+        address: int | None = None,
+        file_offset: int | None = None,
+        length: int = 256,
+        fmt: MemoryFormat = "hexdump",
+    ) -> MemoryReadResult:
+        sample = self.workspace.resolve(sample_id_or_path)
+        meta = self.get_metadata(sample.sha256)
+        return read_sample_memory(
+            self.workspace.sample_path(sample),
+            meta,
+            address=address,
+            file_offset=file_offset,
+            length=length,
+            fmt=fmt,
         )
 
     def scan_yara(
@@ -252,6 +279,7 @@ class RikuneEngine:
     ) -> list[DisasmInstruction]:
         sample = self.workspace.resolve(sample_id_or_path)
         meta = self.get_metadata(sample.sha256)
+        anns = self.store.list_annotations(sample.sha256)
         return disassemble_sample(
             self.workspace.sample_path(sample),
             meta,
@@ -260,6 +288,7 @@ class RikuneEngine:
             byte_length=byte_length,
             max_instructions=max_instructions,
             arch_override=arch_override,
+            annotations=anns,
         )
 
     # ------------------------------------------------------------------
@@ -273,6 +302,7 @@ class RikuneEngine:
         backend: str = "auto",
         query: str | None = None,
         include_imports: bool = False,
+        include_pdata: bool = True,
         rank: bool = True,
         offset: int = 0,
         limit: int = 100,
@@ -280,12 +310,28 @@ class RikuneEngine:
         sample = self.workspace.resolve(sample_id_or_path)
         path = self.workspace.sample_path(sample)
         be = self.backends.get(backend)
-        fns = be.list_functions(path, sample.sha256)
+        fns = list(be.list_functions(path, sample.sha256))
+        meta = self.get_metadata(sample.sha256)
+
+        if include_pdata:
+            known_addrs = {f.address for f in fns}
+            for entry in meta.extra.get("pdata_functions", []):
+                p_addr = int(entry.get("address", 0))
+                if p_addr and p_addr not in known_addrs:
+                    known_addrs.add(p_addr)
+                    fns.append(
+                        FunctionInfo(
+                            address=p_addr,
+                            name=str(entry.get("name", f"pdata_{p_addr:x}")),
+                            size=int(entry.get("size", 0)),
+                            tags=["pdata"],
+                        )
+                    )
+
         anns = self.store.list_annotations(sample.sha256)
         fns = apply_overlay_to_functions(fns, anns)
         lang_meta = self._lang_cache.get(sample.sha256)
         if lang_meta is None:
-            meta = self.get_metadata(sample.sha256)
             lang_meta = extract_language_metadata(
                 path,
                 metadata=meta,
@@ -526,6 +572,7 @@ class RikuneEngine:
         args: list[Any] | None = None,
         registers: dict[str, int] | None = None,
         read_memory: dict[str, tuple[int, int]] | None = None,
+        pre_calls: list[dict[str, Any]] | None = None,
         max_instructions: int = 10000,
         calling_convention: str | None = None,
         enable_stubs: bool = True,
@@ -539,12 +586,13 @@ class RikuneEngine:
         path = self.workspace.sample_path(sample)
         meta = self.get_metadata(sample.sha256)
 
-        start_addr = parse_address(target)
-        if start_addr is None:
-            # Resolve function name through an available backend.
+        def _resolve_target_addr(spec: str | int) -> int:
+            addr = parse_address(spec)
+            if addr is not None:
+                return addr
             be = self.backends.get("auto")
             fns = be.list_functions(path, sample.sha256)
-            needle = target.strip().lower()
+            needle = str(spec).strip().lower()
             match = next(
                 (
                     f
@@ -557,8 +605,26 @@ class RikuneEngine:
                 None,
             )
             if match is None:
-                raise KeyError(f"Cannot resolve target '{target}' to an address.")
-            start_addr = match.address
+                raise KeyError(f"Cannot resolve target '{spec}' to an address.")
+            return match.address
+
+        start_addr = _resolve_target_addr(target)
+
+        resolved_pre_calls: list[dict[str, Any]] | None = None
+        if pre_calls:
+            resolved_pre_calls = []
+            for item in pre_calls:
+                entry = dict(item)
+                raw_target = entry.pop("target", None)
+                if "address" in entry and entry["address"] is not None:
+                    entry["address"] = _resolve_target_addr(entry["address"])
+                elif raw_target is not None:
+                    entry["address"] = _resolve_target_addr(raw_target)
+                else:
+                    raise ValueError("Each pre_call must specify 'address' or 'target'.")
+                if entry.get("end_address") is not None:
+                    entry["end_address"] = _resolve_target_addr(entry["end_address"])
+                resolved_pre_calls.append(entry)
 
         result = emulate_function(
             path,
@@ -568,6 +634,7 @@ class RikuneEngine:
             args=args,
             registers=registers,
             read_memory=read_memory,
+            pre_calls=resolved_pre_calls,
             max_instructions=max_instructions,
             calling_convention=calling_convention,
             enable_stubs=enable_stubs,

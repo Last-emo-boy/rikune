@@ -428,6 +428,10 @@ class _WrittenRangeTracker:
         intervals[idx:merge_end_idx] = [(merged_start, merged_end)]
         starts[idx:merge_end_idx] = [merged_start]
 
+    @property
+    def intervals(self) -> list[tuple[int, int]]:
+        return list(self._intervals)
+
     def find_containing(self, address: int, size: int = 1) -> tuple[int, int] | None:
         if not self._written_pages:
             return None
@@ -481,6 +485,47 @@ def _dump_smc_region(uc: Uc, oep_address: int, span: tuple[int, int]) -> dict[st
     }
 
 
+def _setup_call_frame(
+    uc: Uc,
+    *,
+    arch: str,
+    calling_convention: str,
+    stack_base: int,
+    sentinel: int,
+    args: list[Any] | None,
+    registers: dict[str, int] | None,
+    heap_cursor: int,
+) -> tuple[int, dict[str, int]]:
+    """Reset SP/return sentinel, allocate and load ABI arguments, and apply register overrides."""
+    arch_l = arch.lower()
+    sp = stack_base + STACK_SIZE - 0x1000
+    heap_cursor, sp, allocated_ptrs = _prepare_args(
+        uc, arch, calling_convention, args or [], heap_cursor, sp
+    )
+
+    if arch_l in ("x86_64", "amd64", "x64"):
+        sp -= 8
+        uc.mem_write(sp, struct.pack("<Q", sentinel))
+        uc.reg_write(UC_X86_REG_RSP, sp)
+        uc.reg_write(UC_X86_REG_RBP, sp)
+    elif arch_l in ("x86", "i386", "ia32"):
+        sp -= 4
+        uc.mem_write(sp, struct.pack("<I", sentinel))
+        uc.reg_write(UC_X86_REG_ESP, sp)
+        uc.reg_write(UC_X86_REG_EBP, sp)
+    elif arch_l in ("arm64", "aarch64"):
+        uc.reg_write(UC_ARM64_REG_SP, sp)
+        uc.reg_write(UC_ARM64_REG_LR, sentinel)
+
+    reg_table = _reg_map_for_arch(arch)
+    for rname, rval in (registers or {}).items():
+        rid = reg_table.get(rname.lower())
+        if rid is not None:
+            uc.reg_write(rid, int(rval))
+
+    return heap_cursor, allocated_ptrs
+
+
 def emulate_function(
     sample_path: Path,
     metadata: BinaryMetadata,
@@ -496,6 +541,7 @@ def emulate_function(
     enable_stubs: bool = True,
     setup_peb: bool = True,
     stop_on_smc: bool = False,
+    pre_calls: list[dict[str, Any]] | None = None,
 ) -> EmulationResult:
     """Micro-emulate a function inside an isolated Unicorn CPU context mapped from the real binary."""
     arch = arch_override or metadata.arch
@@ -520,9 +566,7 @@ def emulate_function(
     _map_range_safe(uc, mapped, heap_base, HEAP_SIZE)
     _map_range_safe(uc, mapped, sentinel, PAGE_SIZE)
 
-    sp = stack_base + STACK_SIZE - 0x1000
-    heap_cursor, sp, allocated_ptrs = _prepare_args(uc, arch, cc, args or [], heap_base, sp)
-
+    heap_cursor = heap_base
     img_base = metadata.image_base or (0x0000_0001_4000_0000 if is_64 else 0x0040_0000)
 
     stub_engine: StubEngine | None = None
@@ -532,7 +576,7 @@ def emulate_function(
             arch=arch,
             calling_convention=cc,
             is_64=is_64,
-            heap_cursor=max(heap_cursor, heap_base + PAGE_SIZE),
+            heap_cursor=heap_base + PAGE_SIZE,
             heap_end=heap_base + HEAP_SIZE,
             map_range=lambda start, size: _map_range_safe(uc, mapped, start, size),
             image_base=img_base,
@@ -554,89 +598,148 @@ def emulate_function(
             stack_top=stack_base + STACK_SIZE,
         )
 
-    # Set up return sentinel so returning from the function terminates cleanly.
-    if arch_l in ("x86_64", "amd64", "x64"):
-        sp -= 8
-        uc.mem_write(sp, struct.pack("<Q", sentinel))
-        uc.reg_write(UC_X86_REG_RSP, sp)
-        uc.reg_write(UC_X86_REG_RBP, sp)
-    elif arch_l in ("x86", "i386", "ia32"):
-        sp -= 4
-        uc.mem_write(sp, struct.pack("<I", sentinel))
-        uc.reg_write(UC_X86_REG_ESP, sp)
-        uc.reg_write(UC_X86_REG_EBP, sp)
-    elif arch_l in ("arm64", "aarch64"):
-        uc.reg_write(UC_ARM64_REG_SP, sp)
-        uc.reg_write(UC_ARM64_REG_LR, sentinel)
-
-    # Optional explicit register overrides.
-    reg_table = _reg_map_for_arch(arch)
-    for rname, rval in (registers or {}).items():
-        rid = reg_table.get(rname.lower())
-        if rid is not None:
-            uc.reg_write(rid, int(rval))
-
     stop_addr = end_address if end_address is not None else sentinel
-    insn_count = 0
+    total_insn_count = 0
+    phase_insn_count = 0
+    phase_max_instructions = max_instructions
     stop_reason = "completed"
-    writes: list[tuple[int, bytes]] = []
-    smc_tracker = _WrittenRangeTracker() if stop_on_smc else None
+    in_pre_call = False
+    write_tracker = _WrittenRangeTracker()
+    smc_tracker = (
+        write_tracker
+        if stop_on_smc and not pre_calls
+        else (_WrittenRangeTracker() if stop_on_smc else None)
+    )
     smc_oep_entry: dict[str, Any] | None = None
 
     def _on_code(emu: Uc, address: int, size: int, _user: Any) -> None:
-        nonlocal insn_count, stop_reason, smc_oep_entry
+        nonlocal total_insn_count, phase_insn_count, stop_reason, smc_oep_entry
         if smc_oep_entry is not None:
             return
-        if smc_tracker is not None:
+        if not in_pre_call and smc_tracker is not None:
             span = smc_tracker.find_containing(int(address), int(size))
             if span is not None:
                 stop_reason = "smc_oep_reached"
                 smc_oep_entry = _dump_smc_region(emu, int(address), span)
                 emu.emu_stop()
                 return
-        insn_count += 1
-        if insn_count >= max_instructions:
-            stop_reason = "max_instructions_reached"
+        total_insn_count += 1
+        phase_insn_count += 1
+        if phase_insn_count >= phase_max_instructions:
+            if not in_pre_call:
+                stop_reason = "max_instructions_reached"
             emu.emu_stop()
 
-    def _on_write(emu: Uc, _access: int, address: int, size: int, value: int, _user: Any) -> None:
-        # Ignore high-frequency stack frames unless specifically requested; capture heap/data writes.
+    def _on_write(_emu: Uc, _access: int, address: int, size: int, _value: int, _user: Any) -> None:
+        # Ignore high-frequency stack frames; capture coalesced heap/.data/.bss writes.
         if stack_base <= address < stack_base + STACK_SIZE:
             return
-        if smc_tracker is not None:
-            smc_tracker.record(int(address), int(size))
-        if len(writes) < 256:
-            try:
-                raw_val = int(value).to_bytes(max(1, min(size, 8)), "little", signed=False)
-                writes.append((int(address), raw_val))
-            except OverflowError:
-                pass
+        addr_i = int(address)
+        size_i = int(size)
+        write_tracker.record(addr_i, size_i)
+        if smc_tracker is not None and smc_tracker is not write_tracker and not in_pre_call:
+            smc_tracker.record(addr_i, size_i)
 
     uc.hook_add(UC_HOOK_CODE, _on_code)
     uc.hook_add(UC_HOOK_MEM_WRITE, _on_write)
 
     error_msg: str | None = None
     ok = True
-    try:
-        uc.emu_start(start_address, stop_addr, count=max_instructions)
-    except UcError as exc:
-        ok = False
-        stop_reason = "uc_error"
-        error_msg = str(exc)
+    allocated_ptrs: dict[str, int] = {}
 
-    if stub_engine is not None:
-        if stub_engine.last_error is not None:
+    if pre_calls:
+        in_pre_call = True
+        for idx, pre in enumerate(pre_calls):
+            pre_addr = int(pre["address"])
+            pre_end = pre.get("end_address")
+            pre_stop = int(pre_end) if pre_end is not None else sentinel
+            pre_max = int(pre.get("max_instructions") or max_instructions)
+            pre_args = pre.get("args")
+            pre_regs = pre.get("registers")
+
+            heap_cursor, _pre_alloc = _setup_call_frame(
+                uc,
+                arch=arch,
+                calling_convention=cc,
+                stack_base=stack_base,
+                sentinel=sentinel,
+                args=pre_args,
+                registers=pre_regs,
+                heap_cursor=heap_cursor,
+            )
+            prev_stub_cursor = stub_engine.heap_cursor if stub_engine is not None else 0
+            if stub_engine is not None:
+                stub_engine.heap_cursor = max(
+                    stub_engine.heap_cursor, (heap_cursor + 0xF) & ~0xF
+                )
+                prev_stub_cursor = stub_engine.heap_cursor
+
+            phase_insn_count = 0
+            phase_max_instructions = pre_max
+            try:
+                uc.emu_start(pre_addr, pre_stop, count=pre_max)
+            except UcError as exc:
+                ok = False
+                stop_reason = "pre_call_error"
+                error_msg = f"pre_call[{idx}] at 0x{pre_addr:x} failed: {exc}"
+                break
+
+            if stub_engine is not None:
+                if stub_engine.last_error is not None:
+                    ok = False
+                    stop_reason = "pre_call_error"
+                    error_msg = (
+                        f"pre_call[{idx}] at 0x{pre_addr:x} failed: {stub_engine.last_error}"
+                    )
+                    break
+                if stub_engine.stopped_by_stub is not None:
+                    ok = False
+                    stop_reason = "pre_call_error"
+                    error_msg = (
+                        f"pre_call[{idx}] at 0x{pre_addr:x} stopped by stub "
+                        f"{stub_engine.stopped_by_stub}"
+                    )
+                    break
+                if stub_engine.heap_cursor != prev_stub_cursor:
+                    heap_cursor = max(heap_cursor, stub_engine.heap_cursor)
+        in_pre_call = False
+
+    if ok:
+        heap_cursor, allocated_ptrs = _setup_call_frame(
+            uc,
+            arch=arch,
+            calling_convention=cc,
+            stack_base=stack_base,
+            sentinel=sentinel,
+            args=args,
+            registers=registers,
+            heap_cursor=heap_cursor,
+        )
+        if stub_engine is not None:
+            stub_engine.heap_cursor = max(
+                stub_engine.heap_cursor, (heap_cursor + 0xF) & ~0xF
+            )
+        phase_insn_count = 0
+        phase_max_instructions = max_instructions
+        try:
+            uc.emu_start(start_address, stop_addr, count=max_instructions)
+        except UcError as exc:
             ok = False
             stop_reason = "uc_error"
-            error_msg = stub_engine.last_error
-        elif stub_engine.stopped_by_stub is not None and ok:
-            stop_reason = f"stub_stop:{stub_engine.stopped_by_stub}"
+            error_msg = str(exc)
+
+        if stub_engine is not None:
+            if stub_engine.last_error is not None:
+                ok = False
+                stop_reason = "uc_error"
+                error_msg = stub_engine.last_error
+            elif stub_engine.stopped_by_stub is not None and ok:
+                stop_reason = f"stub_stop:{stub_engine.stopped_by_stub}"
 
     reg_snap, ret_val = _snapshot_registers(uc, arch)
     end_pc = reg_snap.get("rip") or reg_snap.get("pc") or reg_snap.get("eip") or start_address
 
-    # Merge contiguous writes into clean EmulationMemoryWrite summaries.
-    merged_writes = _coalesce_writes(writes)
+    merged_writes = _collect_memory_writes(uc, write_tracker)
 
     # Read requested memory ranges plus any auto-allocated buffer arguments (e.g. buf:64).
     mem_reads: dict[str, dict[str, Any]] = {}
@@ -687,7 +790,7 @@ def emulate_function(
         arch=arch,
         start_address=start_address,
         end_address=end_pc,
-        instructions_executed=insn_count,
+        instructions_executed=total_insn_count,
         stop_reason=stop_reason,
         return_value=ret_val,
         registers=reg_snap,
@@ -799,8 +902,8 @@ def emulate_bytes(
 
     count = 0
     stop_reason = "completed"
-    writes: list[tuple[int, bytes]] = []
-    smc_tracker = _WrittenRangeTracker() if stop_on_smc else None
+    write_tracker = _WrittenRangeTracker()
+    smc_tracker = write_tracker if stop_on_smc else None
     smc_oep_entry: dict[str, Any] | None = None
 
     def _on_code(emu: Uc, address: int, size: int, _user: Any) -> None:
@@ -819,17 +922,10 @@ def emulate_bytes(
             stop_reason = "max_instructions_reached"
             emu.emu_stop()
 
-    def _on_write(_emu: Uc, _access: int, address: int, size: int, value: int, _user: Any) -> None:
+    def _on_write(_emu: Uc, _access: int, address: int, size: int, _value: int, _user: Any) -> None:
         if stack_base <= address < stack_base + STACK_SIZE:
             return
-        if smc_tracker is not None:
-            smc_tracker.record(int(address), int(size))
-        if len(writes) < 256:
-            try:
-                raw_val = int(value).to_bytes(max(1, min(size, 8)), "little", signed=False)
-                writes.append((int(address), raw_val))
-            except OverflowError:
-                pass
+        write_tracker.record(int(address), int(size))
 
     uc.hook_add(UC_HOOK_CODE, _on_code)
     uc.hook_add(UC_HOOK_MEM_WRITE, _on_write)
@@ -852,7 +948,7 @@ def emulate_bytes(
 
     regs, ret_val = _snapshot_registers(uc, arch)
     end_pc = regs.get("rip") or regs.get("pc") or regs.get("eip") or base_address
-    merged_writes = _coalesce_writes(writes)
+    merged_writes = _collect_memory_writes(uc, write_tracker)
 
     mem_reads: dict[str, dict[str, Any]] = {}
     for label, (m_addr, m_len) in (read_memory or {}).items():
@@ -912,23 +1008,29 @@ def emulate_bytes(
     )
 
 
-def _coalesce_writes(writes: list[tuple[int, bytes]]) -> list[EmulationMemoryWrite]:
-    if not writes:
-        return []
-    merged: list[tuple[int, bytearray]] = []
-    for addr, payload in writes:
-        if merged and merged[-1][0] + len(merged[-1][1]) == addr:
-            merged[-1][1].extend(payload)
-        else:
-            merged.append((addr, bytearray(payload)))
+def _collect_memory_writes(
+    uc: Uc,
+    tracker: _WrittenRangeTracker,
+    *,
+    max_regions: int = 32,
+    max_read_size: int = 4096,
+) -> list[EmulationMemoryWrite]:
+    """Read final bytes from up to `max_regions` coalesced non-stack written intervals."""
     out: list[EmulationMemoryWrite] = []
-    for addr, buf in merged[:32]:
-        raw = bytes(buf)
+    for start, end in tracker.intervals[:max_regions]:
+        span_size = end - start
+        if span_size <= 0:
+            continue
+        read_len = min(span_size, max_read_size)
+        try:
+            raw = bytes(uc.mem_read(start, read_len))
+        except UcError:
+            continue
         out.append(
             EmulationMemoryWrite(
-                address=addr,
-                size=len(raw),
-                hex_preview=raw[:64].hex(),
+                address=start,
+                size=span_size,
+                hex_preview=raw.hex(),
                 ascii_preview=_printable_preview(raw[:128]),
             )
         )

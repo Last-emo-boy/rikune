@@ -37,10 +37,16 @@ def test_common_api_names_loaded_from_data_file() -> None:
 
 
 @pytest.mark.asyncio
-async def test_mcp_tool_count_remains_strictly_23(engine: RikuneEngine) -> None:
+async def test_mcp_tool_catalog_matches_registered_tools(engine: RikuneEngine) -> None:
     server = create_mcp_server(engine)
     tools = await server.list_tools()
-    assert len(tools) == 23
+    assert len(tools) == 27
+
+    res = await server.call_tool("tool_search", {"query": "", "limit": 50})
+    assert not res.is_error
+    assert res.structured_content is not None
+    catalog_names = {m["name"] for m in res.structured_content["matches"]}
+    assert catalog_names == {t.name for t in tools}
 
 
 @pytest.mark.asyncio

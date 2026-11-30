@@ -1,8 +1,9 @@
-"""Capstone-based fast disassembly for raw bytes, file offsets, or virtual addresses."""
+"""Capstone-based fast disassembly with target resolution and inline annotations."""
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from capstone import (
     CS_ARCH_ARM,
@@ -10,6 +11,9 @@ from capstone import (
     CS_ARCH_MIPS,
     CS_ARCH_RISCV,
     CS_ARCH_X86,
+    CS_GRP_BRANCH_RELATIVE,
+    CS_GRP_CALL,
+    CS_GRP_JUMP,
     CS_MODE_32,
     CS_MODE_64,
     CS_MODE_ARM,
@@ -20,28 +24,222 @@ from capstone import (
     CS_MODE_RISCV64,
     Cs,
 )
+from capstone.arm64 import (
+    ARM64_OP_IMM,
+    ARM64_OP_MEM,
+    ARM64_OP_REG,
+    ARM64_SFT_LSL,
+)
+from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_REG_RIP
 
-from rikune.core.models import BinaryMetadata, DisasmInstruction
+from rikune.core.models import (
+    AnnotationRecord,
+    BinaryMetadata,
+    DisasmInstruction,
+    ExportEntry,
+    ImportEntry,
+)
+
+_BRANCH_GROUPS = frozenset({CS_GRP_JUMP, CS_GRP_CALL, CS_GRP_BRANCH_RELATIVE})
+_STRING_PREVIEW_MIN_LEN = 4
+_STRING_PREVIEW_MAX_LEN = 64
 
 
 def _capstone_engine(arch: str, bits: int = 64, endianness: str = "little") -> Cs:
     a = arch.lower()
     endian = CS_MODE_BIG_ENDIAN if endianness == "big" else CS_MODE_LITTLE_ENDIAN
     if a in ("x86_64", "amd64", "x64"):
-        return Cs(CS_ARCH_X86, CS_MODE_64)
-    if a in ("x86", "i386", "ia32"):
-        return Cs(CS_ARCH_X86, CS_MODE_32)
-    if a in ("arm64", "aarch64"):
-        return Cs(CS_ARCH_ARM64, CS_MODE_ARM | endian)
-    if a == "arm":
-        return Cs(CS_ARCH_ARM, CS_MODE_ARM | endian)
-    if a == "mips":
-        return Cs(CS_ARCH_MIPS, CS_MODE_MIPS32 | endian)
-    if a == "riscv64":
-        return Cs(CS_ARCH_RISCV, CS_MODE_RISCV64)
-    if a == "riscv32":
-        return Cs(CS_ARCH_RISCV, CS_MODE_RISCV32)
-    return Cs(CS_ARCH_X86, CS_MODE_64 if bits >= 64 else CS_MODE_32)
+        cs = Cs(CS_ARCH_X86, CS_MODE_64)
+    elif a in ("x86", "i386", "ia32"):
+        cs = Cs(CS_ARCH_X86, CS_MODE_32)
+    elif a in ("arm64", "aarch64"):
+        cs = Cs(CS_ARCH_ARM64, CS_MODE_ARM | endian)
+    elif a == "arm":
+        cs = Cs(CS_ARCH_ARM, CS_MODE_ARM | endian)
+    elif a == "mips":
+        cs = Cs(CS_ARCH_MIPS, CS_MODE_MIPS32 | endian)
+    elif a == "riscv64":
+        cs = Cs(CS_ARCH_RISCV, CS_MODE_RISCV64)
+    elif a == "riscv32":
+        cs = Cs(CS_ARCH_RISCV, CS_MODE_RISCV32)
+    else:
+        cs = Cs(CS_ARCH_X86, CS_MODE_64 if bits >= 64 else CS_MODE_32)
+    cs.detail = True
+    return cs
+
+
+def _arm64_reg_key(insn: Any, reg_id: int) -> str:
+    name = str(insn.reg_name(reg_id) or "")
+    if len(name) >= 2 and name[0] in ("x", "w") and name[1:].isdigit():
+        return f"g{name[1:]}"
+    return name
+
+
+def _resolve_x86_target(insn: Any) -> tuple[int | None, bool]:
+    for op in insn.operands:
+        if op.type == X86_OP_MEM and op.mem.base == X86_REG_RIP:
+            return int(insn.address + insn.size + op.mem.disp), True
+
+    if any(g in _BRANCH_GROUPS for g in insn.groups):
+        for op in insn.operands:
+            if op.type == X86_OP_IMM:
+                return int(op.imm), False
+
+    return None, False
+
+
+def _resolve_arm64_target(insn: Any, adrp_pages: dict[str, int]) -> tuple[int | None, bool]:
+    mnem = str(insn.mnemonic)
+    ops = insn.operands
+    target: int | None = None
+    is_relative_calc = False
+
+    if mnem == "adrp" and len(ops) >= 2 and ops[0].type == ARM64_OP_REG and ops[1].type == ARM64_OP_IMM:
+        adrp_pages[_arm64_reg_key(insn, ops[0].reg)] = int(ops[1].imm)
+        return None, False
+
+    if mnem == "adr" and len(ops) >= 2 and ops[0].type == ARM64_OP_REG and ops[1].type == ARM64_OP_IMM:
+        target = int(ops[1].imm)
+        is_relative_calc = True
+    elif (
+        mnem == "add"
+        and len(ops) >= 3
+        and ops[0].type == ARM64_OP_REG
+        and ops[1].type == ARM64_OP_REG
+        and ops[2].type == ARM64_OP_IMM
+    ):
+        src_key = _arm64_reg_key(insn, ops[1].reg)
+        if src_key in adrp_pages:
+            imm = int(ops[2].imm)
+            if getattr(ops[2].shift, "type", 0) == ARM64_SFT_LSL:
+                imm <<= int(ops[2].shift.value)
+            target = adrp_pages[src_key] + imm
+            is_relative_calc = True
+    elif mnem.startswith(("ldr", "ldu", "str", "stu")):
+        if len(ops) >= 2 and ops[1].type == ARM64_OP_IMM:
+            target = int(ops[1].imm)
+            is_relative_calc = True
+        else:
+            for op in ops:
+                if op.type == ARM64_OP_MEM and op.mem.index == 0:
+                    base_key = _arm64_reg_key(insn, op.mem.base)
+                    if base_key in adrp_pages:
+                        target = adrp_pages[base_key] + int(op.mem.disp)
+                        is_relative_calc = True
+                        break
+    elif any(g in _BRANCH_GROUPS for g in insn.groups):
+        for op in reversed(ops):
+            if op.type == ARM64_OP_IMM:
+                target = int(op.imm)
+                break
+
+    # Invalidate registers overwritten by this instruction so stale adrp pages aren't reused.
+    if mnem in ("bl", "blr"):
+        adrp_pages.clear()
+    else:
+        try:
+            _, regs_write = insn.regs_access()
+        except Exception:
+            regs_write = ()
+        for reg_id in regs_write:
+            adrp_pages.pop(_arm64_reg_key(insn, reg_id), None)
+
+    return target, is_relative_calc
+
+
+def _read_ascii_string_preview(
+    target_va: int,
+    metadata: BinaryMetadata,
+    raw_bytes: bytes,
+) -> str | None:
+    for sec in metadata.sections:
+        span = max(sec.virtual_size, sec.raw_size)
+        if not (sec.virtual_address <= target_va < sec.virtual_address + span):
+            continue
+        if "x" in sec.permissions.lower():
+            return None
+        delta = target_va - sec.virtual_address
+        if delta >= sec.raw_size:
+            return None
+        start = sec.raw_offset + delta
+        if start < 0 or start >= len(raw_bytes):
+            return None
+        sec_end = min(len(raw_bytes), sec.raw_offset + sec.raw_size)
+        end = min(sec_end, start + _STRING_PREVIEW_MAX_LEN + 1)
+        chars: list[str] = []
+        for b in raw_bytes[start:end]:
+            if 0x20 <= b <= 0x7E:
+                chars.append(chr(b))
+            else:
+                break
+        if len(chars) < _STRING_PREVIEW_MIN_LEN:
+            return None
+        if len(chars) > _STRING_PREVIEW_MAX_LEN:
+            return "".join(chars[:_STRING_PREVIEW_MAX_LEN]) + "..."
+        return "".join(chars)
+    return None
+
+
+def _build_lookup_tables(
+    metadata: BinaryMetadata | None,
+    annotations: list[AnnotationRecord] | None,
+) -> tuple[dict[int, str], dict[int, ImportEntry], dict[int, ExportEntry]]:
+    ann_labels: dict[int, str] = {}
+    if annotations:
+        by_addr: dict[int, dict[str, str]] = {}
+        for ann in annotations:
+            if ann.kind in ("rename", "decoded_value"):
+                by_addr.setdefault(ann.address, {})[ann.kind] = ann.value
+        for addr, entries in by_addr.items():
+            rename = entries.get("rename")
+            decoded = entries.get("decoded_value")
+            if rename and decoded:
+                ann_labels[addr] = f"{rename} ({decoded})"
+            elif rename:
+                ann_labels[addr] = rename
+            elif decoded:
+                ann_labels[addr] = f"decoded:{decoded}"
+
+    import_map: dict[int, ImportEntry] = {}
+    export_map: dict[int, ExportEntry] = {}
+    if metadata is not None:
+        base = metadata.image_base
+        for imp in metadata.imports:
+            if imp.address is not None:
+                import_map[imp.address] = imp
+                if base:
+                    import_map.setdefault(base + imp.address, imp)
+        for exp in metadata.exports:
+            export_map[exp.address] = exp
+            if base:
+                export_map.setdefault(base + exp.address, exp)
+
+    return ann_labels, import_map, export_map
+
+
+def _build_target_comment(
+    target: int,
+    *,
+    is_relative_calc: bool,
+    ann_labels: dict[int, str],
+    import_map: dict[int, ImportEntry],
+    export_map: dict[int, ExportEntry],
+    metadata: BinaryMetadata | None,
+    raw_bytes: bytes | None,
+) -> str | None:
+    if target in ann_labels:
+        return f"0x{target:x} -> {ann_labels[target]}"
+    if target in import_map:
+        return f"0x{target:x} -> import:{import_map[target].name}"
+    if target in export_map:
+        return f"0x{target:x} -> export:{export_map[target].name}"
+    if raw_bytes is not None and metadata is not None:
+        preview = _read_ascii_string_preview(target, metadata, raw_bytes)
+        if preview is not None:
+            return f"0x{target:x} -> {preview!r}"
+    if is_relative_calc:
+        return f"0x{target:x}"
+    return None
 
 
 def disassemble_bytes(
@@ -52,10 +250,35 @@ def disassemble_bytes(
     endianness: str = "little",
     base_address: int = 0,
     max_instructions: int = 64,
+    metadata: BinaryMetadata | None = None,
+    raw_bytes: bytes | None = None,
+    annotations: list[AnnotationRecord] | None = None,
 ) -> list[DisasmInstruction]:
     cs = _capstone_engine(arch, bits=bits, endianness=endianness)
+    ann_labels, import_map, export_map = _build_lookup_tables(metadata, annotations)
+    adrp_pages: dict[str, int] = {}
+
     out: list[DisasmInstruction] = []
     for insn in cs.disasm(code, base_address):
+        target_address: int | None = None
+        is_relative_calc = False
+        if cs.arch == CS_ARCH_X86:
+            target_address, is_relative_calc = _resolve_x86_target(insn)
+        elif cs.arch == CS_ARCH_ARM64:
+            target_address, is_relative_calc = _resolve_arm64_target(insn, adrp_pages)
+
+        comment: str | None = None
+        if target_address is not None:
+            comment = _build_target_comment(
+                target_address,
+                is_relative_calc=is_relative_calc,
+                ann_labels=ann_labels,
+                import_map=import_map,
+                export_map=export_map,
+                metadata=metadata,
+                raw_bytes=raw_bytes,
+            )
+
         out.append(
             DisasmInstruction(
                 address=int(insn.address),
@@ -63,6 +286,8 @@ def disassemble_bytes(
                 op_str=insn.op_str,
                 bytes_hex=insn.bytes.hex(),
                 size=int(insn.size),
+                target_address=target_address,
+                comment=comment,
             )
         )
         if len(out) >= max_instructions:
@@ -89,6 +314,7 @@ def disassemble_sample(
     byte_length: int = 256,
     max_instructions: int = 64,
     arch_override: str | None = None,
+    annotations: list[AnnotationRecord] | None = None,
 ) -> list[DisasmInstruction]:
     data = path.read_bytes()
     if file_offset is not None:
@@ -115,4 +341,7 @@ def disassemble_sample(
         endianness=metadata.endianness,
         base_address=base_addr,
         max_instructions=max_instructions,
+        metadata=metadata,
+        raw_bytes=data,
+        annotations=annotations,
     )

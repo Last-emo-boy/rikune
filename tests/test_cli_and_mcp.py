@@ -50,12 +50,14 @@ async def test_mcp_server_tool_surface_and_calls(
         "sample_derive",
         "static_triage",
         "strings_search",
+        "memory_read",
         "yara_scan",
         "disassemble_bytes",
         "functions_list",
         "call_graph_slice",
         "function_decompile",
         "function_xrefs",
+        "function_cfg",
         "binary_diff",
         "annotate_symbol",
         "export_annotations",
@@ -64,18 +66,32 @@ async def test_mcp_server_tool_surface_and_calls(
         "emulate_batch_decrypt",
         "resolve_api_hashes",
         "solve_symbolic",
+        "solve_z3",
         "job_manage",
         "artifact_read",
+        "tool_search",
     }
     assert expected == tool_names
-    assert len(tool_names) == 23
+    assert len(tool_names) == 27
 
-    # Invoke sample_open + static_triage + resolve_api_hashes + batch_decrypt + export_annotations
+    # Invoke tool_search + sample_open + memory_read + static_triage + resolve_api_hashes
+    search_res = await server.call_tool("tool_search", {"query": "hexdump u64 table"})
+    assert not search_res.is_error
+    assert search_res.structured_content is not None
+    assert search_res.structured_content["matches"][0]["name"] == "memory_read"
+
     open_res = await server.call_tool("sample_open", {"path": str(compiled_crackme)})
     assert not open_res.is_error
     payload = open_res.structured_content
     assert payload is not None
     sha = payload["sha256"]
+
+    mem_res = await server.call_tool(
+        "memory_read", {"sample": sha, "file_offset": 0, "length": 16, "fmt": "hex"}
+    )
+    assert not mem_res.is_error
+    assert mem_res.structured_content is not None
+    assert mem_res.structured_content["actual_length"] == 16
 
     triage_res = await server.call_tool("static_triage", {"sample": sha})
     assert not triage_res.is_error

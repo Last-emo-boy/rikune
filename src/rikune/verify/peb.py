@@ -412,8 +412,69 @@ def _stub_get_proc_address(eng: StubEngine, _uc: Uc) -> int:
     return slot if slot is not None else 0
 
 
+def _stub_return_zero(_eng: StubEngine, _uc: Uc) -> int:
+    return 0
+
+
 def _stub_return_one(_eng: StubEngine, _uc: Uc) -> int:
     return 1
+
+
+def _stub_get_current_process(eng: StubEngine, _uc: Uc) -> int:
+    return 0xFFFF_FFFF_FFFF_FFFF if eng.is_64 else 0xFFFF_FFFF
+
+
+def _stub_get_current_thread(eng: StubEngine, _uc: Uc) -> int:
+    return 0xFFFF_FFFF_FFFF_FFFE if eng.is_64 else 0xFFFF_FFFE
+
+
+def _stub_get_current_process_id(_eng: StubEngine, _uc: Uc) -> int:
+    return 0x1337
+
+
+def _stub_get_current_thread_id(_eng: StubEngine, _uc: Uc) -> int:
+    return 0x1338
+
+
+def _stub_get_thread_context(eng: StubEngine, uc: Uc) -> int:
+    lp_context = eng.read_arg(1)
+    if lp_context != 0:
+        if eng.is_64:
+            # x64 CONTEXT: Dr0..Dr3, Dr6, Dr7 live at offsets 0x48..0x78 (48 bytes);
+            # ContextFlags at 0x30 is left intact.
+            with contextlib.suppress(UcError):
+                uc.mem_write(lp_context + 0x48, b"\x00" * 0x30)
+        else:
+            # x86 CONTEXT: Dr0..Dr3, Dr6, Dr7 live at offsets 0x04..0x1C (24 bytes);
+            # ContextFlags at 0x00 is left intact.
+            with contextlib.suppress(UcError):
+                uc.mem_write(lp_context + 0x04, b"\x00" * 0x18)
+    return 1
+
+
+def _stub_query_performance_counter(eng: StubEngine, uc: Uc) -> int:
+    out_ptr = eng.read_arg(0)
+    counter = eng.next_qpc()
+    if out_ptr != 0:
+        with contextlib.suppress(UcError):
+            uc.mem_write(out_ptr, struct.pack("<Q", counter))
+    return 1
+
+
+def _stub_get_tick_count(eng: StubEngine, _uc: Uc) -> int:
+    return eng.next_tick() & 0xFFFF_FFFF
+
+
+def _stub_get_tick_count64(eng: StubEngine, _uc: Uc) -> int:
+    return eng.next_tick()
+
+
+def _stub_get_system_time_as_file_time(eng: StubEngine, uc: Uc) -> int:
+    out_ptr = eng.read_arg(0)
+    if out_ptr != 0:
+        with contextlib.suppress(UcError):
+            uc.mem_write(out_ptr, struct.pack("<Q", 133_800_000_000_000_000))
+    return 0
 
 
 WINAPI_STUBS: dict[str, StubHandler] = {
@@ -424,6 +485,20 @@ WINAPI_STUBS: dict[str, StubHandler] = {
     "VirtualFree": _stub_return_one,
     "IsDebuggerPresent": _stub_is_debugger_present,
     "CheckRemoteDebuggerPresent": _stub_check_remote_debugger_present,
+    "GetCurrentProcess": _stub_get_current_process,
+    "GetCurrentThread": _stub_get_current_thread,
+    "GetCurrentProcessId": _stub_get_current_process_id,
+    "GetCurrentThreadId": _stub_get_current_thread_id,
+    "GetThreadContext": _stub_get_thread_context,
+    "QueryPerformanceCounter": _stub_query_performance_counter,
+    "GetTickCount": _stub_get_tick_count,
+    "GetTickCount64": _stub_get_tick_count64,
+    "GetSystemTimeAsFileTime": _stub_get_system_time_as_file_time,
+    "SetUnhandledExceptionFilter": _stub_return_zero,
+    "UnhandledExceptionFilter": _stub_return_zero,
+    "GetLastError": _stub_return_zero,
+    "SetLastError": _stub_return_zero,
+    "Sleep": _stub_return_zero,
     "LoadLibraryA": _stub_load_library_a,
     "LoadLibraryW": _stub_load_library_w,
     "LoadLibraryExA": _stub_load_library_a,

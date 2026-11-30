@@ -6,19 +6,20 @@ Rikune v2 is a ground-up architectural rewrite of the v1 TypeScript/Node monolit
 
 ### Highlights
 - **Native Python Core (`uv`)**: Unified single-language engine running natively on macOS (Apple Silicon & Intel), Linux, and Windows — no Linux-only/amd64 container wall.
-- **23 Orthogonal MCP Tools + Native Prompts & Resources + CLI-First UX**: Replaced v1's 117 plugins, ~355 tools, and multi-hop discovery proxies with 23 direct MCP tools, 3 MCP prompts (`triage-binary`, `decrypt-and-verify`, `diff-security-patch`), 3 read-only MCP resources, and matching `rikune` CLI commands (`--json` + Rich tables).
+- **27 Real Executable MCP Tools + `tool_search` + Native Prompts & Resources + CLI-First UX**: Replaced v1's 117 plugins and `plan-only` stubs with 27 direct, real executable MCP tools (including `memory_read`, `function_cfg`, `solve_z3`, and advisory `tool_search`), 3 MCP prompts (`triage-binary`, `decrypt-and-verify`, `diff-security-patch`), 3 read-only MCP resources, and matching `rikune` CLI commands (`--json` + Rich tables).
 - **Modern Binary Static Analysis (`static/`)**:
-  - Unified LIEF PE/ELF/Mach-O parsing, entropy/suspicious-import heuristics, ASCII/UTF-16LE strings, YARA-X, Capstone.
+  - Unified LIEF PE/ELF/Mach-O parsing (PE IAT VA normalization + PE64 `.pdata` `RUNTIME_FUNCTION` recovery), VA/offset `memory_read`, entropy/suspicious-import heuristics, VA/section-filtered ASCII/UTF-16LE strings, YARA-X, RIP/ADRP-annotated Capstone disassembly.
   - Zero-dependency cryptographic & compression constant scanner (`AES`/`ChaCha20`/`SHA256`/`CRC32`/`SM4`/`TEA`/`Base64`/`Zstd`/`XZ`).
   - Go `.gopclntab` function/package recovery and pure-Python Rust/Itanium C++ symbol demangling.
 - **Verification Loop (`verify/`)**:
-  - Unicorn function-level micro-emulator across x86 / x86_64 (SysV & Win64) / ARM64 (AAPCS64) on PE, ELF, and Mach-O, with automatic SMC/OEP detection (`stop_on_smc`).
-  - Cross-ABI libc/WinAPI stub engine + synthetic Windows TEB/PEB (`gs:[0x60]` / `fs:[0x30]`) + dynamic `LoadLibrary`/`GetProcAddress`/`dlsym` stub slot allocation.
+  - Unicorn function-level micro-emulator across x86 / x86_64 (SysV & Win64) / ARM64 (AAPCS64) on PE, ELF, and Mach-O, with `pre_calls` initializer chaining, coalesced `.data`/`.bss` write capture, and automatic SMC/OEP detection (`stop_on_smc`).
+  - Cross-ABI libc/WinAPI stub engine (incl. `GetCurrentProcess`/`GetCurrentThread`/`GetThreadContext`/timing stubs + safe default logging fallback for unimplemented PE IAT slots) + synthetic Windows TEB/PEB (`gs:[0x60]` / `fs:[0x30]`) + dynamic `LoadLibrary`/`GetProcAddress`/`dlsym` stub slot allocation.
   - Automatic call-site argument recovery and batch micro-emulation string decryption (`emulate_batch_decrypt`).
   - Static (ROR13/ROR7/DJB2/SDBM/FNV1a/CRC32) and Unicorn dynamic custom-hash API resolution (`resolve_api_hashes`).
-  - Optional `angr`/`Z3` symbolic solving with Unicorn deterministic cross-verification.
+  - Optional `angr`/`Z3` symbolic & SMT constraint solving with Unicorn deterministic cross-verification.
 - **Token-Aware Graph & Live Overlay (`graph/`)**:
-  - Call-graph slicing by seed functions, string anchors, suspicious API anchors, and detected crypto constants (`AES`/`ChaCha20`/`SHA256`/`CRC32`/`SM4`/`TEA`).
+  - Call-graph slicing by seed functions, string anchors, suspicious API anchors (including MSVC direct-IAT `call qword [iat_va]` resolution), and detected crypto constants (`AES`/`ChaCha20`/`SHA256`/`CRC32`/`SM4`/`TEA`).
+  - Explicit `DecompileResult.output_kind` (`"pseudocode"` vs `"disassembly_fallback"`) and Rizin decompiler capability probing.
   - Persistent live overlay for `rename`, `comment`, `decoded_value`, `tag`, and `type` annotations.
   - Injection-safe two-way exporters for IDA Python, Ghidra, Rizin (`.rz`), and Markdown reports.
 - **Pluggable Backends & Drop-In Live IDE Bridges (`backends/`, `bridges/`)**:

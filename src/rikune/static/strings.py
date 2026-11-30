@@ -4,16 +4,15 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Literal
 
-from rikune.core.models import BinaryMetadata, StringHit
+from rikune.core.models import BinaryMetadata, SectionInfo, StringHit
 
 
-def _section_for_offset(offset: int, metadata: BinaryMetadata | None) -> str | None:
-    if metadata is None:
-        return None
-    for sec in metadata.sections:
+def _section_for_offset(offset: int, sections: list[SectionInfo]) -> SectionInfo | None:
+    for sec in sections:
         if sec.raw_offset <= offset < sec.raw_offset + sec.raw_size:
-            return sec.name
+            return sec
     return None
 
 
@@ -24,6 +23,8 @@ def extract_strings(
     min_length: int = 4,
     query: str | None = None,
     regex: bool = False,
+    section: str | None = None,
+    exclude_executable: bool = False,
     offset: int = 0,
     limit: int = 100,
 ) -> list[StringHit]:
@@ -38,6 +39,9 @@ def extract_strings(
     if query and regex:
         matcher = re.compile(query, re.IGNORECASE)
 
+    section_filter = section.lower().strip() if section else None
+    sections = [s for s in metadata.sections if s.raw_size > 0] if metadata is not None else []
+
     def _matches(text: str) -> bool:
         if matcher is not None:
             return bool(matcher.search(text))
@@ -45,30 +49,43 @@ def extract_strings(
             return needle_lower in text.lower()
         return True
 
+    def _build_hit(
+        file_offset: int,
+        encoding: Literal["ascii", "utf-16le"],
+        val: str,
+    ) -> StringHit | None:
+        sec = _section_for_offset(file_offset, sections) if sections else None
+        if section_filter is not None and (sec is None or section_filter not in sec.name.lower()):
+            return None
+        if exclude_executable and sec is not None and "x" in sec.permissions.lower():
+            return None
+        vaddr = (
+            sec.virtual_address + (file_offset - sec.raw_offset)
+            if sec is not None and sec.virtual_address
+            else None
+        )
+        return StringHit(
+            offset=file_offset,
+            virtual_address=vaddr,
+            encoding=encoding,
+            value=val,
+            section=sec.name if sec is not None else None,
+        )
+
     hits: list[StringHit] = []
     for m in ascii_re.finditer(data):
         val = m.group().decode("ascii", errors="ignore")
         if _matches(val):
-            hits.append(
-                StringHit(
-                    offset=m.start(),
-                    encoding="ascii",
-                    value=val,
-                    section=_section_for_offset(m.start(), metadata),
-                )
-            )
+            hit = _build_hit(m.start(), "ascii", val)
+            if hit is not None:
+                hits.append(hit)
 
     for m in utf16_re.finditer(data):
         val = m.group().decode("utf-16le", errors="ignore")
         if _matches(val):
-            hits.append(
-                StringHit(
-                    offset=m.start(),
-                    encoding="utf-16le",
-                    value=val,
-                    section=_section_for_offset(m.start(), metadata),
-                )
-            )
+            hit = _build_hit(m.start(), "utf-16le", val)
+            if hit is not None:
+                hits.append(hit)
 
     hits.sort(key=lambda h: h.offset)
     start = max(0, offset)

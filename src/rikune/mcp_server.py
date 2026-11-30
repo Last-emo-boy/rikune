@@ -13,17 +13,49 @@ from rikune.backends.rizin import parse_address
 from rikune.config import RikuneConfig
 from rikune.engine import RikuneEngine
 from rikune.graph.export import ExportFormat
+from rikune.static.memory import MemoryFormat
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=False)
 MUTATING = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False)
 
 SERVER_INSTRUCTIONS = (
     "Rikune v2 is a verified reverse-engineering engine. "
-    "Typical flow: sample_open -> static_triage / strings_search / yara_scan -> "
-    "call_graph_slice (preferred over dumping all functions) -> function_decompile -> "
-    "emulate_function or solve_symbolic to verify decryption/validation logic -> "
-    "annotate_symbol to persist verified names/values for live overlay in subsequent reads. "
+    "All tools are real executable primitives (use tool_search anytime to find the best tool by intent). "
+    "Typical flow: sample_open -> static_triage / strings_search / memory_read / yara_scan -> "
+    "call_graph_slice (seed, string, API, or crypto anchors) -> function_decompile / function_cfg -> "
+    "emulate_function / emulate_batch_decrypt / resolve_api_hashes / solve_z3 / solve_symbolic -> "
+    "annotate_symbol -> export_annotations. "
     "If any tool output is truncated, call artifact_read with the returned artifact_id."
+)
+
+_TOOL_CATALOG: tuple[dict[str, Any], ...] = (
+    {"name": "engine_status", "category": "workspace", "tags": ["health", "backends", "rizin", "ghidra", "upx", "z3"], "summary": "Inspect available backends, Rizin decompiler capability, unpackers, and verification engines."},
+    {"name": "sample_open", "category": "workspace", "tags": ["import", "intake", "pe", "elf", "macho"], "summary": "Import a binary into the SHA-256 read-only sample vault."},
+    {"name": "sample_list", "category": "workspace", "tags": ["samples", "vault"], "summary": "List stored samples in the workspace."},
+    {"name": "sample_lineage", "category": "workspace", "tags": ["lineage", "tree", "unpacked", "parent", "child"], "summary": "Inspect parent-child derivation lineage for a sample."},
+    {"name": "sample_derive", "category": "workspace", "tags": ["derive", "payload", "stage2", "carve"], "summary": "Register decrypted/unpacked bytes as a derived child sample."},
+    {"name": "unpack_sample", "category": "workspace", "tags": ["unpack", "upx", "packer"], "summary": "Unpack supported packers (UPX) in isolation into a derived child sample."},
+    {"name": "static_triage", "category": "static", "tags": ["triage", "entropy", "imports", "crypto", "go", "rust", "pdata"], "summary": "Run fast static triage: format, hardening, entropy, suspicious imports, crypto constants, Go/Rust metadata."},
+    {"name": "strings_search", "category": "static", "tags": ["strings", "ascii", "utf16", "rdata", "section"], "summary": "Extract and filter ASCII/UTF-16LE strings by query, regex, section, or non-executable sections."},
+    {"name": "memory_read", "category": "static", "tags": ["memory", "hexdump", "bytes", "u32", "u64", "table", "bss", "rodata"], "summary": "Read static binary data by virtual address or offset as hexdump, hex, u32, u64, ascii, or utf16."},
+    {"name": "yara_scan", "category": "static", "tags": ["yara", "signatures", "rules", "malware"], "summary": "Scan a sample with YARA-X using built-in or inline rules."},
+    {"name": "disassemble_bytes", "category": "static", "tags": ["disasm", "capstone", "assembly", "rip"], "summary": "Disassemble at VA/offset with automatic RIP-relative/ADRP target resolution and symbol/string comments."},
+    {"name": "functions_list", "category": "graph", "tags": ["functions", "rank", "pdata", "demangle", "gopclntab"], "summary": "List ranked functions merging backend + PE64 .pdata functions, Go/Rust demangling, and live renames."},
+    {"name": "call_graph_slice", "category": "graph", "tags": ["slice", "callgraph", "anchor", "suspicious", "crypto", "iat"], "summary": "Extract a token-budgeted Entry->Sink call-graph slice from seed, string, API/IAT, or crypto anchors."},
+    {"name": "function_decompile", "category": "graph", "tags": ["decompile", "pseudocode", "rizin", "ghidra", "bridge"], "summary": "Decompile a function with live symbol/type/decoded-value overlay and explicit output_kind."},
+    {"name": "function_xrefs", "category": "graph", "tags": ["xrefs", "callers", "callees"], "summary": "Return callers and callees for a function."},
+    {"name": "function_cfg", "category": "graph", "tags": ["cfg", "blocks", "branches", "controlflow"], "summary": "Return basic-block control flow graph with jump and fail edges."},
+    {"name": "binary_diff", "category": "graph", "tags": ["diff", "patch", "compare", "vulnerability"], "summary": "Diff functions across two binaries to pinpoint added, removed, and modified code."},
+    {"name": "annotate_symbol", "category": "graph", "tags": ["rename", "comment", "type", "struct", "tag", "overlay"], "summary": "Persist rename, comment, decoded_value, tag, or C prototype/struct type for live overlay."},
+    {"name": "export_annotations", "category": "graph", "tags": ["export", "ida", "ghidra", "rizin", "markdown", "bridge"], "summary": "Export verified findings to IDA/Ghidra/Rizin/Markdown or push directly to a live IDE bridge."},
+    {"name": "emulate_function", "category": "verify", "tags": ["unicorn", "emulate", "peb", "stubs", "smc", "oep", "pre_calls"], "summary": "Micro-emulate a function in Unicorn with WinAPI/libc stubs, PEB, pre_calls chaining, and SMC/OEP trap."},
+    {"name": "emulate_batch_decrypt", "category": "verify", "tags": ["decrypt", "batch", "strings", "callsite", "unicorn"], "summary": "Recover call-site arguments and batch-emulate all invocations of a decryptor function."},
+    {"name": "resolve_api_hashes", "category": "verify", "tags": ["hash", "ror13", "djb2", "fnv1a", "api", "obfuscation"], "summary": "Resolve hidden 32-bit API hashes statically or dynamically via Unicorn custom-hash emulation."},
+    {"name": "solve_symbolic", "category": "verify", "tags": ["angr", "symbolic", "path", "crackme"], "summary": "Solve execution paths with angr and cross-verify candidate inputs in Unicorn."},
+    {"name": "solve_z3", "category": "verify", "tags": ["z3", "smt", "constraints", "keygen", "bitvector"], "summary": "Solve bitvector SMT-LIB2 constraints directly via Z3."},
+    {"name": "job_manage", "category": "jobs", "tags": ["async", "job", "ghidra", "index"], "summary": "Start or poll background jobs such as headless Ghidra indexing."},
+    {"name": "artifact_read", "category": "jobs", "tags": ["artifact", "pagination", "truncated"], "summary": "Read persisted or truncated tool outputs in paginated slices."},
+    {"name": "tool_search", "category": "jobs", "tags": ["search", "discover", "help", "intent"], "summary": "Find Rikune tools by natural-language intent, tag, or category."},
 )
 
 
@@ -105,11 +137,13 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
         sample: str,
         query: str | None = None,
         regex: bool = False,
+        section: str | None = None,
+        exclude_executable: bool = False,
         min_length: int = 4,
         offset: int = 0,
         limit: int = 100,
     ) -> dict[str, Any]:
-        """Extract and search ASCII & UTF-16LE strings with file offsets and section attribution."""
+        """Extract and search ASCII & UTF-16LE strings with virtual addresses, file offsets, section filtering, and optional executable-section exclusion."""
         resolved = eng.workspace.resolve(sample)
         hits = [
             h.model_dump()
@@ -117,6 +151,8 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
                 resolved.sha256,
                 query=query,
                 regex=regex,
+                section=section,
+                exclude_executable=exclude_executable,
                 min_length=min_length,
                 offset=offset,
                 limit=limit,
@@ -127,6 +163,31 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
             sample_sha256=resolved.sha256,
             kind="strings",
             title=f"Strings ({query or 'all'})",
+        )
+
+    @server.tool(name="memory_read", annotations=READ_ONLY)
+    def memory_read(
+        sample: str,
+        address: str | None = None,
+        file_offset: int | None = None,
+        length: int = 256,
+        fmt: MemoryFormat = "hexdump",
+    ) -> dict[str, Any]:
+        """Read raw binary data by virtual address (including zero-filled .bss tails) or file offset as hexdump, hex, u32, u64, ascii, or utf16."""
+        resolved = eng.workspace.resolve(sample)
+        addr_int = _parse_int_addr(address) if address is not None else None
+        res = eng.read_memory(
+            resolved.sha256,
+            address=addr_int,
+            file_offset=file_offset,
+            length=length,
+            fmt=fmt,
+        )
+        return eng.guard.bound_payload(
+            res.model_dump(),
+            sample_sha256=resolved.sha256,
+            kind="memory_read",
+            title=f"Memory read @ {address or file_offset}",
         )
 
     @server.tool(name="yara_scan", annotations=READ_ONLY)
@@ -266,6 +327,18 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
             "callees": [c.model_dump() for c in xr["callees"]],
         }
 
+    @server.tool(name="function_cfg", annotations=READ_ONLY)
+    def function_cfg(sample: str, target: str, backend: str = "auto") -> dict[str, Any]:
+        """Return basic-block control flow graph (CFG) with jump/fail edges for a target function."""
+        resolved = eng.workspace.resolve(sample)
+        cfg_res = eng.cfg(resolved.sha256, target, backend=backend)
+        return eng.guard.bound_payload(
+            cfg_res.model_dump(),
+            sample_sha256=resolved.sha256,
+            kind="cfg",
+            title=f"CFG {target}",
+        )
+
     @server.tool(name="binary_diff", annotations=READ_ONLY)
     def binary_diff(sample_a: str, sample_b: str, backend: str = "auto") -> dict[str, Any]:
         """Compare functions across two binaries to pinpoint added, removed, and modified code."""
@@ -343,6 +416,8 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
         args: list[int | str] | None = None,
         end_address: str | None = None,
         registers: dict[str, int] | None = None,
+        read_memory: dict[str, list[Any]] | None = None,
+        pre_calls: list[dict[str, Any]] | None = None,
         max_instructions: int = 10000,
         calling_convention: str | None = None,
         enable_stubs: bool = True,
@@ -352,14 +427,23 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
         derive_memory_label: str | None = None,
         derive_write_index: int | None = None,
     ) -> dict[str, Any]:
-        """Micro-emulate a function inside Unicorn (with libc/WinAPI stubs + optional stop_on_smc OEP trap). Args accept ints, strings, 'hex:<bytes>', or 'buf:<len>'. Optionally capture output memory directly into a derived child sample via derive_filename."""
+        """Micro-emulate a function inside Unicorn (with libc/WinAPI stubs, synthetic Windows PEB, pre_calls initializer chaining, and optional stop_on_smc OEP trap). read_memory maps label -> [addr_hex_or_int, length]."""
         end_int = _parse_int_addr(end_address) if end_address is not None else None
+        parsed_read_mem: dict[str, tuple[int, int]] | None = None
+        if read_memory:
+            parsed_read_mem = {}
+            for label, spec in read_memory.items():
+                if not isinstance(spec, list) or len(spec) != 2:
+                    raise ValueError(f"read_memory[{label!r}] must be [address, length]")
+                parsed_read_mem[label] = (_parse_int_addr(spec[0]), int(spec[1]))
         res = eng.emulate(
             sample,
             target,
             end_address=end_int,
             args=args,
             registers=registers,
+            read_memory=parsed_read_mem,
+            pre_calls=pre_calls,
             max_instructions=max_instructions,
             calling_convention=calling_convention,
             enable_stubs=enable_stubs,
@@ -452,9 +536,48 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
         )
         return res.model_dump()
 
+    @server.tool(name="solve_z3", annotations=READ_ONLY)
+    def solve_z3_tool(
+        variables: list[str],
+        smt2_assertions: list[str],
+        bitwidth: int = 8,
+    ) -> dict[str, Any]:
+        """Solve bitvector SMT-LIB2 constraints directly via Z3 (requires z3-solver / symbolic extra)."""
+        return eng.solve_z3(
+            variables=variables,
+            smt2_assertions=smt2_assertions,
+            bitwidth=bitwidth,
+        ).model_dump()
+
     # ------------------------------------------------------------------
-    # 5. Async Jobs & Artifact Pagination (2 tools)
+    # 5. Async Jobs, Artifact Pagination & Lightweight Tool Search (3 tools)
     # ------------------------------------------------------------------
+
+    @server.tool(name="tool_search", annotations=READ_ONLY)
+    def tool_search(query: str = "", category: str | None = None, limit: int = 10) -> dict[str, Any]:
+        """Search Rikune's real executable tools by intent, keyword, or category (workspace, static, graph, verify, jobs). Advisory helper only — all tools are already directly callable."""
+        catalog = _TOOL_CATALOG
+        tokens = [t for t in query.lower().replace("_", " ").replace("-", " ").split() if t]
+        scored: list[tuple[int, dict[str, Any]]] = []
+        for entry in catalog:
+            if category and entry["category"] != category.lower().strip():
+                continue
+            if not tokens:
+                scored.append((1, entry))
+                continue
+            hay = f"{entry['name']} {entry['category']} {' '.join(entry['tags'])} {entry['summary']}".lower()
+            score = sum(3 if tok in entry["name"] or tok in entry["tags"] else 1 for tok in tokens if tok in hay)
+            if score > 0:
+                scored.append((score, entry))
+        scored.sort(key=lambda pair: (-pair[0], pair[1]["name"]))
+        hits = [item for _, item in scored[: max(1, limit)]]
+        return {
+            "query": query,
+            "category": category,
+            "total_tools": len(catalog),
+            "match_count": len(hits),
+            "matches": hits,
+        }
 
     @server.tool(name="job_manage", annotations=MUTATING)
     def job_manage(

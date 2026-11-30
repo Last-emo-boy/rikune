@@ -13,6 +13,7 @@ from rikune.core.models import (
     CallGraphEdge,
     CallGraphSlice,
     FunctionInfo,
+    ImportEntry,
     XrefEntry,
 )
 from rikune.graph.overlay import apply_overlay_to_decompile, apply_overlay_to_functions
@@ -61,8 +62,17 @@ _ENTRY_NAMES = frozenset(
     }
 )
 
+_EXTRA_SUSPICIOUS_API_PATTERNS: tuple[str, ...] = (
+    "getthreadcontext",
+    "virtualprotect",
+)
 _SUSPICIOUS_API_PATTERNS: tuple[str, ...] = tuple(
-    pat for patterns in IMPORT_CATEGORIES.values() for pat in patterns
+    dict.fromkeys(
+        (
+            *(pat for patterns in IMPORT_CATEGORIES.values() for pat in patterns),
+            *_EXTRA_SUSPICIOUS_API_PATTERNS,
+        )
+    )
 )
 _CRYPTO_API_PATTERNS: tuple[str, ...] = IMPORT_CATEGORIES["crypto"]
 _CRYPTO_CATEGORY_PRIORITY: dict[str, int] = {
@@ -312,10 +322,15 @@ def _is_import_candidate(fn: FunctionInfo) -> bool:
     return low.startswith(("sym.imp.", "imp.", "plt."))
 
 
-def _matches_api_anchor(fn: FunctionInfo, normalized_queries: list[str]) -> bool:
-    clean = _normalize_symbol_name(fn.name)
-    raw_low = fn.name.lower()
-    disp_low = (fn.display_name or "").lower()
+def _matches_api_name(
+    name: str,
+    normalized_queries: list[str],
+    *,
+    display_name: str = "",
+) -> bool:
+    clean = _normalize_symbol_name(name)
+    raw_low = name.lower()
+    disp_low = display_name.lower()
     for q in normalized_queries:
         if q == "suspicious":
             if any(pat in clean for pat in _SUSPICIOUS_API_PATTERNS):
@@ -333,6 +348,31 @@ def _matches_api_anchor(fn: FunctionInfo, normalized_queries: list[str]) -> bool
     return False
 
 
+def _matches_api_anchor(fn: FunctionInfo, normalized_queries: list[str]) -> bool:
+    return _matches_api_name(fn.name, normalized_queries, display_name=fn.display_name or "")
+
+
+def _matches_import_entry(imp: ImportEntry, normalized_queries: list[str]) -> bool:
+    if _matches_api_name(imp.name, normalized_queries):
+        return True
+    if imp.category:
+        cat_low = imp.category.lower()
+        for q in normalized_queries:
+            if q == "suspicious":
+                return True
+            if q == "crypto" and cat_low == "crypto":
+                return True
+    return False
+
+
+def _import_iat_vaddr(imp_addr: int | None, metadata: BinaryMetadata) -> int | None:
+    if imp_addr is None or imp_addr <= 0:
+        return None
+    if metadata.image_base > 0 and imp_addr < metadata.image_base:
+        return metadata.image_base + imp_addr
+    return imp_addr
+
+
 def _find_api_anchor_functions(
     resolver: _XrefResolver,
     api_anchors: list[str],
@@ -343,25 +383,56 @@ def _find_api_anchor_functions(
     if not queries:
         return []
 
+    found: list[FunctionInfo] = []
+    seen_addrs: set[int] = set()
+
+    def _add_caller(fn: FunctionInfo | None) -> bool:
+        if fn is None or _is_import_candidate(fn) or fn.address in seen_addrs:
+            return False
+        seen_addrs.add(fn.address)
+        found.append(fn)
+        return len(found) >= max_results
+
+    # 1. Existing import-thunk matching (ELF PLT, Mach-O stubs, MinGW PE sym.imp.* thunks).
     matching_imports = [
         fn for fn in resolver.functions if _is_import_candidate(fn) and _matches_api_anchor(fn, queries)
     ]
-    if not matching_imports:
-        return []
-
-    found: list[FunctionInfo] = []
-    seen_addrs: set[int] = set()
     for imp in matching_imports:
         xr = resolver.get_xrefs(imp.address)
         for caller in xr.get("callers", []):
             caller_fn = _containing_function(caller.from_addr, resolver.functions, resolver.by_addr)
-            if caller_fn is None or _is_import_candidate(caller_fn):
-                continue
-            if caller_fn.address not in seen_addrs:
-                seen_addrs.add(caller_fn.address)
-                found.append(caller_fn)
-                if len(found) >= max_results:
-                    return found
+            if _add_caller(caller_fn):
+                return found
+
+    # 2. Direct-IAT matching for MSVC/PE binaries calling [rip + disp] -> IAT slot without thunks.
+    if len(found) < max_results:
+        meta = resolver.get_metadata()
+        if meta is not None and meta.imports:
+            iat_addrs: list[int] = []
+            iat_ranges: list[tuple[int, int]] = []
+            seen_iat: set[int] = set()
+            for imp_entry in meta.imports:
+                if not _matches_import_entry(imp_entry, queries):
+                    continue
+                iat_va = _import_iat_vaddr(imp_entry.address, meta)
+                if iat_va is not None and iat_va not in seen_iat:
+                    seen_iat.add(iat_va)
+                    iat_addrs.append(iat_va)
+                    iat_ranges.append((iat_va, iat_va + 1))
+
+            if iat_addrs:
+                direct_callers = _resolve_functions_referencing_targets(
+                    resolver,
+                    iat_addrs,
+                    iat_ranges,
+                    max_results=max_results,
+                    check_inline_containment=False,
+                    allow_text_fallback=False,
+                )
+                for caller_fn in direct_callers:
+                    if _add_caller(caller_fn):
+                        return found
+
     return found
 
 
@@ -372,13 +443,14 @@ def find_api_anchor_functions(
     api_anchors: list[str],
     *,
     functions: list[FunctionInfo] | None = None,
+    metadata: BinaryMetadata | None = None,
     max_results: int = 32,
 ) -> list[FunctionInfo]:
     """Find non-import functions calling imported APIs that match any anchor query (or 'suspicious')."""
     if not api_anchors:
         return []
     fns = functions if functions is not None else backend.list_functions(sample_path, sample_sha256)
-    resolver = _XrefResolver(backend, sample_path, sample_sha256, fns)
+    resolver = _XrefResolver(backend, sample_path, sample_sha256, fns, metadata=metadata)
     return _find_api_anchor_functions(resolver, api_anchors, max_results=max_results)
 
 
@@ -505,6 +577,7 @@ def _resolve_functions_referencing_targets(
     text_needles: list[str] | None = None,
     max_candidates_to_inspect: int = 24,
     check_inline_containment: bool = False,
+    allow_text_fallback: bool = True,
 ) -> list[FunctionInfo]:
     """Resolve non-import functions referencing target VAs/offsets via xrefs, Capstone, and bounded fallback."""
     meta = resolver.get_metadata()
@@ -583,7 +656,7 @@ def _resolve_functions_referencing_targets(
         re.compile(rf"(?<![0-9a-fA-F])0x{a:x}(?![0-9a-fA-F])", re.IGNORECASE)
         for a in target_addrs[:16]
     ]
-    if not found and (needles or addr_patterns):
+    if allow_text_fallback and not found and (needles or addr_patterns):
         non_imports = [f for f in resolver.functions if not _is_import_candidate(f)]
         bounded = non_imports[: max(1, max_candidates_to_inspect)]
         for fn in bounded:

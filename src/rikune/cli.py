@@ -14,6 +14,7 @@ from rikune.config import RikuneConfig
 from rikune.engine import RikuneEngine
 from rikune.graph.export import ExportFormat
 from rikune.mcp_server import create_mcp_server
+from rikune.static.memory import MemoryFormat
 
 app = typer.Typer(
     name="rikune",
@@ -55,8 +56,17 @@ def status(as_json: bool = typer.Option(False, "--json", help="Emit raw JSON."))
         table.add_column("Status", style="green")
         table.add_row("Home", info["home"])
         table.add_row("Samples", str(info["sample_count"]))
+        rizin_dec = info.get("rizin_decompiler", {})
         for name, ok in info["backends"].items():
-            table.add_row(f"Backend: {name}", "ready" if ok else "missing")
+            if name == "rizin" and ok:
+                mode = rizin_dec.get("mode", "unknown")
+                if mode == "disassembly_only":
+                    label = "ready (disassembly_only — install rz-ghidra for pdg)"
+                else:
+                    label = f"ready ({mode})"
+            else:
+                label = "ready" if ok else "missing"
+            table.add_row(f"Backend: {name}", label)
         for name, ok in info["verification"].items():
             table.add_row(f"Verify: {name}", "ready" if ok else "optional (uv sync --extra symbolic)")
         console.print(table)
@@ -124,20 +134,56 @@ def strings(
     sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
     query: str | None = typer.Option(None, "--query", "-q"),
     regex: bool = typer.Option(False, "--regex"),
+    section: str | None = typer.Option(None, "--section", "-S", help="Filter by section name (e.g. .rdata)."),
+    exclude_exec: bool = typer.Option(False, "--exclude-exec", help="Skip executable sections (.text)."),
     min_length: int = typer.Option(4, "--min-len"),
     limit: int = typer.Option(100, "--limit", "-n"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
-    """Extract and search ASCII/UTF-16LE strings."""
+    """Extract and search ASCII/UTF-16LE strings with VA and section filtering."""
     eng = _engine()
     try:
         hits = [
             h.model_dump()
             for h in eng.search_strings(
-                sample, query=query, regex=regex, min_length=min_length, limit=limit
+                sample,
+                query=query,
+                regex=regex,
+                section=section,
+                exclude_executable=exclude_exec,
+                min_length=min_length,
+                limit=limit,
             )
         ]
         _emit({"count": len(hits), "strings": hits}, as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command("mem")
+def mem_cmd(
+    sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    address: str | None = typer.Option(None, "--addr", "-a", help="Virtual address (hex/int)."),
+    offset: int | None = typer.Option(None, "--offset", help="Raw file offset."),
+    length: int = typer.Option(256, "--length", "-l", help="Bytes to read."),
+    fmt: str = typer.Option("hexdump", "--format", "-f", help="hexdump | hex | u32 | u64 | ascii | utf16"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Read static binary data by virtual address or file offset."""
+    if fmt not in ("hexdump", "hex", "u32", "u64", "ascii", "utf16"):
+        raise typer.BadParameter(f"Unsupported memory format: {fmt}")
+    mem_fmt: MemoryFormat = fmt  # type: ignore[assignment]
+    eng = _engine()
+    try:
+        addr_int = parse_address(address) if address is not None else None
+        res = eng.read_memory(sample, address=addr_int, file_offset=offset, length=length, fmt=mem_fmt)
+        if as_json:
+            _emit(res.model_dump(), as_json=True)
+            return
+        if isinstance(res.data, str):
+            typer.echo(res.data)
+        else:
+            _emit(res.model_dump(), as_json=False)
     finally:
         eng.close()
 
@@ -166,7 +212,7 @@ def disasm(
     count: int = typer.Option(40, "--count", "-n"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
-    """Disassemble bytes via Capstone."""
+    """Disassemble bytes via Capstone with RIP-relative VA & symbol annotations."""
     eng = _engine()
     try:
         addr_int = parse_address(address) if address is not None else None
@@ -184,7 +230,10 @@ def disasm(
             _emit({"count": len(insns), "instructions": insns}, as_json=True)
             return
         for insn in insns:
-            typer.echo(f"0x{insn['address']:012x}:  {insn['bytes_hex']:<16} {insn['mnemonic']} {insn['op_str']}")
+            cmt = f"  ; {insn['comment']}" if insn.get("comment") else ""
+            typer.echo(
+                f"0x{insn['address']:012x}:  {insn['bytes_hex']:<16} {insn['mnemonic']} {insn['op_str']}{cmt}"
+            )
     finally:
         eng.close()
 
@@ -293,6 +342,15 @@ def emulate(
     sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
     target: str = typer.Argument(..., help="Function name or hex address."),
     arg: list[str] = typer.Option(None, "--arg", "-a", help="Function argument (int, string, hex:..., buf:N)."),
+    end_addr: str | None = typer.Option(None, "--end-addr", help="Optional stop address (hex/int)."),
+    reg: list[str] = typer.Option(None, "--reg", help="Initial register override REG=VAL (e.g. rbx=0x10)."),
+    read_mem: list[str] = typer.Option(
+        None, "--read-mem", help="Read memory after run as LABEL:ADDR:LEN (e.g. out:0x1400277d0:8)."
+    ),
+    pre_call: list[str] = typer.Option(
+        None, "--pre-call", help="Initializer function/address to run first in the same Unicorn context."
+    ),
+    cc: str | None = typer.Option(None, "--cc", help="Calling convention override (sysv | win64 | cdecl)."),
     max_instructions: int = typer.Option(10000, "--max-insns"),
     no_stubs: bool = typer.Option(False, "--no-stubs", help="Disable libc/WinAPI import stubs."),
     stop_on_smc: bool = typer.Option(
@@ -308,10 +366,41 @@ def emulate(
     eng = _engine()
     try:
         parsed_args = [_parse_arg_value(a) for a in (arg or [])]
+        end_int = parse_address(end_addr) if end_addr is not None else None
+
+        reg_map: dict[str, int] = {}
+        for item in reg or []:
+            if "=" not in item:
+                raise typer.BadParameter(f"Invalid --reg format '{item}'; expected REG=VAL")
+            k, v = item.split("=", 1)
+            val = parse_address(v)
+            if val is None:
+                raise typer.BadParameter(f"Invalid register value '{v}' in --reg '{item}'")
+            reg_map[k.strip()] = val
+
+        mem_map: dict[str, tuple[int, int]] = {}
+        for item in read_mem or []:
+            parts = item.split(":")
+            if len(parts) != 3:
+                raise typer.BadParameter(f"Invalid --read-mem '{item}'; expected LABEL:ADDR:LEN")
+            label, addr_s, len_s = parts
+            m_addr = parse_address(addr_s)
+            m_len = parse_address(len_s)
+            if m_addr is None or m_len is None:
+                raise typer.BadParameter(f"Invalid address/length in --read-mem '{item}'")
+            mem_map[label.strip()] = (m_addr, m_len)
+
+        pre_call_specs = [{"target": pc} for pc in (pre_call or [])]
+
         res = eng.emulate(
             sample,
             target,
+            end_address=end_int,
             args=parsed_args,
+            registers=reg_map or None,
+            read_memory=mem_map or None,
+            pre_calls=pre_call_specs or None,
+            calling_convention=cc,
             max_instructions=max_instructions,
             enable_stubs=not no_stubs,
             stop_on_smc=stop_on_smc,
