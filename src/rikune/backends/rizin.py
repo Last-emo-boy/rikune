@@ -1,0 +1,394 @@
+"""Rizin decompiler & binary analysis backend (fast, free, cross-platform)."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from typing import Any, Literal
+
+from rikune.config import RikuneConfig
+from rikune.core.models import (
+    BasicBlock,
+    BinaryDiffEntry,
+    BinaryDiffResult,
+    CfgResult,
+    DecompileResult,
+    FunctionInfo,
+    XrefEntry,
+)
+from rikune.core.store import SQLiteStore
+
+
+def parse_address(value: str | int) -> int | None:
+    if isinstance(value, int):
+        return value
+    s = value.strip().lower()
+    if s.startswith("0x"):
+        try:
+            return int(s, 16)
+        except ValueError:
+            return None
+    if s.isdigit():
+        return int(s)
+    return None
+
+
+class RizinBackend:
+    """Decompiler backend powered by headless `rizin` CLI."""
+
+    name = "rizin"
+
+    def __init__(self, config: RikuneConfig, store: SQLiteStore | None = None) -> None:
+        self.config = config
+        self.store = store
+        # Lightweight in-memory function-table cache keyed by sample sha256.
+        self._fn_cache: dict[str, list[dict[str, Any]]] = {}
+
+    def is_available(self) -> bool:
+        return bool(self.config.rizin_bin)
+
+    def _run(self, sample_path: Path, commands: str, *, timeout: int | None = None) -> str:
+        if not self.config.rizin_bin:
+            raise RuntimeError("rizin binary not found in PATH or RIKUNE_RIZIN_BIN.")
+        proc = subprocess.run(
+            [
+                self.config.rizin_bin,
+                "-q",
+                "-e",
+                "scr.color=0",
+                "-e",
+                "bin.relocs.apply=true",
+                "-c",
+                commands,
+                str(sample_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout or self.config.command_timeout_s,
+            check=False,
+        )
+        if proc.returncode != 0 and not proc.stdout.strip():
+            raise RuntimeError(f"rizin failed (exit {proc.returncode}): {proc.stderr.strip()}")
+        return proc.stdout
+
+    def _raw_functions(self, sample_path: Path, sample_sha256: str) -> list[dict[str, Any]]:
+        cached = self._fn_cache.get(sample_sha256)
+        if cached is not None:
+            return cached
+        if self.store is not None:
+            db_cached = self.store.get_cached(sample_sha256, self.name, "raw_functions")
+            if isinstance(db_cached, list):
+                self._fn_cache[sample_sha256] = db_cached
+                return db_cached
+        raw = self._run(sample_path, "aaa; aflj")
+        data = _extract_json(raw, default=[])
+        if not isinstance(data, list):
+            data = []
+        self._fn_cache[sample_sha256] = data
+        if self.store is not None:
+            self.store.set_cached(sample_sha256, self.name, "raw_functions", data)
+        return data
+
+    def _resolve_target(
+        self,
+        sample_path: Path,
+        sample_sha256: str,
+        target: str,
+    ) -> tuple[int, str, dict[str, Any] | None]:
+        addr = parse_address(target)
+        raw_fns = self._raw_functions(sample_path, sample_sha256)
+        if addr is not None:
+            for f in raw_fns:
+                offset = int(f.get("offset", 0))
+                size = int(f.get("size", 0))
+                if offset == addr or (size > 0 and offset <= addr < offset + size):
+                    return offset, str(f.get("name", f"fcn_{offset:x}")), f
+            return addr, f"sub_{addr:x}", None
+
+        needle = target.strip()
+        needle_lower = needle.lower()
+
+        # Exact match first, then common symbol prefix variants (sym._foo, _foo, entry0 for main).
+        for f in raw_fns:
+            name = str(f.get("name", ""))
+            if name == needle:
+                return int(f["offset"]), name, f
+
+        candidates: list[dict[str, Any]] = []
+        for f in raw_fns:
+            name = str(f.get("name", ""))
+            clean = _strip_symbol_prefix(name).lower()
+            if clean == needle_lower or (needle_lower == "main" and name in ("entry0", "main", "sym._main")):
+                candidates.append(f)
+        if candidates:
+            best = candidates[0]
+            return int(best["offset"]), str(best["name"]), best
+
+        for f in raw_fns:
+            name = str(f.get("name", ""))
+            if needle_lower in name.lower():
+                return int(f["offset"]), name, f
+
+        raise KeyError(f"Function '{target}' not found in sample {sample_sha256[:12]}")
+
+    def list_functions(self, sample_path: Path, sample_sha256: str) -> list[FunctionInfo]:
+        raw_fns = self._raw_functions(sample_path, sample_sha256)
+        functions: list[FunctionInfo] = []
+        for f in raw_fns:
+            name = str(f.get("name", ""))
+            is_imp = name.startswith("sym.imp.") or f.get("type") == "imp"
+            callrefs = f.get("callrefs") or []
+            codexrefs = f.get("codexrefs") or []
+            functions.append(
+                FunctionInfo(
+                    address=int(f.get("offset", 0)),
+                    name=name,
+                    size=int(f.get("size", 0)),
+                    calling_convention=f.get("calltype"),
+                    signature=f.get("signature"),
+                    callers_count=len(codexrefs),
+                    callees_count=len(callrefs),
+                    is_import=is_imp,
+                    is_thunk=is_imp or int(f.get("size", 0)) <= 16,
+                )
+            )
+        return functions
+
+    def decompile(
+        self,
+        sample_path: Path,
+        sample_sha256: str,
+        target: str,
+        *,
+        include_disasm: bool = False,
+    ) -> DecompileResult:
+        addr, name, raw_fn = self._resolve_target(sample_path, sample_sha256, target)
+        cache_target = f"{hex(addr)}:disasm={int(include_disasm)}"
+        if self.store is not None:
+            cached = self.store.get_cached(
+                sample_sha256, self.name, "decompile", target=cache_target
+            )
+            if isinstance(cached, dict):
+                return DecompileResult.model_validate(cached)
+
+        # Try rz-ghidra (`pdg`), fall back to built-in `pdc`, then annotated disassembly (`pdf`).
+        pseudocode = self._run(sample_path, f"aaa; pdg @ {addr}").strip()
+        if not pseudocode or "Unknown command" in pseudocode or len(pseudocode) < 12:
+            pseudocode = self._run(sample_path, f"aaa; pdc @ {addr}").strip()
+        if not pseudocode or len(pseudocode) < 12:
+            pseudocode = self._run(sample_path, f"aaa; pdf @ {addr}").strip()
+
+        disasm = self._run(sample_path, f"aaa; pdf @ {addr}").strip() if include_disasm else None
+        xref_map = self.xrefs(sample_path, sample_sha256, hex(addr))
+
+        result = DecompileResult(
+            backend=self.name,
+            address=addr,
+            name=name,
+            signature=raw_fn.get("signature") if raw_fn else None,
+            pseudocode=pseudocode,
+            disassembly=disasm,
+            callers=xref_map["callers"],
+            callees=xref_map["callees"],
+        )
+        if self.store is not None:
+            self.store.set_cached(
+                sample_sha256,
+                self.name,
+                "decompile",
+                result.model_dump(mode="json"),
+                target=cache_target,
+            )
+        return result
+
+    def disassemble_function(
+        self,
+        sample_path: Path,
+        sample_sha256: str,
+        target: str,
+    ) -> str:
+        addr, _, _ = self._resolve_target(sample_path, sample_sha256, target)
+        return self._run(sample_path, f"aaa; pdf @ {addr}").strip()
+
+    def xrefs(
+        self,
+        sample_path: Path,
+        sample_sha256: str,
+        target: str,
+    ) -> dict[str, list[XrefEntry]]:
+        addr, name, raw_fn = self._resolve_target(sample_path, sample_sha256, target)
+        raw_fns = self._raw_functions(sample_path, sample_sha256)
+        addr_to_name = {int(f.get("offset", 0)): str(f.get("name", "")) for f in raw_fns}
+
+        def _containing_fn(a: int) -> tuple[int, str]:
+            for f in raw_fns:
+                start = int(f.get("offset", 0))
+                size = int(f.get("size", 0))
+                if start <= a < start + max(1, size):
+                    return start, str(f.get("name", f"sub_{start:x}"))
+            return a, addr_to_name.get(a, f"0x{a:x}")
+
+        callers: list[XrefEntry] = []
+        callees: list[XrefEntry] = []
+
+        if raw_fn is not None:
+            for ref in raw_fn.get("codexrefs") or []:
+                ref_addr = int(ref.get("addr", 0))
+                fn_addr, fn_name = _containing_fn(ref_addr)
+                callers.append(
+                    XrefEntry(
+                        from_addr=fn_addr,
+                        to_addr=addr,
+                        xref_type=str(ref.get("type", "call")).lower(),
+                        from_name=fn_name,
+                        to_name=name,
+                    )
+                )
+            for ref in raw_fn.get("callrefs") or []:
+                dst = int(ref.get("addr", 0))
+                dst_addr, dst_name = _containing_fn(dst)
+                callees.append(
+                    XrefEntry(
+                        from_addr=addr,
+                        to_addr=dst_addr,
+                        xref_type=str(ref.get("type", "call")).lower(),
+                        from_name=name,
+                        to_name=dst_name,
+                    )
+                )
+
+        # Deduplicate while preserving order.
+        callers = _dedup_xrefs(callers)
+        callees = _dedup_xrefs(callees)
+        return {"callers": callers, "callees": callees}
+
+    def cfg(
+        self,
+        sample_path: Path,
+        sample_sha256: str,
+        target: str,
+    ) -> CfgResult:
+        addr, name, _ = self._resolve_target(sample_path, sample_sha256, target)
+        cache_target = hex(addr)
+        if self.store is not None:
+            cached = self.store.get_cached(sample_sha256, self.name, "cfg", target=cache_target)
+            if isinstance(cached, dict):
+                return CfgResult.model_validate(cached)
+
+        raw = self._run(sample_path, f"aaa; agj @ {addr}")
+        graphs = _extract_json(raw, default=[])
+        blocks: list[BasicBlock] = []
+        if isinstance(graphs, list) and graphs:
+            for blk in graphs[0].get("blocks", []):
+                ops = [str(op.get("opcode", "")) for op in blk.get("ops", []) if op.get("opcode")]
+                blocks.append(
+                    BasicBlock(
+                        address=int(blk.get("offset", 0)),
+                        size=int(blk.get("size", 0)),
+                        instructions=ops,
+                        jump_target=int(blk["jump"]) if blk.get("jump") is not None else None,
+                        fail_target=int(blk["fail"]) if blk.get("fail") is not None else None,
+                    )
+                )
+        result = CfgResult(backend=self.name, address=addr, name=name, blocks=blocks)
+        if self.store is not None:
+            self.store.set_cached(
+                sample_sha256,
+                self.name,
+                "cfg",
+                result.model_dump(mode="json"),
+                target=cache_target,
+            )
+        return result
+
+    def diff(
+        self,
+        sample_a_path: Path,
+        sample_a_sha256: str,
+        sample_b_path: Path,
+        sample_b_sha256: str,
+    ) -> BinaryDiffResult:
+        fns_a = [f for f in self.list_functions(sample_a_path, sample_a_sha256) if not f.is_import]
+        fns_b = [f for f in self.list_functions(sample_b_path, sample_b_sha256) if not f.is_import]
+
+        map_a = {_strip_symbol_prefix(f.name): f for f in fns_a}
+        map_b = {_strip_symbol_prefix(f.name): f for f in fns_b}
+
+        entries: list[BinaryDiffEntry] = []
+        counts = {"matched": 0, "modified": 0, "only_a": 0, "only_b": 0}
+
+        for key in sorted(set(map_a) | set(map_b)):
+            fa = map_a.get(key)
+            fb = map_b.get(key)
+            if fa and fb:
+                max_sz = max(fa.size, fb.size, 1)
+                size_sim = 1.0 - abs(fa.size - fb.size) / max_sz
+                edge_delta = abs(fa.callees_count - fb.callees_count) + abs(
+                    fa.callers_count - fb.callers_count
+                )
+                sim = round(max(0.0, size_sim - 0.05 * edge_delta), 3)
+                status: Literal["matched", "modified", "only_a", "only_b"] = (
+                    "matched" if sim >= 0.98 and fa.size == fb.size else "modified"
+                )
+                counts[status] += 1
+                entries.append(
+                    BinaryDiffEntry(
+                        status=status,
+                        name_a=fa.name,
+                        addr_a=fa.address,
+                        name_b=fb.name,
+                        addr_b=fb.address,
+                        similarity=sim,
+                    )
+                )
+            elif fa:
+                counts["only_a"] += 1
+                entries.append(
+                    BinaryDiffEntry(status="only_a", name_a=fa.name, addr_a=fa.address, similarity=0.0)
+                )
+            elif fb:
+                counts["only_b"] += 1
+                entries.append(
+                    BinaryDiffEntry(status="only_b", name_b=fb.name, addr_b=fb.address, similarity=0.0)
+                )
+
+        return BinaryDiffResult(
+            sample_a=sample_a_sha256,
+            sample_b=sample_b_sha256,
+            backend=self.name,
+            summary=counts,
+            entries=entries,
+        )
+
+
+def _strip_symbol_prefix(name: str) -> str:
+    for prefix in ("sym.imp.", "sym._", "sym.", "fcn."):
+        if name.startswith(prefix):
+            return name[len(prefix) :]
+    return name.lstrip("_")
+
+
+def _extract_json(text: str, *, default: Any) -> Any:
+    s = text.strip()
+    if not s:
+        return default
+    for opener in ("[", "{"):
+        idx = s.find(opener)
+        if idx != -1:
+            try:
+                return json.loads(s[idx:])
+            except json.JSONDecodeError:
+                continue
+    return default
+
+
+def _dedup_xrefs(items: list[XrefEntry]) -> list[XrefEntry]:
+    seen: set[tuple[int, int, str]] = set()
+    out: list[XrefEntry] = []
+    for item in items:
+        key = (item.from_addr, item.to_addr, item.xref_type)
+        if key not in seen:
+            seen.add(key)
+            out.append(item)
+    return out

@@ -1,0 +1,935 @@
+"""Unicorn-powered function-level micro-emulation for verified decryption & logic testing."""
+
+from __future__ import annotations
+
+import contextlib
+import struct
+from bisect import bisect_left, bisect_right
+from pathlib import Path
+from typing import Any
+
+import lief
+from unicorn import (
+    UC_ARCH_ARM64,
+    UC_ARCH_X86,
+    UC_HOOK_CODE,
+    UC_HOOK_MEM_WRITE,
+    UC_MODE_32,
+    UC_MODE_64,
+    UC_MODE_ARM,
+    UC_PROT_ALL,
+    Uc,
+    UcError,
+)
+from unicorn.arm64_const import (
+    UC_ARM64_REG_LR,
+    UC_ARM64_REG_PC,
+    UC_ARM64_REG_SP,
+    UC_ARM64_REG_X0,
+    UC_ARM64_REG_X1,
+    UC_ARM64_REG_X2,
+    UC_ARM64_REG_X3,
+    UC_ARM64_REG_X4,
+    UC_ARM64_REG_X5,
+    UC_ARM64_REG_X6,
+    UC_ARM64_REG_X7,
+)
+from unicorn.x86_const import (
+    UC_X86_REG_EAX,
+    UC_X86_REG_EBP,
+    UC_X86_REG_EBX,
+    UC_X86_REG_ECX,
+    UC_X86_REG_EDI,
+    UC_X86_REG_EDX,
+    UC_X86_REG_EIP,
+    UC_X86_REG_ESI,
+    UC_X86_REG_ESP,
+    UC_X86_REG_R8,
+    UC_X86_REG_R9,
+    UC_X86_REG_R10,
+    UC_X86_REG_R11,
+    UC_X86_REG_R12,
+    UC_X86_REG_R13,
+    UC_X86_REG_R14,
+    UC_X86_REG_R15,
+    UC_X86_REG_RAX,
+    UC_X86_REG_RBP,
+    UC_X86_REG_RBX,
+    UC_X86_REG_RCX,
+    UC_X86_REG_RDI,
+    UC_X86_REG_RDX,
+    UC_X86_REG_RIP,
+    UC_X86_REG_RSI,
+    UC_X86_REG_RSP,
+)
+
+from rikune.core.models import BinaryMetadata, EmulationMemoryWrite, EmulationResult
+from rikune.verify.peb import setup_windows_peb
+from rikune.verify.stubs import StubEngine
+
+PAGE_SIZE = 0x1000
+SMC_MAX_DUMP_SIZE = 65536
+STACK_BASE = 0x7FFF_0000_0000
+STACK_SIZE = 0x40_000  # 256 KiB
+HEAP_BASE = 0x6000_0000_0000
+HEAP_SIZE = 0x100_000  # 1 MiB
+SENTINEL_BASE = 0x5FFF_0000_0000
+
+STACK_BASE_32 = 0x7FF0_0000
+HEAP_BASE_32 = 0x6000_0000
+SENTINEL_BASE_32 = 0x5FF0_0000
+
+X64_REG_MAP: dict[str, int] = {
+    "rax": UC_X86_REG_RAX,
+    "rbx": UC_X86_REG_RBX,
+    "rcx": UC_X86_REG_RCX,
+    "rdx": UC_X86_REG_RDX,
+    "rsi": UC_X86_REG_RSI,
+    "rdi": UC_X86_REG_RDI,
+    "rbp": UC_X86_REG_RBP,
+    "rsp": UC_X86_REG_RSP,
+    "r8": UC_X86_REG_R8,
+    "r9": UC_X86_REG_R9,
+    "r10": UC_X86_REG_R10,
+    "r11": UC_X86_REG_R11,
+    "r12": UC_X86_REG_R12,
+    "r13": UC_X86_REG_R13,
+    "r14": UC_X86_REG_R14,
+    "r15": UC_X86_REG_R15,
+    "rip": UC_X86_REG_RIP,
+}
+
+X86_REG_MAP: dict[str, int] = {
+    "eax": UC_X86_REG_EAX,
+    "ebx": UC_X86_REG_EBX,
+    "ecx": UC_X86_REG_ECX,
+    "edx": UC_X86_REG_EDX,
+    "esi": UC_X86_REG_ESI,
+    "edi": UC_X86_REG_EDI,
+    "ebp": UC_X86_REG_EBP,
+    "esp": UC_X86_REG_ESP,
+    "eip": UC_X86_REG_EIP,
+}
+
+ARM64_REG_MAP: dict[str, int] = {
+    "x0": UC_ARM64_REG_X0,
+    "x1": UC_ARM64_REG_X1,
+    "x2": UC_ARM64_REG_X2,
+    "x3": UC_ARM64_REG_X3,
+    "x4": UC_ARM64_REG_X4,
+    "x5": UC_ARM64_REG_X5,
+    "x6": UC_ARM64_REG_X6,
+    "x7": UC_ARM64_REG_X7,
+    "sp": UC_ARM64_REG_SP,
+    "lr": UC_ARM64_REG_LR,
+    "pc": UC_ARM64_REG_PC,
+}
+
+
+def _align_down(addr: int) -> int:
+    return addr & ~(PAGE_SIZE - 1)
+
+
+def _align_up(size: int) -> int:
+    return ((size + PAGE_SIZE - 1) // PAGE_SIZE) * PAGE_SIZE
+
+
+def _printable_preview(data: bytes) -> str | None:
+    stripped = data.split(b"\x00", 1)[0]
+    if not stripped:
+        return None
+    printable = sum(1 for b in stripped if 0x20 <= b <= 0x7E or b in (9, 10, 13))
+    if printable / len(stripped) >= 0.8:
+        return stripped.decode("utf-8", errors="replace")
+    return None
+
+
+def _create_uc(arch: str) -> tuple[Uc, bool]:
+    a = arch.lower()
+    if a in ("x86_64", "amd64", "x64"):
+        return Uc(UC_ARCH_X86, UC_MODE_64), True
+    if a in ("x86", "i386", "ia32"):
+        return Uc(UC_ARCH_X86, UC_MODE_32), False
+    if a in ("arm64", "aarch64"):
+        return Uc(UC_ARCH_ARM64, UC_MODE_ARM), True
+    raise ValueError(f"Unsupported micro-emulation architecture: {arch}")
+
+
+def _map_range_safe(uc: Uc, mapped: list[tuple[int, int]], start: int, size: int) -> None:
+    """Map [start, start+size) page-aligned without colliding with already mapped pages."""
+    p_start = _align_down(start)
+    p_end = _align_up(start + max(1, size))
+    cur = p_start
+    for m_start, m_end in sorted(mapped):
+        if m_end <= cur:
+            continue
+        if m_start >= p_end:
+            break
+        if m_start > cur:
+            uc.mem_map(cur, m_start - cur, UC_PROT_ALL)
+            mapped.append((cur, m_start))
+        cur = max(cur, m_end)
+    if cur < p_end:
+        uc.mem_map(cur, p_end - cur, UC_PROT_ALL)
+        mapped.append((cur, p_end))
+
+
+def _parse_binary_with_owner(path: Path, metadata: BinaryMetadata) -> tuple[Any, Any]:
+    """Parse binary via LIEF, returning (owner, binary) so Mach-O FatBinary stays alive."""
+    if metadata.file_format == "macho":
+        fat = lief.MachO.parse(str(path))
+        if fat and len(fat) > 0:
+            for cand in fat:
+                cpu = str(cand.header.cpu_type).lower()
+                if metadata.arch == "arm64" and "arm64" in cpu:
+                    return fat, cand
+                if metadata.arch == "x86_64" and "x86_64" in cpu:
+                    return fat, cand
+            return fat, fat[0]
+        return None, None
+    parsed = lief.parse(str(path))
+    return parsed, parsed
+
+
+def _apply_internal_relocations(uc: Uc, parsed: Any, is_64: bool) -> None:
+    """Apply internal rebase/RELATIVE fixups so static function/data pointer tables resolve."""
+    ptr_fmt = "<Q" if is_64 else "<I"
+    if isinstance(parsed, lief.MachO.Binary):
+        for reloc in parsed.relocations:
+            target = int(getattr(reloc, "target", 0) or 0)
+            addr = int(getattr(reloc, "address", 0) or 0)
+            if target and addr:
+                with contextlib.suppress(UcError):
+                    uc.mem_write(addr, struct.pack(ptr_fmt, target))
+    elif isinstance(parsed, lief.ELF.Binary):
+        base = int(parsed.imagebase)
+        for elf_reloc in parsed.dynamic_relocations:
+            if "RELATIVE" not in str(elf_reloc.type).upper():
+                continue
+            addr = int(getattr(elf_reloc, "address", 0) or 0)
+            addend = int(getattr(elf_reloc, "addend", 0) or 0)
+            if addr and addend:
+                with contextlib.suppress(UcError):
+                    uc.mem_write(addr, struct.pack(ptr_fmt, base + addend))
+
+
+def _load_binary_segments(
+    uc: Uc,
+    path: Path,
+    metadata: BinaryMetadata,
+    *,
+    parsed: Any | None = None,
+    is_64: bool = True,
+) -> list[tuple[int, int]]:
+    """Map executable segments/sections from PE, ELF, or Mach-O into Unicorn memory."""
+    mapped: list[tuple[int, int]] = []
+    _owner: Any = None
+    if parsed is None:
+        _owner, parsed = _parse_binary_with_owner(path, metadata)
+
+    raw = path.read_bytes()
+
+    if isinstance(parsed, lief.ELF.Binary):
+        for seg in parsed.segments:
+            if seg.virtual_size == 0:
+                continue
+            vaddr = int(seg.virtual_address)
+            vsize = int(max(seg.virtual_size, len(seg.content)))
+            _map_range_safe(uc, mapped, vaddr, vsize)
+            content = bytes(seg.content)
+            if content:
+                uc.mem_write(vaddr, content)
+        _apply_internal_relocations(uc, parsed, is_64)
+        return mapped
+
+    if isinstance(parsed, lief.MachO.Binary):
+        for m_seg in parsed.segments:
+            if m_seg.name == "__PAGEZERO" or m_seg.virtual_size == 0:
+                continue
+            vaddr = int(m_seg.virtual_address)
+            vsize = int(max(m_seg.virtual_size, len(m_seg.content)))
+            _map_range_safe(uc, mapped, vaddr, vsize)
+            content = bytes(m_seg.content)
+            if content:
+                uc.mem_write(vaddr, content)
+        _apply_internal_relocations(uc, parsed, is_64)
+        return mapped
+
+    if isinstance(parsed, lief.PE.Binary):
+        base = int(parsed.optional_header.imagebase)
+        headers_sz = int(parsed.optional_header.sizeof_headers or PAGE_SIZE)
+        _map_range_safe(uc, mapped, base, headers_sz)
+        uc.mem_write(base, raw[:headers_sz])
+        for sec in parsed.sections:
+            vaddr = base + int(sec.virtual_address)
+            vsize = int(max(sec.virtual_size, sec.size, 1))
+            _map_range_safe(uc, mapped, vaddr, vsize)
+            content = bytes(sec.content)
+            if content:
+                uc.mem_write(vaddr, content)
+        return mapped
+
+    # Fallback: map flat raw binary at image_base (or 0x10000).
+    base = metadata.image_base or 0x10000
+    _map_range_safe(uc, mapped, base, max(len(raw), PAGE_SIZE))
+    uc.mem_write(base, raw)
+    return mapped
+
+
+def _prepare_args(
+    uc: Uc,
+    arch: str,
+    calling_convention: str,
+    args: list[Any],
+    heap_cursor: int,
+    stack_ptr: int,
+) -> tuple[int, int, dict[str, int]]:
+    """Allocate string/bytes/buffer args in isolated heap and load them per ABI."""
+    allocated: dict[str, int] = {}
+    resolved_vals: list[int] = []
+
+    for idx, arg in enumerate(args):
+        if isinstance(arg, int):
+            resolved_vals.append(arg)
+        elif isinstance(arg, str):
+            if arg.startswith("hex:"):
+                buf = bytes.fromhex(arg[4:].replace(" ", ""))
+            elif arg.startswith("buf:"):
+                buf = b"\x00" * int(arg[4:])
+            else:
+                buf = arg.encode("utf-8") + b"\x00"
+            ptr = heap_cursor
+            uc.mem_write(ptr, buf)
+            heap_cursor = (heap_cursor + len(buf) + 16) & ~0xF
+            allocated[f"arg{idx}"] = ptr
+            resolved_vals.append(ptr)
+        elif isinstance(arg, (bytes, bytearray)):
+            ptr = heap_cursor
+            uc.mem_write(ptr, bytes(arg))
+            heap_cursor = (heap_cursor + len(arg) + 16) & ~0xF
+            allocated[f"arg{idx}"] = ptr
+            resolved_vals.append(ptr)
+        else:
+            raise TypeError(f"Unsupported emulation argument type for arg{idx}: {type(arg).__name__}")
+
+    a = arch.lower()
+    if a in ("x86_64", "amd64", "x64"):
+        regs = (
+            [UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_R8, UC_X86_REG_R9]
+            if calling_convention == "win64"
+            else [UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX, UC_X86_REG_RCX, UC_X86_REG_R8, UC_X86_REG_R9]
+        )
+        for reg, val in zip(regs, resolved_vals, strict=False):
+            uc.reg_write(reg, val)
+    elif a in ("arm64", "aarch64"):
+        regs = [
+            UC_ARM64_REG_X0,
+            UC_ARM64_REG_X1,
+            UC_ARM64_REG_X2,
+            UC_ARM64_REG_X3,
+            UC_ARM64_REG_X4,
+            UC_ARM64_REG_X5,
+            UC_ARM64_REG_X6,
+            UC_ARM64_REG_X7,
+        ]
+        for reg, val in zip(regs, resolved_vals, strict=False):
+            uc.reg_write(reg, val)
+    elif a in ("x86", "i386", "ia32"):
+        # cdecl: push args right-to-left above return address (caller pushes ret sentinel after).
+        for val in reversed(resolved_vals):
+            stack_ptr -= 4
+            uc.mem_write(stack_ptr, struct.pack("<I", val & 0xFFFFFFFF))
+
+    return heap_cursor, stack_ptr, allocated
+
+
+def _snapshot_registers(uc: Uc, arch: str) -> tuple[dict[str, int], int | None]:
+    a = arch.lower()
+    if a in ("x86_64", "amd64", "x64"):
+        regs = {name: int(uc.reg_read(rid)) for name, rid in X64_REG_MAP.items()}
+        return regs, regs["rax"]
+    if a in ("x86", "i386", "ia32"):
+        regs = {name: int(uc.reg_read(rid)) for name, rid in X86_REG_MAP.items()}
+        return regs, regs["eax"]
+    if a in ("arm64", "aarch64"):
+        regs = {name: int(uc.reg_read(rid)) for name, rid in ARM64_REG_MAP.items()}
+        return regs, regs["x0"]
+    return {}, None
+
+
+def _is_x86_family(arch: str) -> bool:
+    return arch.lower() in ("x86_64", "amd64", "x64", "x86", "i386", "ia32")
+
+
+def _reg_map_for_arch(arch: str) -> dict[str, int]:
+    a = arch.lower()
+    if a in ("x86_64", "amd64", "x64"):
+        return X64_REG_MAP
+    if a in ("x86", "i386", "ia32"):
+        return X86_REG_MAP
+    return ARM64_REG_MAP
+
+
+class _WrittenRangeTracker:
+    """Lightweight tracker of non-stack written byte intervals and dirty pages for SMC/OEP detection."""
+
+    __slots__ = ("_intervals", "_starts", "_written_pages")
+
+    def __init__(self) -> None:
+        self._intervals: list[tuple[int, int]] = []
+        self._starts: list[int] = []
+        self._written_pages: set[int] = set()
+
+    def record(self, address: int, size: int) -> None:
+        if size <= 0:
+            return
+        start = address
+        end = address + size
+
+        first_page = _align_down(start)
+        last_page = _align_down(end - 1)
+        for page in range(first_page, last_page + 1, PAGE_SIZE):
+            self._written_pages.add(page)
+
+        intervals = self._intervals
+        starts = self._starts
+        if not intervals:
+            intervals.append((start, end))
+            starts.append(start)
+            return
+
+        # Fast path for sequential writes extending or following the tail interval.
+        last_s, last_e = intervals[-1]
+        if last_s <= start <= last_e:
+            if end > last_e:
+                intervals[-1] = (last_s, end)
+            return
+        if start > last_e:
+            intervals.append((start, end))
+            starts.append(start)
+            return
+
+        idx = bisect_left(starts, start)
+        if idx > 0 and intervals[idx - 1][1] >= start:
+            idx -= 1
+
+        merged_start = start
+        merged_end = end
+        merge_end_idx = idx
+        n = len(intervals)
+        while merge_end_idx < n and intervals[merge_end_idx][0] <= merged_end:
+            iv_s, iv_e = intervals[merge_end_idx]
+            if iv_s < merged_start:
+                merged_start = iv_s
+            if iv_e > merged_end:
+                merged_end = iv_e
+            merge_end_idx += 1
+
+        intervals[idx:merge_end_idx] = [(merged_start, merged_end)]
+        starts[idx:merge_end_idx] = [merged_start]
+
+    def find_containing(self, address: int, size: int = 1) -> tuple[int, int] | None:
+        if not self._written_pages:
+            return None
+        insn_size = max(1, size)
+        first_page = _align_down(address)
+        last_page = _align_down(address + insn_size - 1)
+        if first_page not in self._written_pages and (
+            last_page == first_page or last_page not in self._written_pages
+        ):
+            return None
+
+        intervals = self._intervals
+        starts = self._starts
+        idx = bisect_right(starts, address) - 1
+        if idx >= 0:
+            iv_s, iv_e = intervals[idx]
+            if iv_s <= address < iv_e:
+                return (iv_s, iv_e)
+        if insn_size > 1:
+            next_idx = idx + 1
+            if next_idx < len(intervals) and intervals[next_idx][0] < address + insn_size:
+                return intervals[next_idx]
+        return None
+
+
+def _dump_smc_region(uc: Uc, oep_address: int, span: tuple[int, int]) -> dict[str, Any]:
+    """Read up to 64 KiB of the contiguous written span containing `oep_address`."""
+    span_start, span_end = span
+    span_len = max(0, span_end - span_start)
+    if span_len <= SMC_MAX_DUMP_SIZE:
+        region_start = span_start
+        dump_size = span_len
+    elif oep_address - span_start < SMC_MAX_DUMP_SIZE:
+        region_start = span_start
+        dump_size = SMC_MAX_DUMP_SIZE
+    else:
+        region_start = oep_address
+        dump_size = min(SMC_MAX_DUMP_SIZE, max(0, span_end - oep_address))
+
+    dumped_bytes = b""
+    if dump_size > 0:
+        with contextlib.suppress(UcError):
+            dumped_bytes = bytes(uc.mem_read(region_start, dump_size))
+
+    return {
+        "oep_address": oep_address,
+        "region_start": region_start,
+        "size": len(dumped_bytes),
+        "hex": dumped_bytes.hex(),
+        "ascii": _printable_preview(dumped_bytes),
+    }
+
+
+def emulate_function(
+    sample_path: Path,
+    metadata: BinaryMetadata,
+    *,
+    start_address: int,
+    end_address: int | None = None,
+    args: list[Any] | None = None,
+    registers: dict[str, int] | None = None,
+    read_memory: dict[str, tuple[int, int]] | None = None,
+    max_instructions: int = 10000,
+    calling_convention: str | None = None,
+    arch_override: str | None = None,
+    enable_stubs: bool = True,
+    setup_peb: bool = True,
+    stop_on_smc: bool = False,
+) -> EmulationResult:
+    """Micro-emulate a function inside an isolated Unicorn CPU context mapped from the real binary."""
+    arch = arch_override or metadata.arch
+    arch_l = arch.lower()
+    cc = calling_convention or (
+        "win64"
+        if metadata.file_format == "pe" and arch_l in ("x86_64", "amd64", "x64")
+        else "cdecl"
+        if arch_l in ("x86", "i386", "ia32")
+        else "sysv"
+    )
+    uc, is_64 = _create_uc(arch)
+    # Keep LIEF owner (e.g. MachO.FatBinary) alive across segment loading & stub installation.
+    _lief_owner, parsed_bin = _parse_binary_with_owner(sample_path, metadata)
+    mapped = _load_binary_segments(uc, sample_path, metadata, parsed=parsed_bin, is_64=is_64)
+
+    stack_base = STACK_BASE if is_64 else STACK_BASE_32
+    heap_base = HEAP_BASE if is_64 else HEAP_BASE_32
+    sentinel = SENTINEL_BASE if is_64 else SENTINEL_BASE_32
+
+    _map_range_safe(uc, mapped, stack_base, STACK_SIZE)
+    _map_range_safe(uc, mapped, heap_base, HEAP_SIZE)
+    _map_range_safe(uc, mapped, sentinel, PAGE_SIZE)
+
+    sp = stack_base + STACK_SIZE - 0x1000
+    heap_cursor, sp, allocated_ptrs = _prepare_args(uc, arch, cc, args or [], heap_base, sp)
+
+    img_base = metadata.image_base or (0x0000_0001_4000_0000 if is_64 else 0x0040_0000)
+
+    stub_engine: StubEngine | None = None
+    if enable_stubs:
+        stub_engine = StubEngine(
+            uc,
+            arch=arch,
+            calling_convention=cc,
+            is_64=is_64,
+            heap_cursor=max(heap_cursor, heap_base + PAGE_SIZE),
+            heap_end=heap_base + HEAP_SIZE,
+            map_range=lambda start, size: _map_range_safe(uc, mapped, start, size),
+            image_base=img_base,
+        )
+        if setup_peb and _is_x86_family(arch):
+            stub_engine.setup_peb(
+                image_base=img_base,
+                stack_base=stack_base,
+                stack_top=stack_base + STACK_SIZE,
+            )
+        stub_engine.install_binary_imports(parsed_bin, metadata)
+    elif setup_peb and _is_x86_family(arch):
+        setup_windows_peb(
+            uc,
+            is_64=is_64,
+            map_range=lambda start, size: _map_range_safe(uc, mapped, start, size),
+            image_base=img_base,
+            stack_base=stack_base,
+            stack_top=stack_base + STACK_SIZE,
+        )
+
+    # Set up return sentinel so returning from the function terminates cleanly.
+    if arch_l in ("x86_64", "amd64", "x64"):
+        sp -= 8
+        uc.mem_write(sp, struct.pack("<Q", sentinel))
+        uc.reg_write(UC_X86_REG_RSP, sp)
+        uc.reg_write(UC_X86_REG_RBP, sp)
+    elif arch_l in ("x86", "i386", "ia32"):
+        sp -= 4
+        uc.mem_write(sp, struct.pack("<I", sentinel))
+        uc.reg_write(UC_X86_REG_ESP, sp)
+        uc.reg_write(UC_X86_REG_EBP, sp)
+    elif arch_l in ("arm64", "aarch64"):
+        uc.reg_write(UC_ARM64_REG_SP, sp)
+        uc.reg_write(UC_ARM64_REG_LR, sentinel)
+
+    # Optional explicit register overrides.
+    reg_table = _reg_map_for_arch(arch)
+    for rname, rval in (registers or {}).items():
+        rid = reg_table.get(rname.lower())
+        if rid is not None:
+            uc.reg_write(rid, int(rval))
+
+    stop_addr = end_address if end_address is not None else sentinel
+    insn_count = 0
+    stop_reason = "completed"
+    writes: list[tuple[int, bytes]] = []
+    smc_tracker = _WrittenRangeTracker() if stop_on_smc else None
+    smc_oep_entry: dict[str, Any] | None = None
+
+    def _on_code(emu: Uc, address: int, size: int, _user: Any) -> None:
+        nonlocal insn_count, stop_reason, smc_oep_entry
+        if smc_oep_entry is not None:
+            return
+        if smc_tracker is not None:
+            span = smc_tracker.find_containing(int(address), int(size))
+            if span is not None:
+                stop_reason = "smc_oep_reached"
+                smc_oep_entry = _dump_smc_region(emu, int(address), span)
+                emu.emu_stop()
+                return
+        insn_count += 1
+        if insn_count >= max_instructions:
+            stop_reason = "max_instructions_reached"
+            emu.emu_stop()
+
+    def _on_write(emu: Uc, _access: int, address: int, size: int, value: int, _user: Any) -> None:
+        # Ignore high-frequency stack frames unless specifically requested; capture heap/data writes.
+        if stack_base <= address < stack_base + STACK_SIZE:
+            return
+        if smc_tracker is not None:
+            smc_tracker.record(int(address), int(size))
+        if len(writes) < 256:
+            try:
+                raw_val = int(value).to_bytes(max(1, min(size, 8)), "little", signed=False)
+                writes.append((int(address), raw_val))
+            except OverflowError:
+                pass
+
+    uc.hook_add(UC_HOOK_CODE, _on_code)
+    uc.hook_add(UC_HOOK_MEM_WRITE, _on_write)
+
+    error_msg: str | None = None
+    ok = True
+    try:
+        uc.emu_start(start_address, stop_addr, count=max_instructions)
+    except UcError as exc:
+        ok = False
+        stop_reason = "uc_error"
+        error_msg = str(exc)
+
+    if stub_engine is not None:
+        if stub_engine.last_error is not None:
+            ok = False
+            stop_reason = "uc_error"
+            error_msg = stub_engine.last_error
+        elif stub_engine.stopped_by_stub is not None and ok:
+            stop_reason = f"stub_stop:{stub_engine.stopped_by_stub}"
+
+    reg_snap, ret_val = _snapshot_registers(uc, arch)
+    end_pc = reg_snap.get("rip") or reg_snap.get("pc") or reg_snap.get("eip") or start_address
+
+    # Merge contiguous writes into clean EmulationMemoryWrite summaries.
+    merged_writes = _coalesce_writes(writes)
+
+    # Read requested memory ranges plus any auto-allocated buffer arguments (e.g. buf:64).
+    mem_reads: dict[str, dict[str, Any]] = {}
+    for label, (m_addr, m_len) in (read_memory or {}).items():
+        try:
+            raw = bytes(uc.mem_read(m_addr, max(1, min(m_len, 4096))))
+            mem_reads[label] = {
+                "address": m_addr,
+                "size": len(raw),
+                "hex": raw.hex(),
+                "ascii": _printable_preview(raw),
+            }
+        except UcError as exc:
+            mem_reads[label] = {"address": m_addr, "error": str(exc)}
+
+    for label, ptr in allocated_ptrs.items():
+        if label not in mem_reads:
+            try:
+                raw = bytes(uc.mem_read(ptr, 128))
+                mem_reads[label] = {
+                    "address": ptr,
+                    "size": len(raw),
+                    "hex": raw.rstrip(b"\x00").hex(),
+                    "ascii": _printable_preview(raw),
+                }
+            except UcError:
+                pass
+
+    if stub_engine is not None:
+        if stub_engine.stdout:
+            stdout_bytes = bytes(stub_engine.stdout)
+            mem_reads["__stub_stdout__"] = {
+                "size": len(stdout_bytes),
+                "hex": stdout_bytes.hex(),
+                "ascii": stdout_bytes.decode("utf-8", errors="replace"),
+            }
+        if stub_engine.calls:
+            mem_reads["__stub_calls__"] = {
+                "count": len(stub_engine.calls),
+                "calls": stub_engine.calls[:128],
+            }
+
+    if smc_oep_entry is not None:
+        mem_reads["__smc_oep__"] = smc_oep_entry
+
+    return EmulationResult(
+        ok=ok,
+        arch=arch,
+        start_address=start_address,
+        end_address=end_pc,
+        instructions_executed=insn_count,
+        stop_reason=stop_reason,
+        return_value=ret_val,
+        registers=reg_snap,
+        memory_reads=mem_reads,
+        memory_writes=merged_writes,
+        error=error_msg,
+    )
+
+
+def emulate_bytes(
+    code: bytes,
+    *,
+    arch: str = "x86_64",
+    base_address: int = 0x100000,
+    args: list[Any] | None = None,
+    registers: dict[str, int] | None = None,
+    read_memory: dict[str, tuple[int, int]] | None = None,
+    max_instructions: int = 10000,
+    calling_convention: str | None = None,
+    enable_stubs: bool = True,
+    setup_peb: bool = True,
+    stub_registers: dict[str, str] | None = None,
+    stub_imports: dict[int, str] | None = None,
+    stop_on_smc: bool = False,
+) -> EmulationResult:
+    """Micro-emulate standalone raw machine code (shellcode or extracted function bytes)."""
+    arch_l = arch.lower()
+    cc = calling_convention or (
+        "cdecl" if arch_l in ("x86", "i386", "ia32") else "sysv"
+    )
+    uc, is_64 = _create_uc(arch)
+    mapped: list[tuple[int, int]] = []
+    _map_range_safe(uc, mapped, base_address, max(len(code), PAGE_SIZE))
+    uc.mem_write(base_address, code)
+
+    stack_base = STACK_BASE if is_64 else STACK_BASE_32
+    heap_base = HEAP_BASE if is_64 else HEAP_BASE_32
+    sentinel = SENTINEL_BASE if is_64 else SENTINEL_BASE_32
+    _map_range_safe(uc, mapped, stack_base, STACK_SIZE)
+    _map_range_safe(uc, mapped, heap_base, HEAP_SIZE)
+    _map_range_safe(uc, mapped, sentinel, PAGE_SIZE)
+
+    sp = stack_base + STACK_SIZE - 0x1000
+    heap_cursor, sp, allocated_ptrs = _prepare_args(uc, arch, cc, args or [], heap_base, sp)
+
+    stub_engine: StubEngine | None = None
+    if enable_stubs:
+        stub_engine = StubEngine(
+            uc,
+            arch=arch,
+            calling_convention=cc,
+            is_64=is_64,
+            heap_cursor=max(heap_cursor, heap_base + PAGE_SIZE),
+            heap_end=heap_base + HEAP_SIZE,
+            map_range=lambda start, size: _map_range_safe(uc, mapped, start, size),
+            image_base=base_address,
+        )
+        if setup_peb and _is_x86_family(arch):
+            stub_engine.setup_peb(
+                image_base=base_address,
+                stack_base=stack_base,
+                stack_top=stack_base + STACK_SIZE,
+            )
+        ptr_fmt = "<Q" if is_64 else "<I"
+        ptr_sz = 8 if is_64 else 4
+        for slot_addr, sym_name in (stub_imports or {}).items():
+            stub_target = stub_engine.allocate_dynamic_stub(sym_name)
+            if stub_target is not None:
+                _map_range_safe(uc, mapped, slot_addr, ptr_sz)
+                uc.mem_write(slot_addr, struct.pack(ptr_fmt, stub_target))
+    elif setup_peb and _is_x86_family(arch):
+        setup_windows_peb(
+            uc,
+            is_64=is_64,
+            map_range=lambda start, size: _map_range_safe(uc, mapped, start, size),
+            image_base=base_address,
+            stack_base=stack_base,
+            stack_top=stack_base + STACK_SIZE,
+        )
+
+    if arch_l in ("x86_64", "amd64", "x64"):
+        sp -= 8
+        uc.mem_write(sp, struct.pack("<Q", sentinel))
+        uc.reg_write(UC_X86_REG_RSP, sp)
+        uc.reg_write(UC_X86_REG_RBP, sp)
+    elif arch_l in ("x86", "i386", "ia32"):
+        sp -= 4
+        uc.mem_write(sp, struct.pack("<I", sentinel))
+        uc.reg_write(UC_X86_REG_ESP, sp)
+        uc.reg_write(UC_X86_REG_EBP, sp)
+    elif arch_l in ("arm64", "aarch64"):
+        uc.reg_write(UC_ARM64_REG_SP, sp)
+        uc.reg_write(UC_ARM64_REG_LR, sentinel)
+
+    reg_table = _reg_map_for_arch(arch)
+    if stub_engine is not None and stub_registers:
+        for rname, sym_name in stub_registers.items():
+            rid = reg_table.get(rname.lower())
+            if rid is None:
+                continue
+            reg_slot = stub_engine.allocate_dynamic_stub(sym_name)
+            if reg_slot is not None:
+                uc.reg_write(rid, reg_slot)
+
+    for rname, rval in (registers or {}).items():
+        rid = reg_table.get(rname.lower())
+        if rid is not None:
+            uc.reg_write(rid, int(rval))
+
+    count = 0
+    stop_reason = "completed"
+    writes: list[tuple[int, bytes]] = []
+    smc_tracker = _WrittenRangeTracker() if stop_on_smc else None
+    smc_oep_entry: dict[str, Any] | None = None
+
+    def _on_code(emu: Uc, address: int, size: int, _user: Any) -> None:
+        nonlocal count, stop_reason, smc_oep_entry
+        if smc_oep_entry is not None:
+            return
+        if smc_tracker is not None:
+            span = smc_tracker.find_containing(int(address), int(size))
+            if span is not None:
+                stop_reason = "smc_oep_reached"
+                smc_oep_entry = _dump_smc_region(emu, int(address), span)
+                emu.emu_stop()
+                return
+        count += 1
+        if count >= max_instructions:
+            stop_reason = "max_instructions_reached"
+            emu.emu_stop()
+
+    def _on_write(_emu: Uc, _access: int, address: int, size: int, value: int, _user: Any) -> None:
+        if stack_base <= address < stack_base + STACK_SIZE:
+            return
+        if smc_tracker is not None:
+            smc_tracker.record(int(address), int(size))
+        if len(writes) < 256:
+            try:
+                raw_val = int(value).to_bytes(max(1, min(size, 8)), "little", signed=False)
+                writes.append((int(address), raw_val))
+            except OverflowError:
+                pass
+
+    uc.hook_add(UC_HOOK_CODE, _on_code)
+    uc.hook_add(UC_HOOK_MEM_WRITE, _on_write)
+    error_msg: str | None = None
+    ok = True
+    try:
+        uc.emu_start(base_address, sentinel, count=max_instructions)
+    except UcError as exc:
+        ok = False
+        stop_reason = "uc_error"
+        error_msg = str(exc)
+
+    if stub_engine is not None:
+        if stub_engine.last_error is not None:
+            ok = False
+            stop_reason = "uc_error"
+            error_msg = stub_engine.last_error
+        elif stub_engine.stopped_by_stub is not None and ok:
+            stop_reason = f"stub_stop:{stub_engine.stopped_by_stub}"
+
+    regs, ret_val = _snapshot_registers(uc, arch)
+    end_pc = regs.get("rip") or regs.get("pc") or regs.get("eip") or base_address
+    merged_writes = _coalesce_writes(writes)
+
+    mem_reads: dict[str, dict[str, Any]] = {}
+    for label, (m_addr, m_len) in (read_memory or {}).items():
+        try:
+            raw = bytes(uc.mem_read(m_addr, max(1, min(m_len, 4096))))
+            mem_reads[label] = {
+                "address": m_addr,
+                "size": len(raw),
+                "hex": raw.hex(),
+                "ascii": _printable_preview(raw),
+            }
+        except UcError as exc:
+            mem_reads[label] = {"address": m_addr, "error": str(exc)}
+
+    for label, ptr in allocated_ptrs.items():
+        if label not in mem_reads:
+            try:
+                raw = bytes(uc.mem_read(ptr, 128))
+                mem_reads[label] = {
+                    "address": ptr,
+                    "size": len(raw),
+                    "hex": raw.rstrip(b"\x00").hex(),
+                    "ascii": _printable_preview(raw),
+                }
+            except UcError:
+                pass
+
+    if stub_engine is not None:
+        if stub_engine.stdout:
+            stdout_bytes = bytes(stub_engine.stdout)
+            mem_reads["__stub_stdout__"] = {
+                "size": len(stdout_bytes),
+                "hex": stdout_bytes.hex(),
+                "ascii": stdout_bytes.decode("utf-8", errors="replace"),
+            }
+        if stub_engine.calls:
+            mem_reads["__stub_calls__"] = {
+                "count": len(stub_engine.calls),
+                "calls": stub_engine.calls[:128],
+            }
+
+    if smc_oep_entry is not None:
+        mem_reads["__smc_oep__"] = smc_oep_entry
+
+    return EmulationResult(
+        ok=ok,
+        arch=arch,
+        start_address=base_address,
+        end_address=end_pc,
+        instructions_executed=count,
+        stop_reason=stop_reason,
+        return_value=ret_val,
+        registers=regs,
+        memory_reads=mem_reads,
+        memory_writes=merged_writes,
+        error=error_msg,
+    )
+
+
+def _coalesce_writes(writes: list[tuple[int, bytes]]) -> list[EmulationMemoryWrite]:
+    if not writes:
+        return []
+    merged: list[tuple[int, bytearray]] = []
+    for addr, payload in writes:
+        if merged and merged[-1][0] + len(merged[-1][1]) == addr:
+            merged[-1][1].extend(payload)
+        else:
+            merged.append((addr, bytearray(payload)))
+    out: list[EmulationMemoryWrite] = []
+    for addr, buf in merged[:32]:
+        raw = bytes(buf)
+        out.append(
+            EmulationMemoryWrite(
+                address=addr,
+                size=len(raw),
+                hex_preview=raw[:64].hex(),
+                ascii_preview=_printable_preview(raw[:128]),
+            )
+        )
+    return out

@@ -1,0 +1,280 @@
+"""Entropy, suspicious import categorization, and packer/compiler heuristics."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Literal
+
+from rikune.core.models import (
+    BinaryMetadata,
+    HeuristicFinding,
+    SampleRecord,
+    StaticTriageReport,
+)
+from rikune.static.crypto_scan import CryptoConstantHit, scan_crypto_bytes
+from rikune.static.lang_symbols import extract_language_metadata
+from rikune.static.strings import extract_strings
+
+IMPORT_CATEGORIES: dict[str, tuple[str, ...]] = {
+    "process_injection": (
+        "virtualalloc",
+        "virtualallocex",
+        "writeprocessmemory",
+        "createremotethread",
+        "ntunmapviewofsection",
+        "queueuserapc",
+        "setthreadcontext",
+        "resumethread",
+        "ptrace",
+        "process_vm_writev",
+    ),
+    "dynamic_loading": (
+        "loadlibrary",
+        "getprocaddress",
+        "ldrloaddll",
+        "dlopen",
+        "dlsym",
+    ),
+    "network": (
+        "wsastartup",
+        "connect",
+        "send",
+        "recv",
+        "internetopen",
+        "internetconnect",
+        "httpopenrequest",
+        "winhttp",
+        "urldownloadtofile",
+        "getaddrinfo",
+        "socket",
+        "curl_easy",
+    ),
+    "crypto": (
+        "cryptencrypt",
+        "cryptdecrypt",
+        "bcrypt",
+        "evp_cipher",
+        "aes_",
+        "sha256",
+        "cc_crypt",
+        "cccrypt",
+    ),
+    "anti_debug": (
+        "isdebuggerpresent",
+        "checkremotedebuggerpresent",
+        "ntqueryinformationprocess",
+        "outputdebugstring",
+        "gettickcount",
+        "queryperformancecounter",
+    ),
+    "execution": (
+        "createprocess",
+        "shellexecute",
+        "winexec",
+        "system",
+        "execve",
+        "popen",
+        "posix_spawn",
+    ),
+    "persistence": (
+        "regsetvalue",
+        "regcreatekey",
+        "createservice",
+        "startservice",
+    ),
+}
+
+
+def shannon_entropy(data: bytes) -> float:
+    if not data:
+        return 0.0
+    counts = [0] * 256
+    for b in data:
+        counts[b] += 1
+    total = len(data)
+    ent = 0.0
+    for c in counts:
+        if c:
+            p = c / total
+            ent -= p * math.log2(p)
+    return round(ent, 4)
+
+
+def classify_imports(metadata: BinaryMetadata) -> dict[str, list[str]]:
+    grouped: dict[str, list[str]] = {}
+    for imp in metadata.imports:
+        lower = imp.name.lower().lstrip("_")
+        for category, patterns in IMPORT_CATEGORIES.items():
+            if any(pat in lower for pat in patterns):
+                imp.category = category
+                bucket = grouped.setdefault(category, [])
+                if imp.name not in bucket:
+                    bucket.append(imp.name)
+                break
+    return grouped
+
+
+def build_static_triage(
+    sample: SampleRecord,
+    path: Path,
+    metadata: BinaryMetadata,
+) -> StaticTriageReport:
+    raw = path.read_bytes()
+    overall_entropy = shannon_entropy(raw)
+    suspicious_imports = classify_imports(metadata)
+    findings: list[HeuristicFinding] = []
+
+    if overall_entropy >= 7.2:
+        findings.append(
+            HeuristicFinding(
+                kind="high_overall_entropy",
+                severity="medium",
+                summary=f"Whole-file entropy is {overall_entropy:.2f}, suggesting packing, compression, or embedded encrypted payload.",
+                evidence={"entropy": overall_entropy},
+            )
+        )
+
+    high_ent_sections = [s for s in metadata.sections if s.entropy >= 7.2 and s.raw_size >= 512]
+    if high_ent_sections:
+        findings.append(
+            HeuristicFinding(
+                kind="packed_or_encrypted_section",
+                severity="medium",
+                summary=f"{len(high_ent_sections)} section(s) exhibit entropy >= 7.2.",
+                evidence={
+                    "sections": [
+                        {"name": s.name, "entropy": s.entropy, "size": s.raw_size}
+                        for s in high_ent_sections
+                    ]
+                },
+            )
+        )
+
+    rwx_sections = [s for s in metadata.sections if "w" in s.permissions and "x" in s.permissions]
+    if rwx_sections:
+        findings.append(
+            HeuristicFinding(
+                kind="rwx_section",
+                severity="high",
+                summary=f"{len(rwx_sections)} section(s) are both writable and executable (RWX).",
+                evidence={"sections": [s.name for s in rwx_sections]},
+            )
+        )
+
+    if metadata.file_format == "pe" and len(metadata.imports) <= 8 and overall_entropy >= 6.8:
+        findings.append(
+            HeuristicFinding(
+                kind="sparse_import_table",
+                severity="medium",
+                summary="PE has very few static imports combined with elevated entropy — strong packer/loader indicator.",
+                evidence={"import_count": len(metadata.imports), "entropy": overall_entropy},
+            )
+        )
+
+    if "upx" in metadata.compiler_hints:
+        findings.append(
+            HeuristicFinding(
+                kind="packer_upx",
+                severity="medium",
+                summary="UPX packer markers detected.",
+                evidence={"hints": metadata.compiler_hints},
+            )
+        )
+
+    if suspicious_imports:
+        for cat, names in suspicious_imports.items():
+            sev: Literal["info", "low", "medium", "high"] = (
+                "high" if cat in ("process_injection", "anti_debug") else "low"
+            )
+            findings.append(
+                HeuristicFinding(
+                    kind=f"imports_{cat}",
+                    severity=sev,
+                    summary=f"Detected {len(names)} {cat.replace('_', ' ')} API import(s).",
+                    evidence={"apis": names[:12]},
+                )
+            )
+
+    if metadata.is_stripped:
+        findings.append(
+            HeuristicFinding(
+                kind="stripped_symbols",
+                severity="info",
+                summary="Debug/symbol table appears stripped; rely on decompilation and call-graph slicing.",
+            )
+        )
+
+    crypto_hits = scan_crypto_bytes(raw, metadata=metadata, max_hits=64)
+    metadata.extra["crypto_constants"] = [h.model_dump() for h in crypto_hits]
+    if crypto_hits:
+        grouped_crypto: dict[str, list[CryptoConstantHit]] = {}
+        for hit in crypto_hits:
+            grouped_crypto.setdefault(hit.algorithm, []).append(hit)
+        for algorithm, algo_hits in grouped_crypto.items():
+            category = algo_hits[0].category
+            crypto_sev: Literal["info", "low", "medium", "high"] = (
+                "medium" if category == "symmetric_cipher" else "info"
+            )
+            signatures = list(dict.fromkeys(h.signature for h in algo_hits))
+            sections = list(dict.fromkeys(h.section for h in algo_hits if h.section))
+            offsets = [hex(h.file_offset) for h in algo_hits[:8]]
+            vaddrs = [hex(h.virtual_address) for h in algo_hits[:8] if h.virtual_address is not None]
+            findings.append(
+                HeuristicFinding(
+                    kind="crypto_constant",
+                    severity=crypto_sev,
+                    summary=(
+                        f"Detected {len(algo_hits)} {algorithm} ({category.replace('_', ' ')}) "
+                        f"constant signature(s): {', '.join(signatures[:4])}."
+                    ),
+                    evidence={
+                        "algorithm": algorithm,
+                        "category": category,
+                        "count": len(algo_hits),
+                        "signatures": signatures[:8],
+                        "sections": sections[:8],
+                        "file_offsets": offsets,
+                        "virtual_addresses": vaddrs,
+                    },
+                )
+            )
+
+    lang_meta = extract_language_metadata(path, metadata=metadata)
+    if lang_meta.language != "unknown" or lang_meta.recovered_symbols:
+        metadata.extra["language_metadata"] = {
+            "language": lang_meta.language,
+            "go_version": lang_meta.go_version,
+            "packages": lang_meta.packages[:32],
+            "recovered_symbol_count": len(lang_meta.recovered_symbols),
+        }
+        findings.append(
+            HeuristicFinding(
+                kind="language_symbols",
+                severity="info",
+                summary=(
+                    f"Detected {lang_meta.language} binary"
+                    + (f" ({lang_meta.go_version})" if lang_meta.go_version else "")
+                    + f" with {len(lang_meta.recovered_symbols)} recovered symbol(s) and "
+                    + f"{len(lang_meta.packages)} package(s)."
+                ),
+                evidence={
+                    "language": lang_meta.language,
+                    "go_version": lang_meta.go_version,
+                    "packages": lang_meta.packages[:12],
+                    "recovered_symbol_count": len(lang_meta.recovered_symbols),
+                },
+            )
+        )
+
+    hits = extract_strings(path, metadata=metadata, min_length=5, limit=30)
+    top_strings = [h.value for h in hits]
+
+    return StaticTriageReport(
+        sample=sample,
+        metadata=metadata,
+        overall_entropy=overall_entropy,
+        suspicious_imports=suspicious_imports,
+        findings=findings,
+        top_strings=top_strings,
+    )

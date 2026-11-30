@@ -1,0 +1,760 @@
+"""Unified RikuneEngine facade composing all decoupled v2 subsystems."""
+
+from __future__ import annotations
+
+import uuid
+from pathlib import Path
+from typing import Any
+
+from rikune.backends.base import BackendRegistry
+from rikune.backends.bridge import ExternalBridgeBackend
+from rikune.backends.ghidra import GhidraBackend
+from rikune.backends.rizin import RizinBackend, parse_address
+from rikune.config import RikuneConfig
+from rikune.core.guard import ResponseGuard
+from rikune.core.jobs import JobRunner
+from rikune.core.models import (
+    AnnotationRecord,
+    BinaryDiffResult,
+    BinaryMetadata,
+    CallGraphSlice,
+    CfgResult,
+    DecompileResult,
+    DisasmInstruction,
+    EmulationResult,
+    FunctionInfo,
+    JobRecord,
+    SampleLineageNode,
+    SampleRecord,
+    StaticTriageReport,
+    StringHit,
+    SymbolicSolveResult,
+    XrefEntry,
+    YaraMatchHit,
+)
+from rikune.core.store import SQLiteStore
+from rikune.core.workspace import SampleWorkspace
+from rikune.graph.export import ExportFormat
+from rikune.graph.export import export_annotations as build_annotation_export
+from rikune.graph.overlay import apply_overlay_to_decompile, apply_overlay_to_functions
+from rikune.graph.slicer import rank_functions, slice_call_graph
+from rikune.static.disasm import disassemble_sample
+from rikune.static.formats import parse_binary_metadata
+from rikune.static.heuristics import build_static_triage
+from rikune.static.lang_symbols import (
+    LanguageMetadata,
+    enrich_functions_with_lang_symbols,
+    extract_language_metadata,
+)
+from rikune.static.strings import extract_strings
+from rikune.static.unpacker import (
+    UnpackResult,
+    extract_emulation_payload,
+    is_upx_available,
+    unpack_sample,
+)
+from rikune.static.yara_scanner import scan_yara
+from rikune.verify.api_hash import ApiHashReport, resolve_sample_api_hashes
+from rikune.verify.batch_decrypt import BatchDecryptResult, batch_decrypt_callsites
+from rikune.verify.symbolic import (
+    cross_verify_solution,
+    is_symbolic_available,
+    solve_constraints,
+    solve_path,
+)
+from rikune.verify.unicorn_emu import emulate_function
+
+
+class RikuneEngine:
+    """High-level entry point shared by the Python API, CLI, and MCP server."""
+
+    def __init__(self, config: RikuneConfig | None = None) -> None:
+        self.config = config or RikuneConfig()
+        self.config.ensure_dirs()
+        self.store = SQLiteStore(self.config.db_path)
+        self.workspace = SampleWorkspace(self.config, self.store)
+        self.guard = ResponseGuard(self.config, self.store)
+        self.jobs = JobRunner(self.store, self.guard, max_workers=self.config.max_workers)
+
+        self.backends = BackendRegistry()
+        self.backends.register(RizinBackend(self.config, store=self.store))
+        self.backends.register(GhidraBackend(self.config, store=self.store))
+        self._bridge_backend = ExternalBridgeBackend(
+            self.config.bridge_url,
+            api_key=self.config.bridge_api_key,
+            store=self.store,
+        )
+        self.backends.register(self._bridge_backend)
+
+        self._metadata_cache: dict[str, BinaryMetadata] = {}
+        self._lang_cache: dict[str, LanguageMetadata] = {}
+
+    def close(self) -> None:
+        self.jobs.shutdown(wait=False)
+        self.store.close()
+
+    # ------------------------------------------------------------------
+    # Capabilities & Health
+    # ------------------------------------------------------------------
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "home": str(self.config.home),
+            "backends": self.backends.status(),
+            "verification": {
+                "unicorn": True,
+                "unicorn_stubs": True,
+                "peb_emulation": True,
+                "api_hash_resolver": True,
+                **is_symbolic_available(),
+            },
+            "security": {
+                "prompt_injection_guard": True,
+            },
+            "unpackers": {
+                "upx": is_upx_available(),
+            },
+            "rules_dir": str(self.config.rules_dir) if self.config.rules_dir else None,
+            "sample_count": len(self.store.list_samples(limit=1000)),
+        }
+
+    # ------------------------------------------------------------------
+    # Samples & Lineage
+    # ------------------------------------------------------------------
+
+    def open_sample(self, path: str | Path) -> SampleRecord:
+        sample = self.workspace.open_file(path)
+        meta = self.get_metadata(sample.sha256)
+        updated = sample.model_copy(
+            update={
+                "file_format": meta.file_format,
+                "arch": meta.arch,
+                "bits": meta.bits,
+                "endianness": meta.endianness,
+            }
+        )
+        return self.store.upsert_sample(updated)
+
+    def derive_sample(
+        self,
+        parent_sample: str,
+        *,
+        data: bytes,
+        filename: str,
+        derivation_note: str,
+    ) -> SampleRecord:
+        parent = self.workspace.resolve(parent_sample)
+        child = self.workspace.derive_bytes(
+            data,
+            filename=filename,
+            parent_sha256=parent.sha256,
+            derivation_note=derivation_note,
+        )
+        meta = self.get_metadata(child.sha256)
+        updated = child.model_copy(
+            update={
+                "file_format": meta.file_format,
+                "arch": meta.arch,
+                "bits": meta.bits,
+                "endianness": meta.endianness,
+            }
+        )
+        return self.store.upsert_sample(updated)
+
+    def list_samples(self, limit: int = 50) -> list[SampleRecord]:
+        return self.store.list_samples(limit=limit)
+
+    def delete_sample(self, sample_id: str) -> bool:
+        sample = self.store.get_sample(sample_id)
+        if sample:
+            self._metadata_cache.pop(sample.sha256, None)
+            self._lang_cache.pop(sample.sha256, None)
+        return self.workspace.delete(sample_id)
+
+    def sample_lineage(self, sample_id: str) -> SampleLineageNode:
+        return self.workspace.lineage(sample_id)
+
+    # ------------------------------------------------------------------
+    # Static Analysis
+    # ------------------------------------------------------------------
+
+    def get_metadata(self, sample_id_or_path: str) -> BinaryMetadata:
+        sample = self.workspace.resolve(sample_id_or_path)
+        cached = self._metadata_cache.get(sample.sha256)
+        if cached is not None:
+            return cached
+        meta = parse_binary_metadata(self.workspace.sample_path(sample))
+        self._metadata_cache[sample.sha256] = meta
+        return meta
+
+    def static_triage(self, sample_id_or_path: str) -> StaticTriageReport:
+        sample = self.workspace.resolve(sample_id_or_path)
+        path = self.workspace.sample_path(sample)
+        meta = self.get_metadata(sample.sha256)
+        sample = self.store.upsert_sample(
+            sample.model_copy(
+                update={
+                    "file_format": meta.file_format,
+                    "arch": meta.arch,
+                    "bits": meta.bits,
+                    "endianness": meta.endianness,
+                }
+            )
+        )
+        return build_static_triage(sample, path, meta)
+
+    def search_strings(
+        self,
+        sample_id_or_path: str,
+        *,
+        min_length: int = 4,
+        query: str | None = None,
+        regex: bool = False,
+        offset: int = 0,
+        limit: int = 100,
+    ) -> list[StringHit]:
+        sample = self.workspace.resolve(sample_id_or_path)
+        meta = self.get_metadata(sample.sha256)
+        return extract_strings(
+            self.workspace.sample_path(sample),
+            metadata=meta,
+            min_length=min_length,
+            query=query,
+            regex=regex,
+            offset=offset,
+            limit=limit,
+        )
+
+    def scan_yara(
+        self,
+        sample_id_or_path: str,
+        *,
+        rule_source: str | None = None,
+        rules_path: str | Path | None = None,
+    ) -> list[YaraMatchHit]:
+        sample = self.workspace.resolve(sample_id_or_path)
+        resolved_rules = Path(rules_path).expanduser().resolve() if rules_path else self.config.rules_dir
+        return scan_yara(
+            self.workspace.sample_path(sample),
+            rule_source=rule_source,
+            rules_path=resolved_rules,
+        )
+
+    def disassemble(
+        self,
+        sample_id_or_path: str,
+        *,
+        address: int | None = None,
+        file_offset: int | None = None,
+        byte_length: int = 256,
+        max_instructions: int = 64,
+        arch_override: str | None = None,
+    ) -> list[DisasmInstruction]:
+        sample = self.workspace.resolve(sample_id_or_path)
+        meta = self.get_metadata(sample.sha256)
+        return disassemble_sample(
+            self.workspace.sample_path(sample),
+            meta,
+            address=address,
+            file_offset=file_offset,
+            byte_length=byte_length,
+            max_instructions=max_instructions,
+            arch_override=arch_override,
+        )
+
+    # ------------------------------------------------------------------
+    # Decompilation, Xrefs, CFG, Diff & Call-Graph Slicing
+    # ------------------------------------------------------------------
+
+    def list_functions(
+        self,
+        sample_id_or_path: str,
+        *,
+        backend: str = "auto",
+        query: str | None = None,
+        include_imports: bool = False,
+        rank: bool = True,
+        offset: int = 0,
+        limit: int = 100,
+    ) -> list[FunctionInfo]:
+        sample = self.workspace.resolve(sample_id_or_path)
+        path = self.workspace.sample_path(sample)
+        be = self.backends.get(backend)
+        fns = be.list_functions(path, sample.sha256)
+        anns = self.store.list_annotations(sample.sha256)
+        fns = apply_overlay_to_functions(fns, anns)
+        lang_meta = self._lang_cache.get(sample.sha256)
+        if lang_meta is None:
+            meta = self.get_metadata(sample.sha256)
+            lang_meta = extract_language_metadata(
+                path,
+                metadata=meta,
+                symbol_names=[(f.address, f.name) for f in fns],
+            )
+            self._lang_cache[sample.sha256] = lang_meta
+        fns = enrich_functions_with_lang_symbols(fns, lang_meta)
+        if not include_imports:
+            fns = [f for f in fns if not f.is_import]
+        if query:
+            q = query.lower()
+            fns = [
+                f
+                for f in fns
+                if q in f.name.lower()
+                or (f.display_name and q in f.display_name.lower())
+                or q in hex(f.address)
+            ]
+        if rank:
+            fns = rank_functions(fns, anns)
+        start = max(0, offset)
+        return fns[start : start + max(1, limit)]
+
+    def decompile(
+        self,
+        sample_id_or_path: str,
+        target: str,
+        *,
+        backend: str = "auto",
+        include_disasm: bool = False,
+    ) -> DecompileResult:
+        sample = self.workspace.resolve(sample_id_or_path)
+        be = self.backends.get(backend)
+        path = self.workspace.sample_path(sample)
+        res = be.decompile(path, sample.sha256, target, include_disasm=include_disasm)
+        anns = self.store.list_annotations(sample.sha256)
+        known = be.list_functions(path, sample.sha256)
+        return apply_overlay_to_decompile(res, anns, known_functions=known)
+
+    def xrefs(
+        self,
+        sample_id_or_path: str,
+        target: str,
+        *,
+        backend: str = "auto",
+    ) -> dict[str, list[XrefEntry]]:
+        sample = self.workspace.resolve(sample_id_or_path)
+        be = self.backends.get(backend)
+        return be.xrefs(self.workspace.sample_path(sample), sample.sha256, target)
+
+    def cfg(
+        self,
+        sample_id_or_path: str,
+        target: str,
+        *,
+        backend: str = "auto",
+    ) -> CfgResult:
+        sample = self.workspace.resolve(sample_id_or_path)
+        be = self.backends.get(backend)
+        return be.cfg(self.workspace.sample_path(sample), sample.sha256, target)
+
+    def diff_binaries(
+        self,
+        sample_a: str,
+        sample_b: str,
+        *,
+        backend: str = "auto",
+    ) -> BinaryDiffResult:
+        sa = self.workspace.resolve(sample_a)
+        sb = self.workspace.resolve(sample_b)
+        be = self.backends.get(backend)
+        return be.diff(
+            self.workspace.sample_path(sa),
+            sa.sha256,
+            self.workspace.sample_path(sb),
+            sb.sha256,
+        )
+
+    def slice_graph(
+        self,
+        sample_id_or_path: str,
+        *,
+        backend: str = "auto",
+        seed_targets: list[str] | None = None,
+        string_anchors: list[str] | None = None,
+        api_anchors: list[str] | None = None,
+        crypto_anchors: bool = False,
+        max_functions: int = 12,
+        max_depth: int = 3,
+        include_decompile: bool = True,
+        char_budget: int = 16000,
+    ) -> CallGraphSlice:
+        sample = self.workspace.resolve(sample_id_or_path)
+        be = self.backends.get(backend)
+        anns = self.store.list_annotations(sample.sha256)
+        return slice_call_graph(
+            be,
+            self.workspace.sample_path(sample),
+            sample.sha256,
+            annotations=anns,
+            seed_targets=seed_targets,
+            string_anchors=string_anchors,
+            api_anchors=api_anchors,
+            crypto_anchors=crypto_anchors,
+            max_functions=max_functions,
+            max_depth=max_depth,
+            include_decompile=include_decompile,
+            char_budget=char_budget,
+        )
+
+    def push_annotations_to_bridge(self, sample_id_or_path: str) -> dict[str, Any]:
+        sample = self.workspace.resolve(sample_id_or_path)
+        anns = self.store.list_annotations(sample.sha256)
+        return self._bridge_backend.push_annotations(anns)
+
+    def resolve_api_hashes(
+        self,
+        sample_id_or_path: str,
+        *,
+        hashes: list[int] | None = None,
+        scan_function: str | None = None,
+        scan_function_size: int = 1024,
+        hash_function: str | None = None,
+        algorithms: list[str] | None = None,
+        extra_names: list[str] | None = None,
+        seed: int | None = None,
+        persist_annotations: bool = True,
+    ) -> ApiHashReport:
+        sample = self.workspace.resolve(sample_id_or_path)
+        path = self.workspace.sample_path(sample)
+        meta = self.get_metadata(sample.sha256)
+
+        def _resolve_opt_fn(target: str | None) -> tuple[int | None, int | None]:
+            if target is None:
+                return None, None
+            addr = parse_address(target)
+            if addr is not None:
+                return addr, None
+            be = self.backends.get("auto")
+            fns = be.list_functions(path, sample.sha256)
+            needle = target.strip().lower()
+            match = next(
+                (
+                    f
+                    for f in fns
+                    if f.name.lower() == needle
+                    or f.name.lower().endswith(f"_{needle}")
+                    or needle in f.name.lower()
+                ),
+                None,
+            )
+            if match is None:
+                raise KeyError(f"Cannot resolve target '{target}' to an address.")
+            return match.address, match.size or None
+
+        scan_addr, detected_size = _resolve_opt_fn(scan_function)
+        hash_addr, _ = _resolve_opt_fn(hash_function)
+        return resolve_sample_api_hashes(
+            path,
+            sample.sha256,
+            meta,
+            hashes=hashes,
+            scan_function_address=scan_addr,
+            scan_function_size=detected_size or scan_function_size,
+            hash_function_address=hash_addr,
+            algorithms=algorithms,
+            extra_names=extra_names,
+            seed=seed,
+            store=self.store if persist_annotations else None,
+            persist_annotations=persist_annotations,
+        )
+
+    def export_annotations(
+        self,
+        sample_id_or_path: str,
+        fmt: ExportFormat = "markdown",
+        *,
+        include_triage: bool = True,
+        include_lineage: bool = True,
+    ) -> str:
+        sample = self.workspace.resolve(sample_id_or_path)
+        anns = self.store.list_annotations(sample.sha256)
+        lineage = self.sample_lineage(sample.sha256) if include_lineage else None
+        triage = self.static_triage(sample.sha256) if (include_triage and fmt == "markdown") else None
+        return build_annotation_export(fmt, sample, anns, lineage=lineage, triage=triage)
+
+    def unpack(self, sample_id_or_path: str, *, upx_bin: str | None = None) -> UnpackResult:
+        sample = self.workspace.resolve(sample_id_or_path)
+        meta = self.get_metadata(sample.sha256)
+        return unpack_sample(self.workspace, sample, metadata=meta, upx_bin=upx_bin)
+
+    # ------------------------------------------------------------------
+    # Live Symbol Overlay (Annotations)
+    # ------------------------------------------------------------------
+
+    def annotate(
+        self,
+        sample_id_or_path: str,
+        *,
+        address: int,
+        kind: str,
+        value: str,
+        verified: bool = False,
+        source: str = "analyst",
+    ) -> AnnotationRecord:
+        sample = self.workspace.resolve(sample_id_or_path)
+        record = AnnotationRecord(
+            id=f"ann_{uuid.uuid4().hex[:10]}",
+            sample_sha256=sample.sha256,
+            address=address,
+            kind=kind,  # type: ignore[arg-type]
+            value=value,
+            verified=verified,
+            source=source,
+        )
+        return self.store.add_annotation(record)
+
+    def list_annotations(
+        self,
+        sample_id_or_path: str,
+        *,
+        address: int | None = None,
+        kind: str | None = None,
+    ) -> list[AnnotationRecord]:
+        sample = self.workspace.resolve(sample_id_or_path)
+        return self.store.list_annotations(sample.sha256, address=address, kind=kind)
+
+    # ------------------------------------------------------------------
+    # Verification: Unicorn Micro-Emulation & angr/Z3 Symbolic Solving
+    # ------------------------------------------------------------------
+
+    def emulate(
+        self,
+        sample_id_or_path: str,
+        target: str,
+        *,
+        end_address: int | None = None,
+        args: list[Any] | None = None,
+        registers: dict[str, int] | None = None,
+        read_memory: dict[str, tuple[int, int]] | None = None,
+        max_instructions: int = 10000,
+        calling_convention: str | None = None,
+        enable_stubs: bool = True,
+        stop_on_smc: bool = False,
+        record_decoded_as_annotation: bool = False,
+        derive_filename: str | None = None,
+        derive_memory_label: str | None = None,
+        derive_write_index: int | None = None,
+    ) -> EmulationResult:
+        sample = self.workspace.resolve(sample_id_or_path)
+        path = self.workspace.sample_path(sample)
+        meta = self.get_metadata(sample.sha256)
+
+        start_addr = parse_address(target)
+        if start_addr is None:
+            # Resolve function name through an available backend.
+            be = self.backends.get("auto")
+            fns = be.list_functions(path, sample.sha256)
+            needle = target.strip().lower()
+            match = next(
+                (
+                    f
+                    for f in fns
+                    if f.name.lower() == needle
+                    or f.name.lower().endswith(f"_{needle}")
+                    or f.name.lower().endswith(f".{needle}")
+                    or needle in f.name.lower()
+                ),
+                None,
+            )
+            if match is None:
+                raise KeyError(f"Cannot resolve target '{target}' to an address.")
+            start_addr = match.address
+
+        result = emulate_function(
+            path,
+            meta,
+            start_address=start_addr,
+            end_address=end_address,
+            args=args,
+            registers=registers,
+            read_memory=read_memory,
+            max_instructions=max_instructions,
+            calling_convention=calling_convention,
+            enable_stubs=enable_stubs,
+            stop_on_smc=stop_on_smc,
+        )
+
+        if record_decoded_as_annotation and result.ok:
+            decoded_parts = [
+                f"{label}={info['ascii']!r}"
+                for label, info in result.memory_reads.items()
+                if isinstance(info, dict) and info.get("ascii")
+            ]
+            for wr in result.memory_writes:
+                if wr.ascii_preview:
+                    decoded_parts.append(f"0x{wr.address:x}={wr.ascii_preview!r}")
+            summary = (
+                f"ret=0x{result.return_value:x}" if result.return_value is not None else "ret=none"
+            )
+            if decoded_parts:
+                summary += " | " + ", ".join(decoded_parts[:4])
+            self.annotate(
+                sample.sha256,
+                address=start_addr,
+                kind="decoded_value",
+                value=summary,
+                verified=True,
+                source="unicorn",
+            )
+
+        if derive_filename and result.ok:
+            effective_label = derive_memory_label
+            if effective_label is None and stop_on_smc and "__smc_oep__" in result.memory_reads:
+                effective_label = "__smc_oep__"
+            payload, note = extract_emulation_payload(
+                result,
+                memory_label=effective_label,
+                write_index=derive_write_index,
+            )
+            child = self.derive_sample(
+                sample.sha256,
+                data=payload,
+                filename=derive_filename,
+                derivation_note=note,
+            )
+            result.memory_reads["__derived_sample__"] = {
+                "sha256": child.sha256,
+                "filename": child.filename,
+                "size": child.size,
+                "file_format": child.file_format,
+                "derivation_note": note,
+            }
+
+        return result
+
+    def batch_decrypt(
+        self,
+        sample_id_or_path: str,
+        target: str,
+        *,
+        backend: str = "auto",
+        persist_annotations: bool = True,
+        max_call_sites: int = 128,
+        max_instructions: int = 10000,
+    ) -> BatchDecryptResult:
+        sample = self.workspace.resolve(sample_id_or_path)
+        path = self.workspace.sample_path(sample)
+        meta = self.get_metadata(sample.sha256)
+        be = self.backends.get(backend)
+        return batch_decrypt_callsites(
+            path,
+            sample.sha256,
+            meta,
+            be,
+            target,
+            store=self.store if persist_annotations else None,
+            persist_annotations=persist_annotations,
+            max_call_sites=max_call_sites,
+            max_instructions=max_instructions,
+        )
+
+    def cross_verify(
+        self,
+        sample_id_or_path: str,
+        *,
+        target: str,
+        candidate: bytes | str,
+        expected_return: int | None = 1,
+        arg_index: int = 0,
+    ) -> tuple[bool, EmulationResult]:
+        sample = self.workspace.resolve(sample_id_or_path)
+        path = self.workspace.sample_path(sample)
+        meta = self.get_metadata(sample.sha256)
+        addr = parse_address(target)
+        if addr is None:
+            be = self.backends.get("auto")
+            fns = be.list_functions(path, sample.sha256)
+            needle = target.strip().lower()
+            match = next(
+                (f for f in fns if f.name.lower() == needle or needle in f.name.lower()),
+                None,
+            )
+            if match is None:
+                raise KeyError(f"Cannot resolve target '{target}' to an address.")
+            addr = match.address
+        return cross_verify_solution(
+            path,
+            meta,
+            target_address=addr,
+            candidate=candidate,
+            expected_return=expected_return,
+            arg_index=arg_index,
+        )
+
+    def solve_symbolic(
+        self,
+        sample_id_or_path: str,
+        *,
+        start_address: int,
+        find_addresses: list[int],
+        avoid_addresses: list[int] | None = None,
+        symbolic_arg_len: int = 32,
+        printable_only: bool = True,
+        max_steps: int = 2000,
+        verify_with_unicorn: bool = True,
+        expected_return: int | None = None,
+    ) -> SymbolicSolveResult:
+        sample = self.workspace.resolve(sample_id_or_path)
+        meta = self.get_metadata(sample.sha256)
+        return solve_path(
+            self.workspace.sample_path(sample),
+            start_address=start_address,
+            find_addresses=find_addresses,
+            avoid_addresses=avoid_addresses,
+            symbolic_arg_len=symbolic_arg_len,
+            printable_only=printable_only,
+            max_steps=max_steps,
+            verify_with_unicorn=verify_with_unicorn,
+            metadata=meta,
+            expected_return=expected_return,
+        )
+
+    def solve_z3(
+        self,
+        *,
+        variables: list[str],
+        smt2_assertions: list[str],
+        bitwidth: int = 8,
+    ) -> SymbolicSolveResult:
+        return solve_constraints(
+            variables=variables,
+            bitwidth=bitwidth,
+            smt2_assertions=smt2_assertions,
+        )
+
+    # ------------------------------------------------------------------
+    # Async Jobs & Artifacts
+    # ------------------------------------------------------------------
+
+    def submit_backend_index_job(self, sample_id_or_path: str, *, backend: str = "ghidra") -> JobRecord:
+        sample = self.workspace.resolve(sample_id_or_path)
+        be = self.backends.get(backend)
+        path = self.workspace.sample_path(sample)
+
+        def _work() -> dict[str, Any]:
+            fns = be.list_functions(path, sample.sha256)
+            return {
+                "backend": be.name,
+                "sample_sha256": sample.sha256,
+                "function_count": len(fns),
+                "functions": [f.model_dump() for f in fns],
+            }
+
+        return self.jobs.submit(
+            sample_sha256=sample.sha256,
+            kind=f"index_{be.name}",
+            fn=_work,
+            summary_builder=lambda r: {
+                "backend": r["backend"],
+                "function_count": r["function_count"],
+            },
+        )
+
+    def get_job(self, job_id: str) -> JobRecord:
+        job = self.store.get_job(job_id)
+        if job is None:
+            raise KeyError(f"Job not found: {job_id}")
+        return job
+
+    def read_artifact(self, artifact_id: str, *, offset: int = 0, limit: int = 12000) -> dict[str, Any]:
+        return self.guard.read_artifact(artifact_id, offset=offset, limit=limit)

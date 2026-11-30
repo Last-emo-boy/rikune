@@ -1,0 +1,605 @@
+"""Thin MCP server exposing Rikune v2's orthogonal verified-RE toolset."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from mcp.server.mcpserver import MCPServer
+from mcp.types import ToolAnnotations
+
+from rikune import __version__
+from rikune.backends.rizin import parse_address
+from rikune.config import RikuneConfig
+from rikune.engine import RikuneEngine
+from rikune.graph.export import ExportFormat
+
+READ_ONLY = ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=False)
+MUTATING = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False)
+
+SERVER_INSTRUCTIONS = (
+    "Rikune v2 is a verified reverse-engineering engine. "
+    "Typical flow: sample_open -> static_triage / strings_search / yara_scan -> "
+    "call_graph_slice (preferred over dumping all functions) -> function_decompile -> "
+    "emulate_function or solve_symbolic to verify decryption/validation logic -> "
+    "annotate_symbol to persist verified names/values for live overlay in subsequent reads. "
+    "If any tool output is truncated, call artifact_read with the returned artifact_id."
+)
+
+
+def _parse_int_addr(value: str | int) -> int:
+    parsed = parse_address(value)
+    if parsed is None:
+        raise ValueError(f"Invalid integer or hex address: {value!r}")
+    return parsed
+
+
+def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
+    """Create a configured FastMCP/MCPServer instance bound to a RikuneEngine."""
+    eng = engine or RikuneEngine(RikuneConfig())
+    server = MCPServer(
+        name="rikune",
+        title="Rikune Verified Reverse-Engineering Engine",
+        version=__version__,
+        instructions=SERVER_INSTRUCTIONS,
+    )
+
+    # ------------------------------------------------------------------
+    # 1. System & Sample Workspace (4 tools)
+    # ------------------------------------------------------------------
+
+    @server.tool(name="engine_status", annotations=READ_ONLY)
+    def engine_status() -> dict[str, Any]:
+        """Inspect available decompiler backends (rizin, ghidra), verification engines (unicorn, angr, z3), and sample count."""
+        return eng.status()
+
+    @server.tool(name="sample_open", annotations=MUTATING)
+    def sample_open(path: str) -> dict[str, Any]:
+        """Import a local PE/ELF/Mach-O/raw binary into the SHA-256 read-only workspace and return its sample metadata."""
+        return eng.open_sample(path).model_dump()
+
+    @server.tool(name="sample_list", annotations=READ_ONLY)
+    def sample_list(limit: int = 30) -> dict[str, Any]:
+        """List samples stored in the Rikune workspace."""
+        items = [s.model_dump() for s in eng.list_samples(limit=limit)]
+        return {"count": len(items), "samples": items}
+
+    @server.tool(name="sample_lineage", annotations=READ_ONLY)
+    def sample_lineage(sample: str) -> dict[str, Any]:
+        """Inspect the parent-child derivation tree (e.g., packed -> unpacked -> decrypted payload) for a sample."""
+        return eng.sample_lineage(sample).model_dump()
+
+    @server.tool(name="sample_derive", annotations=MUTATING)
+    def sample_derive(
+        parent_sample: str,
+        hex_bytes: str,
+        filename: str,
+        derivation_note: str,
+    ) -> dict[str, Any]:
+        """Register decrypted/unpacked bytes as a child sample linked to parent_sample for continued analysis."""
+        data = bytes.fromhex(hex_bytes.replace(" ", ""))
+        return eng.derive_sample(
+            parent_sample,
+            data=data,
+            filename=filename,
+            derivation_note=derivation_note,
+        ).model_dump()
+
+    # ------------------------------------------------------------------
+    # 2. Static Analysis Primitives (4 tools)
+    # ------------------------------------------------------------------
+
+    @server.tool(name="static_triage", annotations=READ_ONLY)
+    def static_triage(sample: str) -> dict[str, Any]:
+        """Run fast static triage: format, arch, hardening, sections & entropy, suspicious imports, heuristic findings, and top strings."""
+        report = eng.static_triage(sample)
+        return eng.guard.bound_payload(
+            report.model_dump(),
+            sample_sha256=report.sample.sha256,
+            kind="static_triage",
+            title=f"Static triage for {report.sample.filename}",
+        )
+
+    @server.tool(name="strings_search", annotations=READ_ONLY)
+    def strings_search(
+        sample: str,
+        query: str | None = None,
+        regex: bool = False,
+        min_length: int = 4,
+        offset: int = 0,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Extract and search ASCII & UTF-16LE strings with file offsets and section attribution."""
+        resolved = eng.workspace.resolve(sample)
+        hits = [
+            h.model_dump()
+            for h in eng.search_strings(
+                resolved.sha256,
+                query=query,
+                regex=regex,
+                min_length=min_length,
+                offset=offset,
+                limit=limit,
+            )
+        ]
+        return eng.guard.bound_payload(
+            {"sample_sha256": resolved.sha256, "count": len(hits), "strings": hits},
+            sample_sha256=resolved.sha256,
+            kind="strings",
+            title=f"Strings ({query or 'all'})",
+        )
+
+    @server.tool(name="yara_scan", annotations=READ_ONLY)
+    def yara_scan(
+        sample: str,
+        rule_source: str | None = None,
+        rules_path: str | None = None,
+    ) -> dict[str, Any]:
+        """Scan a sample with YARA-X using built-in rules, a rule path, or an inline YARA rule."""
+        resolved = eng.workspace.resolve(sample)
+        hits = [
+            h.model_dump()
+            for h in eng.scan_yara(
+                resolved.sha256,
+                rule_source=rule_source,
+                rules_path=rules_path,
+            )
+        ]
+        return {"sample_sha256": resolved.sha256, "match_count": len(hits), "matches": hits}
+
+    @server.tool(name="disassemble_bytes", annotations=READ_ONLY)
+    def disassemble_bytes(
+        sample: str,
+        address: str | None = None,
+        file_offset: int | None = None,
+        byte_length: int = 256,
+        max_instructions: int = 64,
+    ) -> dict[str, Any]:
+        """Fast Capstone disassembly at a virtual address, file offset, or binary entrypoint."""
+        resolved = eng.workspace.resolve(sample)
+        addr_int = _parse_int_addr(address) if address is not None else None
+        insns = [
+            i.model_dump()
+            for i in eng.disassemble(
+                resolved.sha256,
+                address=addr_int,
+                file_offset=file_offset,
+                byte_length=byte_length,
+                max_instructions=max_instructions,
+            )
+        ]
+        return {"sample_sha256": resolved.sha256, "count": len(insns), "instructions": insns}
+
+    # ------------------------------------------------------------------
+    # 3. Decompilation, Call-Graph Slicing & Live Overlay (6 tools)
+    # ------------------------------------------------------------------
+
+    @server.tool(name="functions_list", annotations=READ_ONLY)
+    def functions_list(
+        sample: str,
+        backend: str = "auto",
+        query: str | None = None,
+        include_imports: bool = False,
+        offset: int = 0,
+        limit: int = 60,
+    ) -> dict[str, Any]:
+        """List ranked functions (with live renamed display names and tags applied)."""
+        resolved = eng.workspace.resolve(sample)
+        fns = [
+            f.model_dump()
+            for f in eng.list_functions(
+                resolved.sha256,
+                backend=backend,
+                query=query,
+                include_imports=include_imports,
+                offset=offset,
+                limit=limit,
+            )
+        ]
+        return eng.guard.bound_payload(
+            {"sample_sha256": resolved.sha256, "count": len(fns), "functions": fns},
+            sample_sha256=resolved.sha256,
+            kind="functions",
+            title="Function list",
+        )
+
+    @server.tool(name="call_graph_slice", annotations=READ_ONLY)
+    def call_graph_slice(
+        sample: str,
+        seed_targets: list[str] | None = None,
+        string_anchors: list[str] | None = None,
+        api_anchors: list[str] | None = None,
+        crypto_anchors: bool = False,
+        backend: str = "auto",
+        max_functions: int = 10,
+        max_depth: int = 3,
+        include_decompile: bool = True,
+        char_budget: int = 14000,
+    ) -> dict[str, Any]:
+        """Extract a token-budgeted call-graph subgraph from entrypoints, seeds, string anchors, API anchors (['suspicious'] or ['crypto']), or crypto constant anchors."""
+        resolved = eng.workspace.resolve(sample)
+        sliced = eng.slice_graph(
+            resolved.sha256,
+            backend=backend,
+            seed_targets=seed_targets,
+            string_anchors=string_anchors,
+            api_anchors=api_anchors,
+            crypto_anchors=crypto_anchors,
+            max_functions=max_functions,
+            max_depth=max_depth,
+            include_decompile=include_decompile,
+            char_budget=char_budget,
+        )
+        return eng.guard.bound_payload(
+            sliced.model_dump(),
+            sample_sha256=resolved.sha256,
+            kind="call_graph_slice",
+            title="Call-graph slice",
+        )
+
+    @server.tool(name="function_decompile", annotations=READ_ONLY)
+    def function_decompile(
+        sample: str,
+        target: str,
+        backend: str = "auto",
+        include_disasm: bool = False,
+    ) -> dict[str, Any]:
+        """Decompile a function by name or hex address, automatically applying live renames, comments, and verified decoded values."""
+        resolved = eng.workspace.resolve(sample)
+        res = eng.decompile(resolved.sha256, target, backend=backend, include_disasm=include_disasm)
+        return eng.guard.bound_payload(
+            res.model_dump(),
+            sample_sha256=resolved.sha256,
+            kind="decompile",
+            title=f"Decompile {target}",
+        )
+
+    @server.tool(name="function_xrefs", annotations=READ_ONLY)
+    def function_xrefs(sample: str, target: str, backend: str = "auto") -> dict[str, Any]:
+        """Return callers and callees for a target function name or hex address."""
+        resolved = eng.workspace.resolve(sample)
+        xr = eng.xrefs(resolved.sha256, target, backend=backend)
+        return {
+            "sample_sha256": resolved.sha256,
+            "target": target,
+            "callers": [c.model_dump() for c in xr["callers"]],
+            "callees": [c.model_dump() for c in xr["callees"]],
+        }
+
+    @server.tool(name="binary_diff", annotations=READ_ONLY)
+    def binary_diff(sample_a: str, sample_b: str, backend: str = "auto") -> dict[str, Any]:
+        """Compare functions across two binaries to pinpoint added, removed, and modified code."""
+        res = eng.diff_binaries(sample_a, sample_b, backend=backend)
+        return eng.guard.bound_payload(
+            res.model_dump(),
+            sample_sha256=res.sample_a,
+            kind="binary_diff",
+            title=f"Diff {res.sample_a[:8]} vs {res.sample_b[:8]}",
+        )
+
+    @server.tool(name="annotate_symbol", annotations=MUTATING)
+    def annotate_symbol(
+        sample: str,
+        address: str,
+        kind: str,
+        value: str,
+        verified: bool = False,
+        source: str = "agent",
+    ) -> dict[str, Any]:
+        """Persist a rename, comment, decoded_value, tag, or type (C prototype/struct) on an address; automatically overlaid in future function lists & decompilations."""
+        addr_int = _parse_int_addr(address)
+        return eng.annotate(
+            sample,
+            address=addr_int,
+            kind=kind,
+            value=value,
+            verified=verified,
+            source=source,
+        ).model_dump()
+
+    @server.tool(name="export_annotations", annotations=READ_ONLY)
+    def export_annotations_tool(
+        sample: str,
+        fmt: ExportFormat = "markdown",
+        include_triage: bool = True,
+        include_lineage: bool = True,
+        push_to_bridge: bool = False,
+    ) -> dict[str, Any]:
+        """Export verified renames, comments, decoded values, types, and sample lineage to 'ida', 'ghidra', 'rizin', or 'markdown'; optionally push directly to a configured live IDE bridge."""
+        resolved = eng.workspace.resolve(sample)
+        content = eng.export_annotations(
+            resolved.sha256,
+            fmt=fmt,
+            include_triage=include_triage,
+            include_lineage=include_lineage,
+        )
+        payload: dict[str, Any] = {
+            "sample_sha256": resolved.sha256,
+            "format": fmt,
+            "content": content,
+        }
+        if push_to_bridge:
+            payload["bridge_sync"] = eng.push_annotations_to_bridge(resolved.sha256)
+        return eng.guard.bound_payload(
+            payload,
+            sample_sha256=resolved.sha256,
+            kind=f"export_{fmt}",
+            title=f"Export ({fmt}) for {resolved.filename}",
+        )
+
+    @server.tool(name="unpack_sample", annotations=MUTATING)
+    def unpack_sample_tool(sample: str) -> dict[str, Any]:
+        """Detect and unpack supported packers (e.g., UPX) in isolation, registering unpacked output as a derived child sample."""
+        return eng.unpack(sample).model_dump()
+
+    # ------------------------------------------------------------------
+    # 4. Verification Engines: Micro-Emulation, Batch Decrypt & Symbolic (3 tools)
+    # ------------------------------------------------------------------
+
+    @server.tool(name="emulate_function", annotations=MUTATING)
+    def emulate_function_tool(
+        sample: str,
+        target: str,
+        args: list[int | str] | None = None,
+        end_address: str | None = None,
+        registers: dict[str, int] | None = None,
+        max_instructions: int = 10000,
+        calling_convention: str | None = None,
+        enable_stubs: bool = True,
+        stop_on_smc: bool = False,
+        record_annotation: bool = True,
+        derive_filename: str | None = None,
+        derive_memory_label: str | None = None,
+        derive_write_index: int | None = None,
+    ) -> dict[str, Any]:
+        """Micro-emulate a function inside Unicorn (with libc/WinAPI stubs + optional stop_on_smc OEP trap). Args accept ints, strings, 'hex:<bytes>', or 'buf:<len>'. Optionally capture output memory directly into a derived child sample via derive_filename."""
+        end_int = _parse_int_addr(end_address) if end_address is not None else None
+        res = eng.emulate(
+            sample,
+            target,
+            end_address=end_int,
+            args=args,
+            registers=registers,
+            max_instructions=max_instructions,
+            calling_convention=calling_convention,
+            enable_stubs=enable_stubs,
+            stop_on_smc=stop_on_smc,
+            record_decoded_as_annotation=record_annotation,
+            derive_filename=derive_filename,
+            derive_memory_label=derive_memory_label,
+            derive_write_index=derive_write_index,
+        )
+        return res.model_dump()
+
+    @server.tool(name="emulate_batch_decrypt", annotations=MUTATING)
+    def emulate_batch_decrypt_tool(
+        sample: str,
+        target: str,
+        backend: str = "auto",
+        persist_annotations: bool = True,
+        max_call_sites: int = 64,
+        max_instructions: int = 10000,
+    ) -> dict[str, Any]:
+        """Discover all call-sites of a decryptor function, recover caller arguments via backward window emulation, execute each in Unicorn, and persist [VERIFIED] decoded strings."""
+        resolved = eng.workspace.resolve(sample)
+        res = eng.batch_decrypt(
+            resolved.sha256,
+            target,
+            backend=backend,
+            persist_annotations=persist_annotations,
+            max_call_sites=max_call_sites,
+            max_instructions=max_instructions,
+        )
+        return eng.guard.bound_payload(
+            res.model_dump(),
+            sample_sha256=resolved.sha256,
+            kind="batch_decrypt",
+            title=f"Batch decrypt for {target}",
+        )
+
+    @server.tool(name="resolve_api_hashes", annotations=MUTATING)
+    def resolve_api_hashes_tool(
+        sample: str,
+        hashes: list[str] | None = None,
+        scan_function: str | None = None,
+        hash_function: str | None = None,
+        algorithms: list[str] | None = None,
+        extra_names: list[str] | None = None,
+        seed: int | None = None,
+        persist_annotations: bool = True,
+    ) -> dict[str, Any]:
+        """Resolve 32-bit API hashes (ROR13/ROR7/DJB2/SDBM/FNV1a/CRC32) or dynamically emulate a custom binary hash function in Unicorn, persisting [VERIFIED] API names."""
+        resolved = eng.workspace.resolve(sample)
+        parsed_hashes = [_parse_int_addr(h) for h in hashes] if hashes else None
+        report = eng.resolve_api_hashes(
+            resolved.sha256,
+            hashes=parsed_hashes,
+            scan_function=scan_function,
+            hash_function=hash_function,
+            algorithms=algorithms,
+            extra_names=extra_names,
+            seed=seed,
+            persist_annotations=persist_annotations,
+        )
+        return eng.guard.bound_payload(
+            report.model_dump(),
+            sample_sha256=resolved.sha256,
+            kind="api_hashes",
+            title="API hash resolution",
+        )
+
+    @server.tool(name="solve_symbolic", annotations=READ_ONLY)
+    def solve_symbolic_tool(
+        sample: str,
+        start_address: str,
+        find_addresses: list[str],
+        avoid_addresses: list[str] | None = None,
+        symbolic_arg_len: int = 32,
+        printable_only: bool = True,
+        max_steps: int = 2000,
+        verify_with_unicorn: bool = True,
+    ) -> dict[str, Any]:
+        """Run angr symbolic path solving from start_address to find_addresses while avoiding avoid_addresses, with optional Unicorn cross-verification."""
+        res = eng.solve_symbolic(
+            sample,
+            start_address=_parse_int_addr(start_address),
+            find_addresses=[_parse_int_addr(a) for a in find_addresses],
+            avoid_addresses=[_parse_int_addr(a) for a in (avoid_addresses or [])],
+            symbolic_arg_len=symbolic_arg_len,
+            printable_only=printable_only,
+            max_steps=max_steps,
+            verify_with_unicorn=verify_with_unicorn,
+        )
+        return res.model_dump()
+
+    # ------------------------------------------------------------------
+    # 5. Async Jobs & Artifact Pagination (2 tools)
+    # ------------------------------------------------------------------
+
+    @server.tool(name="job_manage", annotations=MUTATING)
+    def job_manage(
+        action: str,
+        sample: str | None = None,
+        job_id: str | None = None,
+        backend: str = "ghidra",
+    ) -> dict[str, Any]:
+        """Start or poll background jobs (e.g., action='index' for headless Ghidra indexing, action='status' with job_id)."""
+        if action == "index":
+            if not sample:
+                raise ValueError("sample is required for action='index'")
+            return eng.submit_backend_index_job(sample, backend=backend).model_dump()
+        if action == "status":
+            if not job_id:
+                raise ValueError("job_id is required for action='status'")
+            return eng.get_job(job_id).model_dump()
+        if action == "list":
+            jobs = eng.store.list_jobs(sample_sha256=eng.workspace.resolve(sample).sha256 if sample else None)
+            return {"count": len(jobs), "jobs": [j.model_dump() for j in jobs]}
+        raise ValueError(f"Unsupported job action: {action!r}. Use 'index', 'status', or 'list'.")
+
+    @server.tool(name="artifact_read", annotations=READ_ONLY)
+    def artifact_read(artifact_id: str, offset: int = 0, limit: int = 12000) -> dict[str, Any]:
+        """Read a persisted or truncated artifact in paginated character slices."""
+        return eng.read_artifact(artifact_id, offset=offset, limit=limit)
+
+    # ------------------------------------------------------------------
+    # 6. Native MCP Prompts (3 guided RE workflows; zero extra tools)
+    # ------------------------------------------------------------------
+
+    @server.prompt(
+        name="triage-binary",
+        title="Triage Binary",
+        description=(
+            "Guided static triage, YARA scanning, and suspicious/crypto call-graph slicing "
+            "for a local binary."
+        ),
+    )
+    def triage_binary_prompt(path: str) -> str:
+        return (
+            f"Perform a structured reverse-engineering triage of the binary at `{path}`.\n\n"
+            "Follow this verified workflow:\n"
+            f"1. Call `sample_open(path={path!r})` to ingest the binary into the read-only SHA-256 "
+            "workspace and capture its `sha256`.\n"
+            "2. Call `static_triage(sample=<sha256>)` to inspect format, architecture, binary "
+            "hardening, section entropy, suspicious imports, heuristic findings, and notable strings. "
+            "If packing (e.g., UPX) is detected, consider `unpack_sample`.\n"
+            "3. Call `yara_scan(sample=<sha256>)` to identify matching packer, cryptographic, or "
+            "behavioral signatures.\n"
+            '4. Call `call_graph_slice(sample=<sha256>, api_anchors=["suspicious", "crypto"])` to '
+            "extract a token-budgeted subgraph of the highest-signal functions instead of dumping all "
+            "functions.\n"
+            "5. Produce a concise, structured assessment covering: metadata & hardening, packing / "
+            "entropy indicators, YARA matches, high-signal functions & capabilities, and recommended "
+            "next verification steps (emulation, API hash resolution, or symbolic solving)."
+        )
+
+    @server.prompt(
+        name="decrypt-and-verify",
+        title="Decrypt and Verify",
+        description=(
+            "Decompile a target routine, verify decryption in Unicorn emulation, persist "
+            "[VERIFIED] annotations, and export a Markdown report."
+        ),
+    )
+    def decrypt_and_verify_prompt(sample: str, target: str) -> str:
+        return (
+            f"Analyze and cryptographically verify `{target}` in sample `{sample}`.\n\n"
+            "Follow this verified workflow:\n"
+            f"1. Call `function_decompile(sample={sample!r}, target={target!r})` (and "
+            f"`function_xrefs(sample={sample!r}, target={target!r})` if needed) to inspect the "
+            "algorithm, argument layout, and caller sites.\n"
+            "2. If the routine is called across multiple sites with encoded blobs/strings, run "
+            f"`emulate_batch_decrypt(sample={sample!r}, target={target!r}, persist_annotations=True)` "
+            "to recover caller arguments and decode all call sites in Unicorn.\n"
+            "3. For targeted inputs, custom registers, or extracting decrypted payloads into a child "
+            f"sample (`derive_filename`), run `emulate_function(sample={sample!r}, target={target!r}, "
+            "record_annotation=True)`.\n"
+            "4. Persist meaningful symbol renames, comments, C types, or decoded values with "
+            "`annotate_symbol(..., verified=True)` so `[VERIFIED]` overlays are applied automatically "
+            "in subsequent reads.\n"
+            f"5. Export the final report via `export_annotations(sample={sample!r}, fmt='markdown')` "
+            "(or read `rikune://sample/<sha256>/report.md`) and summarize every verified output and "
+            "address."
+        )
+
+    @server.prompt(
+        name="diff-security-patch",
+        title="Diff Security Patch",
+        description=(
+            "Compare two binary revisions with binary_diff, decompile changed functions, and "
+            "pinpoint the patched vulnerability root cause."
+        ),
+    )
+    def diff_security_patch_prompt(sample_a: str, sample_b: str) -> str:
+        return (
+            f"Perform a security patch diff between `{sample_a}` (before) and `{sample_b}` (after).\n\n"
+            "Follow this verified workflow:\n"
+            "1. If either identifier is a filesystem path not yet imported, ingest it with "
+            "`sample_open` first.\n"
+            f"2. Run `binary_diff(sample_a={sample_a!r}, sample_b={sample_b!r})` to list added, "
+            "removed, and modified functions.\n"
+            "3. Decompile the highest-signal modified and newly added functions across both versions "
+            "with `function_decompile`, and check `function_xrefs` to trace reachability from "
+            "untrusted inputs.\n"
+            "4. Where appropriate, validate edge cases or trigger conditions via `emulate_function` "
+            "or `solve_symbolic`, and record key findings with `annotate_symbol`.\n"
+            "5. Deliver a structured root-cause report detailing: changed functions & addresses, "
+            "exact logic delta (e.g., new bounds/integer/auth check), vulnerability class & root "
+            "cause, reachability, and any verified reproduction constraints."
+        )
+
+    # ------------------------------------------------------------------
+    # 7. Read-only MCP Resources (status, samples, live Markdown report)
+    # ------------------------------------------------------------------
+
+    @server.resource(
+        "rikune://status",
+        name="engine_status",
+        title="Rikune Engine Status",
+        description="Live JSON status of available decompiler backends, verification engines, and workspace state.",
+        mime_type="application/json",
+    )
+    def resource_status() -> str:
+        return json.dumps(eng.status(), indent=2, default=str)
+
+    @server.resource(
+        "rikune://samples",
+        name="workspace_samples",
+        title="Workspace Samples",
+        description="JSON list of samples currently stored in the Rikune workspace.",
+        mime_type="application/json",
+    )
+    def resource_samples() -> str:
+        return json.dumps([s.model_dump() for s in eng.list_samples()], indent=2, default=str)
+
+    @server.resource(
+        "rikune://sample/{sha256}/report.md",
+        name="sample_report",
+        title="Sample Markdown Analysis Report",
+        description="Live Markdown analysis report (triage, lineage, and [VERIFIED] annotations) for a sample.",
+        mime_type="text/markdown",
+    )
+    def resource_sample_report(sha256: str) -> str:
+        return eng.export_annotations(sha256, fmt="markdown")
+
+    return server

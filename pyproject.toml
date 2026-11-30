@@ -1,0 +1,74 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rikune"
+version = "2.0.0a1"
+description = "Verified reverse-engineering core engine: static analysis, call-graph slicing, multi-backend decompilation, and micro-emulation/symbolic verification via CLI and MCP."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11,<3.14"
+authors = [
+  { name = "Last-emo-boy" },
+]
+keywords = [
+  "reverse-engineering",
+  "mcp",
+  "binary-analysis",
+  "decompiler",
+  "unicorn",
+  "angr",
+  "rizin",
+  "ghidra",
+]
+dependencies = [
+  "capstone>=5.0.3",
+  "lief>=0.15.1",
+  "mcp>=1.9.0",
+  "pydantic>=2.10.0",
+  "rich>=13.9.0",
+  "typer>=0.15.0",
+  "unicorn>=2.1.1",
+  "yara-x>=0.12.0",
+]
+
+[project.optional-dependencies]
+symbolic = [
+  "angr>=9.2.120",
+  "z3-solver>=4.13.0",
+]
+dev = [
+  "mypy>=1.14.0",
+  "pytest>=8.3.0",
+  "pytest-asyncio>=0.25.0",
+  "ruff>=0.9.0",
+]
+
+[project.scripts]
+rikune = "rikune.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rikune"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501", "B008"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.mypy]
+python_version = "3.11"
+strict = false
+warn_unused_ignores = true
+warn_redundant_casts = true
+ignore_missing_imports = true
+mypy_path = "src"

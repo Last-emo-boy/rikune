@@ -1,0 +1,79 @@
+# Multi-arch full image: Core + angr/Z3 symbolic solver + Ghidra Headless
+FROM python:3.12-slim AS tools-builder
+
+ARG TARGETARCH
+ARG RIZIN_VERSION=0.9.1
+ARG UPX_VERSION=5.3.1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN set -eux; \
+    upx_arch="${TARGETARCH}"; \
+    curl -fsSL "https://github.com/upx/upx/releases/download/v${UPX_VERSION}/upx-${UPX_VERSION}-${upx_arch}_linux.tar.xz" -o /tmp/upx.tar.xz; \
+    tar -xf /tmp/upx.tar.xz -C /tmp; \
+    install -m 0755 "/tmp/upx-${UPX_VERSION}-${upx_arch}_linux/upx" /usr/local/bin/upx; \
+    rm -rf /tmp/upx*
+
+RUN set -eux; \
+    mkdir -p /opt/rizin; \
+    if [ "${TARGETARCH}" = "amd64" ]; then \
+      curl -fsSL "https://github.com/rizinorg/rizin/releases/download/v${RIZIN_VERSION}/rizin-v${RIZIN_VERSION}-static-x86_64.tar.xz" -o /tmp/rizin.tar.xz; \
+      tar -xf /tmp/rizin.tar.xz -C /opt/rizin; \
+      rm -f /tmp/rizin.tar.xz; \
+    else \
+      apt-get update && apt-get install -y --no-install-recommends \
+        build-essential cmake meson ninja-build pkg-config git && \
+      curl -fsSL "https://github.com/rizinorg/rizin/releases/download/v${RIZIN_VERSION}/rizin-src-v${RIZIN_VERSION}.tar.xz" -o /tmp/rizin-src.tar.xz && \
+      tar -xf /tmp/rizin-src.tar.xz -C /tmp && \
+      cd "/tmp/rizin-v${RIZIN_VERSION}" && \
+      meson setup build --prefix=/opt/rizin --buildtype=release -Denable_tests=false -Denable_rz_test=false -Duse_sys_capstone=disabled -Duse_sys_magic=disabled -Duse_sys_libzip=disabled -Duse_sys_zlib=disabled -Duse_sys_lz4=disabled -Duse_sys_xxhash=disabled -Duse_sys_openssl=disabled -Duse_sys_tree_sitter=disabled -Duse_sys_pcre2=disabled && \
+      ninja -C build -j"$(nproc)" && \
+      ninja -C build install && \
+      rm -rf /tmp/rizin* /var/lib/apt/lists/*; \
+    fi
+
+FROM python:3.12-slim
+
+ARG GHIDRA_VERSION=11.3.2
+ARG GHIDRA_DATE=20250415
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    RIKUNE_HOME=/data/rikune \
+    RIKUNE_RULES_DIR=/app/rules \
+    GHIDRA_HOME=/opt/ghidra \
+    PATH="/opt/rizin/bin:${PATH}" \
+    LD_LIBRARY_PATH="/opt/rizin/lib:/opt/rizin/lib/aarch64-linux-gnu:/opt/rizin/lib/x86_64-linux-gnu"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      file \
+      openjdk-21-jre-headless \
+      unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=tools-builder /usr/local/bin/upx /usr/local/bin/upx
+COPY --from=tools-builder /opt/rizin /opt/rizin
+
+RUN curl -fsSL "https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_${GHIDRA_VERSION}_build/ghidra_${GHIDRA_VERSION}_PUBLIC_${GHIDRA_DATE}.zip" -o /tmp/ghidra.zip \
+    && unzip -q /tmp/ghidra.zip -d /opt \
+    && mv /opt/ghidra_${GHIDRA_VERSION}_PUBLIC /opt/ghidra \
+    && rm -f /tmp/ghidra.zip
+
+WORKDIR /app
+COPY pyproject.toml README.md SKILL.md ./
+COPY src ./src
+COPY rules ./rules
+
+RUN pip install --no-cache-dir ".[symbolic]" \
+    && mkdir -p /data/rikune
+
+VOLUME ["/data/rikune"]
+
+ENTRYPOINT ["rikune"]
+CMD ["mcp", "--transport", "stdio"]

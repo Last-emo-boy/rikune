@@ -1,0 +1,466 @@
+"""CLI-first interface for Rikune v2 (human-friendly Rich output + `--json` for agents)."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import typer
+from rich.console import Console
+from rich.table import Table
+
+from rikune.backends.rizin import parse_address
+from rikune.config import RikuneConfig
+from rikune.engine import RikuneEngine
+from rikune.graph.export import ExportFormat
+from rikune.mcp_server import create_mcp_server
+
+app = typer.Typer(
+    name="rikune",
+    help="Rikune v2 — Verified reverse-engineering engine (CLI + MCP).",
+    no_args_is_help=True,
+)
+console = Console()
+
+
+def _emit(data: Any, *, as_json: bool) -> None:
+    if as_json:
+        typer.echo(json.dumps(data, indent=2, ensure_ascii=False, default=str))
+    else:
+        console.print_json(data=data)
+
+
+def _engine() -> RikuneEngine:
+    return RikuneEngine(RikuneConfig())
+
+
+def _parse_arg_value(raw: str) -> int | str:
+    if raw.startswith(("hex:", "buf:", "str:")):
+        return raw[4:] if raw.startswith("str:") else raw
+    parsed = parse_address(raw)
+    return parsed if parsed is not None else raw
+
+
+@app.command()
+def status(as_json: bool = typer.Option(False, "--json", help="Emit raw JSON.")) -> None:
+    """Show available decompiler backends, verification engines, and workspace paths."""
+    eng = _engine()
+    try:
+        info = eng.status()
+        if as_json:
+            _emit(info, as_json=True)
+            return
+        table = Table(title="Rikune v2 Engine Status")
+        table.add_column("Component", style="cyan")
+        table.add_column("Status", style="green")
+        table.add_row("Home", info["home"])
+        table.add_row("Samples", str(info["sample_count"]))
+        for name, ok in info["backends"].items():
+            table.add_row(f"Backend: {name}", "ready" if ok else "missing")
+        for name, ok in info["verification"].items():
+            table.add_row(f"Verify: {name}", "ready" if ok else "optional (uv sync --extra symbolic)")
+        console.print(table)
+    finally:
+        eng.close()
+
+
+@app.command("open")
+def open_cmd(
+    path: str = typer.Argument(..., help="Path to binary sample."),
+    as_json: bool = typer.Option(False, "--json", help="Emit raw JSON."),
+) -> None:
+    """Import a binary sample into the SHA-256 workspace."""
+    eng = _engine()
+    try:
+        rec = eng.open_sample(path)
+        _emit(rec.model_dump(), as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command()
+def samples(
+    limit: int = typer.Option(30, "--limit", "-n"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """List samples in the workspace."""
+    eng = _engine()
+    try:
+        items = [s.model_dump() for s in eng.list_samples(limit=limit)]
+        _emit({"count": len(items), "samples": items}, as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command()
+def lineage(
+    sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Show parent-child derivation lineage for a sample."""
+    eng = _engine()
+    try:
+        _emit(eng.sample_lineage(sample).model_dump(), as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command()
+def triage(
+    sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Run static triage (format, sections, entropy, suspicious imports, findings)."""
+    eng = _engine()
+    try:
+        report = eng.static_triage(sample)
+        _emit(report.model_dump(), as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command()
+def strings(
+    sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    query: str | None = typer.Option(None, "--query", "-q"),
+    regex: bool = typer.Option(False, "--regex"),
+    min_length: int = typer.Option(4, "--min-len"),
+    limit: int = typer.Option(100, "--limit", "-n"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Extract and search ASCII/UTF-16LE strings."""
+    eng = _engine()
+    try:
+        hits = [
+            h.model_dump()
+            for h in eng.search_strings(
+                sample, query=query, regex=regex, min_length=min_length, limit=limit
+            )
+        ]
+        _emit({"count": len(hits), "strings": hits}, as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command()
+def yara(
+    sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    rules: str | None = typer.Option(None, "--rules", "-r", help="YARA rule file or directory."),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Scan a sample with YARA-X."""
+    eng = _engine()
+    try:
+        hits = [h.model_dump() for h in eng.scan_yara(sample, rules_path=rules)]
+        _emit({"count": len(hits), "matches": hits}, as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command()
+def disasm(
+    sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    address: str | None = typer.Option(None, "--addr", "-a", help="Virtual address (hex/int)."),
+    offset: int | None = typer.Option(None, "--offset", help="Raw file offset."),
+    length: int = typer.Option(128, "--bytes", "-b"),
+    count: int = typer.Option(40, "--count", "-n"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Disassemble bytes via Capstone."""
+    eng = _engine()
+    try:
+        addr_int = parse_address(address) if address is not None else None
+        insns = [
+            i.model_dump()
+            for i in eng.disassemble(
+                sample,
+                address=addr_int,
+                file_offset=offset,
+                byte_length=length,
+                max_instructions=count,
+            )
+        ]
+        if as_json:
+            _emit({"count": len(insns), "instructions": insns}, as_json=True)
+            return
+        for insn in insns:
+            typer.echo(f"0x{insn['address']:012x}:  {insn['bytes_hex']:<16} {insn['mnemonic']} {insn['op_str']}")
+    finally:
+        eng.close()
+
+
+@app.command()
+def functions(
+    sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    backend: str = typer.Option("auto", "--backend", "-b"),
+    query: str | None = typer.Option(None, "--query", "-q"),
+    include_imports: bool = typer.Option(False, "--imports"),
+    limit: int = typer.Option(40, "--limit", "-n"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """List ranked functions with live symbol overlay."""
+    eng = _engine()
+    try:
+        fns = eng.list_functions(
+            sample,
+            backend=backend,
+            query=query,
+            include_imports=include_imports,
+            limit=limit,
+        )
+        if as_json:
+            _emit({"count": len(fns), "functions": [f.model_dump() for f in fns]}, as_json=True)
+            return
+        table = Table(title=f"Functions ({len(fns)})")
+        table.add_column("Address", style="cyan")
+        table.add_column("Name", style="bold")
+        table.add_column("Size", justify="right")
+        table.add_column("Score", justify="right", style="green")
+        table.add_column("Refs (in/out)", justify="right")
+        for f in fns:
+            label = f"{f.display_name} ({f.name})" if f.display_name else f.name
+            table.add_row(
+                f"0x{f.address:x}",
+                label,
+                str(f.size),
+                f"{f.score:.1f}",
+                f"{f.callers_count}/{f.callees_count}",
+            )
+        console.print(table)
+    finally:
+        eng.close()
+
+
+@app.command()
+def decompile(
+    sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    target: str = typer.Argument(..., help="Function name or hex address."),
+    backend: str = typer.Option("auto", "--backend", "-b"),
+    disasm_too: bool = typer.Option(False, "--disasm"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Decompile a function with live annotations overlaid."""
+    eng = _engine()
+    try:
+        res = eng.decompile(sample, target, backend=backend, include_disasm=disasm_too)
+        if as_json:
+            _emit(res.model_dump(), as_json=True)
+            return
+        typer.echo(f"// {res.display_name or res.name} @ 0x{res.address:x} ({res.backend})\n")
+        typer.echo(res.pseudocode)
+    finally:
+        eng.close()
+
+
+@app.command("slice")
+def slice_cmd(
+    sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    seed: list[str] = typer.Option(None, "--seed", "-s", help="Target function/API seed(s)."),
+    string_anchor: list[str] = typer.Option(
+        None, "--string-anchor", help="Locate functions referencing matching string(s)."
+    ),
+    api_anchor: list[str] = typer.Option(
+        None, "--api-anchor", help="Locate callers of matching API(s) ('suspicious' or 'crypto')."
+    ),
+    crypto_anchors: bool = typer.Option(
+        False, "--crypto-anchors", help="Slice from detected cryptographic constants."
+    ),
+    backend: str = typer.Option("auto", "--backend", "-b"),
+    max_functions: int = typer.Option(10, "--max-functions"),
+    no_code: bool = typer.Option(False, "--no-code"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Build a token-budgeted call-graph slice around seeds, strings, API, or crypto anchors."""
+    eng = _engine()
+    try:
+        res = eng.slice_graph(
+            sample,
+            backend=backend,
+            seed_targets=seed or None,
+            string_anchors=string_anchor or None,
+            api_anchors=api_anchor or None,
+            crypto_anchors=crypto_anchors,
+            max_functions=max_functions,
+            include_decompile=not no_code,
+        )
+        _emit(res.model_dump(), as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command()
+def emulate(
+    sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    target: str = typer.Argument(..., help="Function name or hex address."),
+    arg: list[str] = typer.Option(None, "--arg", "-a", help="Function argument (int, string, hex:..., buf:N)."),
+    max_instructions: int = typer.Option(10000, "--max-insns"),
+    no_stubs: bool = typer.Option(False, "--no-stubs", help="Disable libc/WinAPI import stubs."),
+    stop_on_smc: bool = typer.Option(
+        False, "--stop-on-smc", help="Pause automatically when PC enters freshly written code (OEP)."
+    ),
+    annotate: bool = typer.Option(False, "--annotate", help="Record verified result as a live annotation."),
+    derive_as: str | None = typer.Option(
+        None, "--derive-as", help="Capture emulation output buffer as a derived child sample filename."
+    ),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Micro-emulate a function inside Unicorn mapped from the real binary."""
+    eng = _engine()
+    try:
+        parsed_args = [_parse_arg_value(a) for a in (arg or [])]
+        res = eng.emulate(
+            sample,
+            target,
+            args=parsed_args,
+            max_instructions=max_instructions,
+            enable_stubs=not no_stubs,
+            stop_on_smc=stop_on_smc,
+            record_decoded_as_annotation=annotate,
+            derive_filename=derive_as,
+        )
+        _emit(res.model_dump(), as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command("batch-decrypt")
+def batch_decrypt_cmd(
+    sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    target: str = typer.Argument(..., help="Decryptor function name or hex address."),
+    backend: str = typer.Option("auto", "--backend", "-b"),
+    no_annotate: bool = typer.Option(False, "--no-annotate"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Batch-emulate all call-sites of a decryptor function and persist [VERIFIED] decoded strings."""
+    eng = _engine()
+    try:
+        res = eng.batch_decrypt(
+            sample,
+            target,
+            backend=backend,
+            persist_annotations=not no_annotate,
+        )
+        _emit(res.model_dump(), as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command("export")
+def export_cmd(
+    sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    fmt: str = typer.Option("markdown", "--format", "-f", help="ida | ghidra | rizin | markdown"),
+    output: str | None = typer.Option(None, "--output", "-o", help="Write export to file path."),
+    push_bridge: bool = typer.Option(
+        False, "--push-bridge", help="Push verified annotations directly to configured RIKUNE_BRIDGE_URL."
+    ),
+) -> None:
+    """Export verified renames, comments, decoded values, types, and lineage to IDA/Ghidra/Rizin/Markdown."""
+    if fmt not in ("ida", "ghidra", "rizin", "markdown"):
+        raise typer.BadParameter(f"Unsupported format: {fmt}. Use ida, ghidra, rizin, or markdown.")
+    export_fmt: ExportFormat = fmt  # type: ignore[assignment]
+    eng = _engine()
+    try:
+        if push_bridge:
+            sync_res = eng.push_annotations_to_bridge(sample)
+            typer.echo(json.dumps({"bridge_sync": sync_res}, indent=2))
+            return
+        text = eng.export_annotations(sample, fmt=export_fmt)
+        if output:
+            from pathlib import Path
+
+            Path(output).write_text(text, encoding="utf-8")
+            typer.echo(f"Wrote {fmt} export ({len(text)} chars) to {output}")
+        else:
+            typer.echo(text)
+    finally:
+        eng.close()
+
+
+@app.command("api-hash")
+def api_hash_cmd(
+    sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    hash_val: list[str] = typer.Option(None, "--hash", "-H", help="32-bit hex/int hash value(s)."),
+    scan_fn: str | None = typer.Option(None, "--scan-fn", help="Scan function immediates for hashes."),
+    hash_fn: str | None = typer.Option(
+        None, "--hash-fn", help="Emulate custom hash function in Unicorn to invert hashes."
+    ),
+    algorithm: list[str] = typer.Option(None, "--algo", "-a", help="Restrict static hash algorithms."),
+    no_annotate: bool = typer.Option(False, "--no-annotate"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Resolve hidden API hashes statically or dynamically via Unicorn."""
+    eng = _engine()
+    try:
+        parsed_hashes = []
+        for h in hash_val or []:
+            val = parse_address(h)
+            if val is None:
+                raise typer.BadParameter(f"Invalid hash value: {h}")
+            parsed_hashes.append(val)
+        report = eng.resolve_api_hashes(
+            sample,
+            hashes=parsed_hashes or None,
+            scan_function=scan_fn,
+            hash_function=hash_fn,
+            algorithms=algorithm or None,
+            persist_annotations=not no_annotate,
+        )
+        _emit(report.model_dump(), as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command()
+def unpack(
+    sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Detect and unpack supported packers (e.g., UPX) into a derived child sample."""
+    eng = _engine()
+    try:
+        _emit(eng.unpack(sample).model_dump(), as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command()
+def annotate(
+    sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    address: str = typer.Argument(..., help="Hex/int target address."),
+    kind: str = typer.Option("rename", "--kind", "-k", help="rename | comment | decoded_value | tag"),
+    value: str = typer.Option(..., "--value", "-v"),
+    verified: bool = typer.Option(False, "--verified"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Persist a live symbol annotation for automatic overlay in decompilation & slices."""
+    eng = _engine()
+    try:
+        addr_int = parse_address(address)
+        if addr_int is None:
+            raise typer.BadParameter(f"Invalid address: {address}")
+        rec = eng.annotate(sample, address=addr_int, kind=kind, value=value, verified=verified)
+        _emit(rec.model_dump(), as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command()
+def mcp(
+    transport: str = typer.Option("stdio", "--transport", "-t", help="stdio | streamable-http"),
+) -> None:
+    """Start the thin Rikune v2 MCP server."""
+    server = create_mcp_server()
+    if transport == "streamable-http":
+        server.run(transport="streamable-http")
+    elif transport == "stdio":
+        server.run(transport="stdio")
+    else:
+        raise typer.BadParameter(f"Unsupported transport: {transport}. Use 'stdio' or 'streamable-http'.")
+
+
+def main() -> None:
+    app()
+
+
+if __name__ == "__main__":
+    main()
