@@ -88,11 +88,11 @@ flowchart LR
 ```bash
 # 方式 A：从 GitHub Releases 一键全局安装（推荐，Python 3.11–3.13）
 uv tool install --python 3.12 \
-  https://github.com/Last-emo-boy/rikune/releases/download/v2.0.2/rikune-2.0.2-py3-none-any.whl
+  https://github.com/Last-emo-boy/rikune/releases/download/v2.1.0/rikune-2.1.0-py3-none-any.whl
 
 # 可选：顺带安装 Z3 位向量约束求解支持
 uv tool install --python 3.12 --with z3-solver \
-  https://github.com/Last-emo-boy/rikune/releases/download/v2.0.2/rikune-2.0.2-py3-none-any.whl
+  https://github.com/Last-emo-boy/rikune/releases/download/v2.1.0/rikune-2.1.0-py3-none-any.whl
 
 # 检查后端（rizin / ghidra / bridge）、脱壳器（upx）与验证引擎状态
 rikune status
@@ -102,8 +102,8 @@ rikune status
 <summary><strong>方式 B：Docker 隔离运行（内置 Rizin 0.9.1 + UPX 5.3.1，推荐分析真实恶意样本）</strong></summary>
 
 ```bash
-docker pull ghcr.io/last-emo-boy/rikune:2.0.2
-docker run --rm ghcr.io/last-emo-boy/rikune:2.0.2 status
+docker pull ghcr.io/last-emo-boy/rikune:2.1.0
+docker run --rm ghcr.io/last-emo-boy/rikune:2.1.0 status
 ```
 
 </details>
@@ -231,7 +231,7 @@ Rikune v2 已在 **8 个 `crackmes.one` 高难度样本**与 **4 个 2026 公开
 
 ## 实测 Benchmark（10/10 通过）
 
-在 Apple Silicon（macOS ARM64、Python 3.12、Rizin 0.9、Unicorn 2.1.4）实测（**303 个单测/E2E** + **10/10 基准总计 ~1.4s**）：
+在 Apple Silicon（macOS ARM64、Python 3.12、Rizin 0.9、Unicorn 2.1.4）实测（**309 个单测/E2E** + **10/10 基准总计 ~1.5s**）：
 
 | 基准用例 | 结果 | 耗时 | 约 Token | 验证内容 |
 | :--- | :---: | ---: | ---: | :--- |

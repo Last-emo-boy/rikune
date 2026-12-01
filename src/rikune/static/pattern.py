@@ -654,7 +654,7 @@ def _validate_squashfs(data: bytes, offset: int) -> tuple[int, Literal["high", "
     magic = data[offset : offset + 4]
     endian = "<" if magic == b"hsqs" else ">"
     inodes, _, block_size, _, compression, block_log, _, _, v_major, v_minor = struct.unpack_from(
-        f"{endian}IIIH HHHH HH".replace(" ", ""), data, offset + 4
+        f"{endian}IIIIHHHHHH", data, offset + 4
     )
     if v_major != 4 or v_minor > 2 or inodes == 0 or not (1 <= compression <= 6):
         return None

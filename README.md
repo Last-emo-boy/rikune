@@ -88,11 +88,11 @@ flowchart LR
 ```bash
 # Option A: Install globally from GitHub Releases (recommended, Python 3.11–3.13)
 uv tool install --python 3.12 \
-  https://github.com/Last-emo-boy/rikune/releases/download/v2.0.2/rikune-2.0.2-py3-none-any.whl
+  https://github.com/Last-emo-boy/rikune/releases/download/v2.1.0/rikune-2.1.0-py3-none-any.whl
 
 # Optional: include Z3 symbolic constraint solving
 uv tool install --python 3.12 --with z3-solver \
-  https://github.com/Last-emo-boy/rikune/releases/download/v2.0.2/rikune-2.0.2-py3-none-any.whl
+  https://github.com/Last-emo-boy/rikune/releases/download/v2.1.0/rikune-2.1.0-py3-none-any.whl
 
 # Verify detected backends (rizin, ghidra, bridge), unpackers (upx), and verification engines
 rikune status
@@ -102,8 +102,8 @@ rikune status
 <summary><strong>Option B: Docker (isolated analysis with Rizin 0.9.1 + UPX 5.3.1 pre-installed)</strong></summary>
 
 ```bash
-docker pull ghcr.io/last-emo-boy/rikune:2.0.2
-docker run --rm ghcr.io/last-emo-boy/rikune:2.0.2 status
+docker pull ghcr.io/last-emo-boy/rikune:2.1.0
+docker run --rm ghcr.io/last-emo-boy/rikune:2.1.0 status
 ```
 
 </details>
@@ -234,7 +234,7 @@ Rikune v2 has been hardened end-to-end against **8 real-world `crackmes.one` cha
 
 ## Verified Benchmark Suite (10/10 Passing)
 
-Measured locally on Apple Silicon (macOS ARM64, Python 3.12, Rizin 0.9, Unicorn 2.1.4 — **303 unit/E2E tests** + **10/10 benchmarks in ~1.4s**):
+Measured locally on Apple Silicon (macOS ARM64, Python 3.12, Rizin 0.9, Unicorn 2.1.4 — **309 unit/E2E tests** + **10/10 benchmarks in ~1.5s**):
 
 | Case | Result | Time | Est. Tokens | Verified Outcome |
 | :--- | :---: | ---: | ---: | :--- |

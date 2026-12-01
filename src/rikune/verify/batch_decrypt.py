@@ -587,14 +587,26 @@ def _emulate_arg_window(
         )
         if win_res.ok and win_res.end_address == site.call_site:
             cdecl_args: list[int] = []
+            # Capture caller-initialized stack buffers (e.g. mov [rbp-0x20], <cipher_bytes>)
+            # so stack-constructed ciphertexts/keys are forwarded into the decryptor call.
+            is_64 = arch != "x86"
+            stack_base = STACK_BASE if is_64 else STACK_BASE_32
+            stack_probe_reads: dict[str, tuple[int | str, int]] = {}
             if arch == "x86" and "esp" in win_res.registers:
-                esp_val = win_res.registers["esp"]
+                stack_probe_reads["__cdecl_args__"] = (win_res.registers["esp"], 16)
+            else:
+                abi_regs = _extract_abi_arg_regs(win_res.registers, arch, cc)
+                for rname, rval in abi_regs.items():
+                    if stack_base <= rval < stack_base + STACK_SIZE:
+                        stack_probe_reads[f"__stack_in_{rname}__"] = (rval, _SCRATCH_SLOT_SIZE)
+
+            if stack_probe_reads:
                 stack_probe = emulate_function(
                     sample_path,
                     metadata,
                     start_address=win_start_addr,
                     end_address=site.call_site,
-                    read_memory={"__cdecl_args__": (esp_val, 16)},
+                    read_memory=stack_probe_reads,
                     max_instructions=max_instructions,
                     calling_convention=cc,
                     arch_override=arch,
@@ -605,6 +617,9 @@ def _emulate_arg_window(
                     raw_stack = bytes.fromhex(probe_entry["hex"])
                     if len(raw_stack) >= 16:
                         cdecl_args = list(struct.unpack("<IIII", raw_stack[:16]))
+                for key, entry in stack_probe.memory_reads.items():
+                    if key.startswith("__stack_in_") and "hex" in entry:
+                        win_res.memory_reads[key] = entry
             return win_res, insns[cur_start:call_idx], cdecl_args
 
         # If window was truncated mid-basic-block (missing prologue frame setup), try full BB once.
@@ -829,9 +844,15 @@ def _execute_decryptor_for_window(
     emu_regs = dict(recovered_args)
     emu_cdecl = list(cdecl_args)
     read_memory: dict[str, tuple[int, int]] = {}
+    write_memory: dict[int, bytes] = {}
     scratch_labels: list[str] = []
     writable_arg_addrs: dict[str, int] = {}
     scratch_slot = 0
+
+    # Forward non-stack writes produced during the caller setup window (e.g. initialized globals/heap).
+    for w in win_res.memory_writes:
+        if w.size > 0 and w.hex_preview:
+            write_memory[w.address] = bytes.fromhex(w.hex_preview)
 
     def _alloc_scratch(label: str) -> int | None:
         nonlocal scratch_slot
@@ -869,6 +890,13 @@ def _execute_decryptor_for_window(
                 ptr = _alloc_scratch(f"__out_{rname}__")
                 if ptr is not None:
                     emu_regs[rname] = ptr
+                    # Seed the remapped scratch slot with any caller-initialized stack bytes.
+                    if in_stack:
+                        stack_in = win_res.memory_reads.get(f"__stack_in_{rname}__")
+                        if stack_in and "hex" in stack_in:
+                            seeded = bytes.fromhex(str(stack_in["hex"])).rstrip(b"\x00")
+                            if seeded:
+                                write_memory[ptr] = seeded
             elif _is_writable_section_addr(val, metadata):
                 lbl = f"__arg_{rname}__"
                 read_memory[lbl] = (val, _SCRATCH_READ_LEN)
@@ -881,6 +909,7 @@ def _execute_decryptor_for_window(
         args=emu_cdecl if arch == "x86" else None,
         registers=emu_regs if arch != "x86" else None,
         read_memory=read_memory or None,
+        write_memory=write_memory or None,
         max_instructions=max_instructions,
         calling_convention=cc,
         arch_override=arch,
@@ -921,7 +950,7 @@ def _recover_call_site(
         site.call_idx,
         site.block_leaders,
         arch,
-        max_back=window_instructions,
+        max_back=max(window_instructions, 32),
         allow_prior_calls=False,
     )
     full_bb_start = _select_window_start(

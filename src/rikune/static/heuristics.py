@@ -13,6 +13,7 @@ from rikune.core.models import (
     StaticTriageReport,
 )
 from rikune.static.crypto_scan import CryptoConstantHit, scan_crypto_bytes
+from rikune.static.firmware import inspect_firmware_bytes
 from rikune.static.lang_symbols import extract_language_metadata
 from rikune.static.managed import inspect_managed_binary
 from rikune.static.strings import extract_strings
@@ -365,6 +366,33 @@ def build_static_triage(
                     severity="info",
                     summary=f"Detected Android DEX ({dex.get('version')}) with {dex.get('class_count', 0)} class(es).",
                     evidence={"classes": dex.get("classes", [])[:12]},
+                )
+            )
+
+    if metadata.file_format == "raw" and len(raw) >= 64:
+        fw_info = inspect_firmware_bytes(raw)
+        if fw_info is not None:
+            metadata.extra["firmware"] = fw_info
+            parts = []
+            if fw_info["uimages"]:
+                parts.append(f"{len(fw_info['uimages'])} uImage")
+            if fw_info["squashfs"]:
+                parts.append(f"{len(fw_info['squashfs'])} SquashFS")
+            if fw_info["fdts"]:
+                parts.append(f"{len(fw_info['fdts'])} FDT")
+            if fw_info["cpio_files"]:
+                parts.append(f"{len(fw_info['cpio_files'])} CPIO file(s)")
+            findings.append(
+                HeuristicFinding(
+                    kind="firmware_image",
+                    severity="info",
+                    summary=f"Detected embedded firmware structures ({', '.join(parts)}); use carve_payloads to extract partitions.",
+                    evidence={
+                        "uimage_count": len(fw_info["uimages"]),
+                        "squashfs_count": len(fw_info["squashfs"]),
+                        "fdt_count": len(fw_info["fdts"]),
+                        "cpio_file_count": len(fw_info["cpio_files"]),
+                    },
                 )
             )
 

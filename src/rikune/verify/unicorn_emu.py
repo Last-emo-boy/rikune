@@ -12,16 +12,22 @@ from typing import Any
 
 import lief
 from capstone import (
+    CS_ARCH_ARM,
     CS_ARCH_ARM64,
+    CS_ARCH_MIPS,
     CS_ARCH_X86,
     CS_MODE_32,
     CS_MODE_64,
     CS_MODE_ARM,
+    CS_MODE_BIG_ENDIAN,
     CS_MODE_LITTLE_ENDIAN,
+    CS_MODE_MIPS32,
     Cs,
 )
 from unicorn import (
+    UC_ARCH_ARM,
     UC_ARCH_ARM64,
+    UC_ARCH_MIPS,
     UC_ARCH_X86,
     UC_HOOK_CODE,
     UC_HOOK_MEM_INVALID,
@@ -35,6 +41,9 @@ from unicorn import (
     UC_MODE_32,
     UC_MODE_64,
     UC_MODE_ARM,
+    UC_MODE_BIG_ENDIAN,
+    UC_MODE_LITTLE_ENDIAN,
+    UC_MODE_MIPS32,
     UC_PROT_ALL,
     Uc,
     UcError,
@@ -51,6 +60,36 @@ from unicorn.arm64_const import (
     UC_ARM64_REG_X5,
     UC_ARM64_REG_X6,
     UC_ARM64_REG_X7,
+)
+from unicorn.arm_const import (
+    UC_ARM_REG_FP,
+    UC_ARM_REG_LR,
+    UC_ARM_REG_PC,
+    UC_ARM_REG_R0,
+    UC_ARM_REG_R1,
+    UC_ARM_REG_R2,
+    UC_ARM_REG_R3,
+    UC_ARM_REG_R4,
+    UC_ARM_REG_R5,
+    UC_ARM_REG_R6,
+    UC_ARM_REG_R7,
+    UC_ARM_REG_SP,
+)
+from unicorn.mips_const import (
+    UC_MIPS_REG_A0,
+    UC_MIPS_REG_A1,
+    UC_MIPS_REG_A2,
+    UC_MIPS_REG_A3,
+    UC_MIPS_REG_FP,
+    UC_MIPS_REG_GP,
+    UC_MIPS_REG_PC,
+    UC_MIPS_REG_RA,
+    UC_MIPS_REG_S0,
+    UC_MIPS_REG_S1,
+    UC_MIPS_REG_SP,
+    UC_MIPS_REG_T9,
+    UC_MIPS_REG_V0,
+    UC_MIPS_REG_V1,
 )
 from unicorn.x86_const import (
     UC_X86_REG_EAX,
@@ -84,6 +123,7 @@ from unicorn.x86_const import (
 from rikune.core.models import BinaryMetadata, EmulationMemoryWrite, EmulationResult
 from rikune.verify.peb import setup_windows_peb
 from rikune.verify.stubs import StubEngine
+from rikune.verify.syscall import LinuxSyscallEngine
 
 PAGE_SIZE = 0x1000
 SMC_MAX_DUMP_SIZE = 65536
@@ -157,6 +197,38 @@ ARM64_REG_MAP: dict[str, int] = {
     "pc": UC_ARM64_REG_PC,
 }
 
+ARM32_REG_MAP: dict[str, int] = {
+    "r0": UC_ARM_REG_R0,
+    "r1": UC_ARM_REG_R1,
+    "r2": UC_ARM_REG_R2,
+    "r3": UC_ARM_REG_R3,
+    "r4": UC_ARM_REG_R4,
+    "r5": UC_ARM_REG_R5,
+    "r6": UC_ARM_REG_R6,
+    "r7": UC_ARM_REG_R7,
+    "fp": UC_ARM_REG_FP,
+    "sp": UC_ARM_REG_SP,
+    "lr": UC_ARM_REG_LR,
+    "pc": UC_ARM_REG_PC,
+}
+
+MIPS32_REG_MAP: dict[str, int] = {
+    "v0": UC_MIPS_REG_V0,
+    "v1": UC_MIPS_REG_V1,
+    "a0": UC_MIPS_REG_A0,
+    "a1": UC_MIPS_REG_A1,
+    "a2": UC_MIPS_REG_A2,
+    "a3": UC_MIPS_REG_A3,
+    "s0": UC_MIPS_REG_S0,
+    "s1": UC_MIPS_REG_S1,
+    "t9": UC_MIPS_REG_T9,
+    "gp": UC_MIPS_REG_GP,
+    "fp": UC_MIPS_REG_FP,
+    "sp": UC_MIPS_REG_SP,
+    "ra": UC_MIPS_REG_RA,
+    "pc": UC_MIPS_REG_PC,
+}
+
 
 def _align_down(addr: int) -> int:
     return addr & ~(PAGE_SIZE - 1)
@@ -176,14 +248,23 @@ def _printable_preview(data: bytes) -> str | None:
     return None
 
 
-def _create_uc(arch: str) -> tuple[Uc, bool]:
+def _create_uc(arch: str, endianness: str = "little") -> tuple[Uc, bool]:
     a = arch.lower()
+    endian = UC_MODE_BIG_ENDIAN if endianness == "big" else UC_MODE_LITTLE_ENDIAN
     if a in ("x86_64", "amd64", "x64"):
         return Uc(UC_ARCH_X86, UC_MODE_64), True
     if a in ("x86", "i386", "ia32"):
         return Uc(UC_ARCH_X86, UC_MODE_32), False
     if a in ("arm64", "aarch64"):
-        return Uc(UC_ARCH_ARM64, UC_MODE_ARM), True
+        return Uc(UC_ARCH_ARM64, UC_MODE_ARM | endian), True
+    if a in ("arm", "arm32", "thumb"):
+        return Uc(UC_ARCH_ARM, UC_MODE_ARM | endian), False
+    if a in ("mips", "mips32", "mipsel", "mipsbe"):
+        if a == "mipsbe":
+            endian = UC_MODE_BIG_ENDIAN
+        elif a == "mipsel":
+            endian = UC_MODE_LITTLE_ENDIAN
+        return Uc(UC_ARCH_MIPS, UC_MODE_MIPS32 | endian), False
     raise ValueError(f"Unsupported micro-emulation architecture: {arch}")
 
 
@@ -366,6 +447,14 @@ def _prepare_args(
         ]
         for reg, val in zip(regs, resolved_vals, strict=False):
             uc.reg_write(reg, val)
+    elif a in ("arm", "arm32", "thumb"):
+        regs = [UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3]
+        for reg, val in zip(regs, resolved_vals, strict=False):
+            uc.reg_write(reg, val & 0xFFFFFFFF)
+    elif a in ("mips", "mips32", "mipsel", "mipsbe"):
+        regs = [UC_MIPS_REG_A0, UC_MIPS_REG_A1, UC_MIPS_REG_A2, UC_MIPS_REG_A3]
+        for reg, val in zip(regs, resolved_vals, strict=False):
+            uc.reg_write(reg, val & 0xFFFFFFFF)
     elif a in ("x86", "i386", "ia32"):
         # cdecl: push args right-to-left above return address (caller pushes ret sentinel after).
         for val in reversed(resolved_vals):
@@ -386,6 +475,12 @@ def _snapshot_registers(uc: Uc, arch: str) -> tuple[dict[str, int], int | None]:
     if a in ("arm64", "aarch64"):
         regs = {name: int(uc.reg_read(rid)) for name, rid in ARM64_REG_MAP.items()}
         return regs, regs["x0"]
+    if a in ("arm", "arm32", "thumb"):
+        regs = {name: int(uc.reg_read(rid)) for name, rid in ARM32_REG_MAP.items()}
+        return regs, regs["r0"]
+    if a in ("mips", "mips32", "mipsel", "mipsbe"):
+        regs = {name: int(uc.reg_read(rid)) for name, rid in MIPS32_REG_MAP.items()}
+        return regs, regs["v0"]
     return {}, None
 
 
@@ -399,6 +494,10 @@ def _reg_map_for_arch(arch: str) -> dict[str, int]:
         return X64_REG_MAP
     if a in ("x86", "i386", "ia32"):
         return X86_REG_MAP
+    if a in ("arm", "arm32", "thumb"):
+        return ARM32_REG_MAP
+    if a in ("mips", "mips32", "mipsel", "mipsbe"):
+        return MIPS32_REG_MAP
     return ARM64_REG_MAP
 
 
@@ -408,12 +507,17 @@ def _read_pc(uc: Uc, arch: str) -> int:
         return int(uc.reg_read(UC_X86_REG_RIP))
     if a in ("x86", "i386", "ia32"):
         return int(uc.reg_read(UC_X86_REG_EIP))
+    if a in ("arm", "arm32", "thumb"):
+        return int(uc.reg_read(UC_ARM_REG_PC))
+    if a in ("mips", "mips32", "mipsel", "mipsbe"):
+        return int(uc.reg_read(UC_MIPS_REG_PC))
     return int(uc.reg_read(UC_ARM64_REG_PC))
 
 
-def _disasm_one(uc: Uc, arch: str, pc: int) -> str | None:
+def _disasm_one(uc: Uc, arch: str, pc: int, endianness: str = "little") -> str | None:
     """Disassemble a single instruction at `pc` using Capstone for fault diagnostics."""
     a = arch.lower()
+    cs_end = CS_MODE_BIG_ENDIAN if endianness == "big" else CS_MODE_LITTLE_ENDIAN
     if a in ("x86_64", "amd64", "x64"):
         cs = Cs(CS_ARCH_X86, CS_MODE_64)
         read_len = 16
@@ -421,7 +525,13 @@ def _disasm_one(uc: Uc, arch: str, pc: int) -> str | None:
         cs = Cs(CS_ARCH_X86, CS_MODE_32)
         read_len = 16
     elif a in ("arm64", "aarch64"):
-        cs = Cs(CS_ARCH_ARM64, CS_MODE_ARM | CS_MODE_LITTLE_ENDIAN)
+        cs = Cs(CS_ARCH_ARM64, CS_MODE_ARM | cs_end)
+        read_len = 4
+    elif a in ("arm", "arm32", "thumb"):
+        cs = Cs(CS_ARCH_ARM, CS_MODE_ARM | cs_end)
+        read_len = 4
+    elif a in ("mips", "mips32", "mipsel", "mipsbe"):
+        cs = Cs(CS_ARCH_MIPS, CS_MODE_MIPS32 | cs_end)
         read_len = 4
     else:
         return None
@@ -515,6 +625,16 @@ def _apply_code_hook_override(
             emu.reg_write(UC_X86_REG_ESP, sp + 4)
             emu.reg_write(UC_X86_REG_EIP, ret_addr)
             return ret_addr
+        if a in ("arm", "arm32", "thumb"):
+            ret_addr = int(emu.reg_read(UC_ARM_REG_LR))
+            emu.reg_write(UC_ARM_REG_R0, ret_val & 0xFFFF_FFFF)
+            emu.reg_write(UC_ARM_REG_PC, ret_addr)
+            return ret_addr
+        if a in ("mips", "mips32", "mipsel", "mipsbe"):
+            ret_addr = int(emu.reg_read(UC_MIPS_REG_RA))
+            emu.reg_write(UC_MIPS_REG_V0, ret_val & 0xFFFF_FFFF)
+            emu.reg_write(UC_MIPS_REG_PC, ret_addr)
+            return ret_addr
         ret_addr = int(emu.reg_read(UC_ARM64_REG_LR))
         emu.reg_write(UC_ARM64_REG_X0, ret_val & 0xFFFF_FFFF_FFFF_FFFF)
         emu.reg_write(UC_ARM64_REG_PC, ret_addr)
@@ -527,6 +647,10 @@ def _apply_code_hook_override(
             emu.reg_write(UC_X86_REG_RIP, target)
         elif a in ("x86", "i386", "ia32"):
             emu.reg_write(UC_X86_REG_EIP, target)
+        elif a in ("arm", "arm32", "thumb"):
+            emu.reg_write(UC_ARM_REG_PC, target)
+        elif a in ("mips", "mips32", "mipsel", "mipsbe"):
+            emu.reg_write(UC_MIPS_REG_PC, target)
         else:
             emu.reg_write(UC_ARM64_REG_PC, target)
         return target
@@ -968,6 +1092,12 @@ def _setup_call_frame(
     elif arch_l in ("arm64", "aarch64"):
         uc.reg_write(UC_ARM64_REG_SP, sp)
         uc.reg_write(UC_ARM64_REG_LR, sentinel)
+    elif arch_l in ("arm", "arm32", "thumb"):
+        uc.reg_write(UC_ARM_REG_SP, sp)
+        uc.reg_write(UC_ARM_REG_LR, sentinel)
+    elif arch_l in ("mips", "mips32", "mipsel", "mipsbe"):
+        uc.reg_write(UC_MIPS_REG_SP, sp)
+        uc.reg_write(UC_MIPS_REG_RA, sentinel)
 
     reg_table = _reg_map_for_arch(arch)
     for rname, rval in (registers or {}).items():
@@ -1012,7 +1142,7 @@ def emulate_function(
         if arch_l in ("x86", "i386", "ia32")
         else "sysv"
     )
-    uc, is_64 = _create_uc(arch)
+    uc, is_64 = _create_uc(arch, metadata.endianness)
     # Keep LIEF owner (e.g. MachO.FatBinary) alive across segment loading & stub installation.
     _lief_owner, parsed_bin = _parse_binary_with_owner(sample_path, metadata)
     mapped = _load_binary_segments(uc, sample_path, metadata, parsed=parsed_bin, is_64=is_64)
@@ -1028,8 +1158,23 @@ def emulate_function(
     heap_cursor = heap_base
     img_base = metadata.image_base or (0x0000_0001_4000_0000 if is_64 else 0x0040_0000)
 
+    syscall_engine: LinuxSyscallEngine | None = None
+    if metadata.file_format in ("elf", "raw"):
+        brk_base = (heap_base + HEAP_SIZE + 0x10_000) if is_64 else (heap_base + HEAP_SIZE + 0x10_000)
+        mmap_base = brk_base + 0x100_0000
+        syscall_engine = LinuxSyscallEngine(
+            uc,
+            arch=arch,
+            is_64=is_64,
+            endianness=metadata.endianness,
+            map_range=lambda start, size: _map_range_safe(uc, mapped, start, size),
+            brk_base=brk_base,
+            mmap_base=mmap_base,
+        )
+        syscall_engine.install()
+
     stub_engine: StubEngine | None = None
-    if enable_stubs:
+    if enable_stubs and arch_l in ("x86_64", "amd64", "x64", "x86", "i386", "ia32", "arm64", "aarch64"):
         stub_engine = StubEngine(
             uc,
             arch=arch,
@@ -1266,6 +1411,9 @@ def emulate_function(
             stop_reason = "uc_error"
             error_msg, fault_entry = _format_fault_diagnostic(uc, arch, exc, last_mem_fault)
 
+        if syscall_engine is not None and syscall_engine.exited and ok:
+            stop_reason = f"syscall_exit:{syscall_engine.exit_code}"
+
         if stub_engine is not None:
             if stub_engine.last_error is not None:
                 ok = False
@@ -1295,6 +1443,21 @@ def emulate_function(
                 }
             except UcError:
                 pass
+
+    if syscall_engine is not None:
+        if syscall_engine.stdout:
+            sc_out = bytes(syscall_engine.stdout)
+            mem_reads["__syscall_stdout__"] = {
+                "size": len(sc_out),
+                "hex": sc_out.hex(),
+                "ascii": sc_out.decode("utf-8", errors="replace"),
+            }
+        if syscall_engine.calls:
+            mem_reads["__syscalls__"] = {
+                "total": len(syscall_engine.calls),
+                "exit_code": syscall_engine.exit_code,
+                "calls": syscall_engine.calls,
+            }
 
     if stub_engine is not None:
         if stub_engine.stdout:
@@ -1368,6 +1531,7 @@ def emulate_bytes(
     code: bytes,
     *,
     arch: str = "x86_64",
+    endianness: str = "little",
     base_address: int = 0x100000,
     args: list[Any] | None = None,
     registers: dict[str, int] | None = None,
@@ -1388,7 +1552,7 @@ def emulate_bytes(
     cc = calling_convention or (
         "cdecl" if arch_l in ("x86", "i386", "ia32") else "sysv"
     )
-    uc, is_64 = _create_uc(arch)
+    uc, is_64 = _create_uc(arch, endianness)
     mapped: list[tuple[int, int]] = []
     _map_range_safe(uc, mapped, base_address, max(len(code), PAGE_SIZE))
     uc.mem_write(base_address, code)
@@ -1403,8 +1567,20 @@ def emulate_bytes(
     sp = stack_base + STACK_SIZE - 0x1000
     heap_cursor, sp, allocated_ptrs = _prepare_args(uc, arch, cc, args or [], heap_base, sp)
 
+    brk_base = heap_base + HEAP_SIZE + 0x10_000
+    syscall_engine = LinuxSyscallEngine(
+        uc,
+        arch=arch,
+        is_64=is_64,
+        endianness=endianness,
+        map_range=lambda start, size: _map_range_safe(uc, mapped, start, size),
+        brk_base=brk_base,
+        mmap_base=brk_base + 0x100_0000,
+    )
+    syscall_engine.install()
+
     stub_engine: StubEngine | None = None
-    if enable_stubs:
+    if enable_stubs and arch_l in ("x86_64", "amd64", "x64", "x86", "i386", "ia32", "arm64", "aarch64"):
         stub_engine = StubEngine(
             uc,
             arch=arch,
@@ -1453,6 +1629,12 @@ def emulate_bytes(
     elif arch_l in ("arm64", "aarch64"):
         uc.reg_write(UC_ARM64_REG_SP, sp)
         uc.reg_write(UC_ARM64_REG_LR, sentinel)
+    elif arch_l in ("arm", "arm32", "thumb"):
+        uc.reg_write(UC_ARM_REG_SP, sp)
+        uc.reg_write(UC_ARM_REG_LR, sentinel)
+    elif arch_l in ("mips", "mips32", "mipsel", "mipsbe"):
+        uc.reg_write(UC_MIPS_REG_SP, sp)
+        uc.reg_write(UC_MIPS_REG_RA, sentinel)
 
     reg_table = _reg_map_for_arch(arch)
     if stub_engine is not None and stub_registers:
@@ -1539,6 +1721,9 @@ def emulate_bytes(
         stop_reason = "uc_error"
         error_msg, fault_entry = _format_fault_diagnostic(uc, arch, exc, last_mem_fault)
 
+    if syscall_engine.exited and ok:
+        stop_reason = f"syscall_exit:{syscall_engine.exit_code}"
+
     if stub_engine is not None:
         if stub_engine.last_error is not None:
             ok = False
@@ -1565,6 +1750,20 @@ def emulate_bytes(
                 }
             except UcError:
                 pass
+
+    if syscall_engine.stdout:
+        sc_out = bytes(syscall_engine.stdout)
+        mem_reads["__syscall_stdout__"] = {
+            "size": len(sc_out),
+            "hex": sc_out.hex(),
+            "ascii": sc_out.decode("utf-8", errors="replace"),
+        }
+    if syscall_engine.calls:
+        mem_reads["__syscalls__"] = {
+            "total": len(syscall_engine.calls),
+            "exit_code": syscall_engine.exit_code,
+            "calls": syscall_engine.calls,
+        }
 
     if stub_engine is not None:
         if stub_engine.stdout:

@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.1.0 — Cross-Arch Embedded Emulation, Linux Syscalls, Stack-Buffer Batch Decrypt & FastNativeBackend
+
+- **MIPS32 (BE/LE) & ARM32 Emulation + Linux User-Mode Syscall Engine (`verify/syscall.py`, `verify/unicorn_emu.py`)**:
+  - Extended Unicorn micro-emulation to full **MIPS32 (big- and little-endian)** and **ARM32** calling conventions, register maps, return hooks, and fault disassembly.
+  - Added cross-architecture Linux user-mode `syscall` / `svc` / `swi` / `int 0x80` emulation (`write`, `read`, `brk`, `mmap`, `mprotect`, `munmap`, `exit`, `exit_group`, `getpid`/`getuid`/`gettid`, `uname`, `clock_gettime`, `gettimeofday`, `getrandom`, `arch_prctl`), capturing stdout to `__syscall_stdout__` and structured traces to `__syscalls__`.
+- **Stack-Constructed Ciphertext Forwarding in `batch-decrypt` (`verify/batch_decrypt.py`)**:
+  - Automatically captures caller-initialized stack buffers and non-stack writes during the pre-call micro-emulation window (32+ instruction lookback) and seeds the remapped scratch buffer via `write_memory`, recovering stack-assembled ciphertexts/keys cleanly.
+- **Zero-Subprocess `FastNativeBackend` (`backends/fast_native.py`, `engine.py`)**:
+  - Added `--backend fast` powered in-process by LIEF + Go `.gopclntab` + PE64 `.pdata` + WASM exports + Capstone (`list_functions`, `decompile`, `xrefs`, `cfg`, `diff`).
+  - Indexes 40–50 MB production Go binaries in **~1.1s** (zero Rizin `aaa` wait) and acts as an always-available fallback backend on hosts without Rizin or Ghidra.
+- **Embedded Firmware Inspection (`static/firmware.py`, `static/heuristics.py`)**:
+  - Added zero-dependency inspection of `U-Boot uImage` (CRC32-verified), `SquashFS v4` (exact 10-field superblock: compression, inodes, block size, bytes used), `FDT/DTB`, and `CPIO` SVR4 archive file listings (with ELF member tagging), surfaced directly in `static_triage`.
+
 ## 2.0.2 — External Benchmark Hardening (AgentRE-Bench, CREBench, BinaryAudit & BIOPSY-Bench)
 
 Driven by live blind evaluations across four public 2026 RE benchmarks (`AgentRE-Bench`, `CREBench`, `BinaryAudit`, `BIOPSY-Bench`):

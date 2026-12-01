@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 from rikune.backends.base import BackendRegistry
 from rikune.backends.bridge import ExternalBridgeBackend
+from rikune.backends.fast_native import FastNativeBackend
 from rikune.backends.ghidra import GhidraBackend
 from rikune.backends.rizin import RizinBackend, parse_address
 from rikune.config import RikuneConfig
@@ -97,6 +98,7 @@ class RikuneEngine:
             store=self.store,
         )
         self.backends.register(self._bridge_backend)
+        self.backends.register(FastNativeBackend())
 
         self._metadata_cache: dict[str, BinaryMetadata] = {}
         self._lang_cache: dict[str, LanguageMetadata] = {}
@@ -117,6 +119,7 @@ class RikuneEngine:
             "verification": {
                 "unicorn": True,
                 "unicorn_stubs": True,
+                "linux_syscalls": True,
                 "peb_emulation": True,
                 "api_hash_resolver": True,
                 **is_symbolic_available(),

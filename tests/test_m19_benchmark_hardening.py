@@ -67,8 +67,7 @@ def test_carve_firmware_uimage_squashfs_and_fdt(tmp_path: Path) -> None:
     # Build a valid SquashFS v4 superblock (128 bytes)
     sqsh = bytearray(128)
     sqsh[0:4] = b"hsqs"
-    struct.pack_into("<IIIHHHHHH", sqsh, 4, 12, 0, 131072, 0, 4, 17, 0, 0, 4)
-    struct.pack_into("<H", sqsh, 30, 0)
+    struct.pack_into("<IIIIHHHHHH", sqsh, 4, 12, 0, 131072, 0, 4, 17, 0, 0, 4, 0)
     struct.pack_into("<Q", sqsh, 40, len(sqsh))
 
     # Build a valid FDT header (64 bytes)
