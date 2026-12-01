@@ -1,99 +1,255 @@
-# Rikune v2
+<div align="center">
 
-**可验证的 AI 逆向工程核心引擎（Verified Reverse-Engineering Core Engine）** —— 原生跨平台支持 PE / ELF / Mach-O 静态分析（含密码学常量指纹与 Go `.gopclntab` / Rust / C++ 符号恢复）、面向 Token 经济学的调用图切片、多后端反编译（Rizin、Ghidra 与实时 IDA/Ghidra GUI 桥接）、活符号/类型回注、样本派生血缘，以及 Unicorn 微仿真 + `angr`/`Z3` 实证闭环，同时提供 **CLI** 与 **MCP** 双接口。
+# ⚡ Rikune
 
-> [English README](./README.md) · 旧版 v1 TypeScript/Node 平台已封存在 `v1-legacy` git tag。
+### 面向 AI Agent 与逆向分析师的「可验证逆向工程核心引擎」
+
+*别再让 AI 凭空猜测二进制逻辑 —— 切片、反编译、微仿真、约束求解，一切结论皆可实证。*
+
+<p>
+  <a href="https://github.com/Last-emo-boy/rikune/actions/workflows/ci.yml">
+    <img src="https://github.com/Last-emo-boy/rikune/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" />
+  </a>
+  <a href="https://github.com/Last-emo-boy/rikune/releases/latest">
+    <img src="https://img.shields.io/github/v/release/Last-emo-boy/rikune?color=0ea5e9&label=release" alt="Latest Release" />
+  </a>
+  <a href="./pyproject.toml">
+    <img src="https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-3776ab" alt="Python 3.11+" />
+  </a>
+  <a href="./LICENSE">
+    <img src="https://img.shields.io/badge/license-MIT-22c55e" alt="License MIT" />
+  </a>
+  <a href="#mcp-工具矩阵32-个真实可执行原语">
+    <img src="https://img.shields.io/badge/MCP%20Tools-32%20%E4%B8%AA%E7%9C%9F%E5%AE%9E%E5%8E%9F%E8%AF%AD-8b5cf6" alt="32 MCP Tools" />
+  </a>
+  <a href="#实测-benchmark1010-通过">
+    <img src="https://img.shields.io/badge/Benchmarks-10%2F10%20Passing-10b981" alt="10/10 Benchmarks" />
+  </a>
+</p>
+
+<p>
+  <a href="./README.md">English</a> · <strong>简体中文</strong> ·
+  <a href="./docs/ARCHITECTURE.md">架构文档</a> ·
+  <a href="./SKILL.md">Agent 技能指南</a> ·
+  <a href="./bridges/README.md">IDA / Ghidra 实时桥接</a> ·
+  <a href="./CHANGELOG.md">更新日志</a>
+</p>
+
+</div>
+
+---
+
+> **v2.0+ 已正式成为 `main` 主线！** 旧版 v1 TypeScript/Node 架构已归档至 [`deprecated`](https://github.com/Last-emo-boy/rikune/tree/deprecated) 分支（并永久保留 [`v1-legacy`](https://github.com/Last-emo-boy/rikune/releases/tag/v1-legacy) tag）。
 
 ## 为什么做 Rikune v2？
 
-单工具官方 MCP 桥（IDA MCP、Binary Ninja MCP、GhidraMCP、r2mcp）本质是 GUI 数据库的远程遥控器，而通用 Coding Agent 本身也能用 shell 调基础工具。Rikune v2 专注填补两者之间的空白：
+市面上的单工具 MCP 桥（`ida-mcp`、Binary Ninja MCP、`GhidraMCP`、`r2mcp`）本质上是静态 GUI 数据库的远程遥控器——遇到加壳、混淆、加密与 VM 时，AI 依然只能靠脑补猜结论。
 
-1. **实证优先闭环（不再让 AI 靠猜）**：将真实 PE / ELF / Mach-O 内存段映射到 Unicorn，内置跨 ABI 的 libc / WinAPI Stubs、合成 Windows `TEB`/`PEB`（`gs:[0x60]` / `fs:[0x30]`）、动态 `GetProcAddress` 与自修改代码（SMC / OEP）断点；一键批量解密全部调用点（`emulate_batch_decrypt`）、静态/动态反查 API Hash（`resolve_api_hashes`），并用可选 `angr`/`Z3` + Unicorn 交叉复核验证逻辑。
-2. **Token 经济学调用图导航**：不再盲倒上千个函数；按信号打分，从字符串、敏感 API 或检测到的密码学常量（AES / ChaCha20 / SHA256 / CRC32 / SM4 / TEA）反向锚定，只切片出最短 `Entry -> Sink` 子图与精简伪代码。
-3. **活符号/类型回注与商业 IDE 双向共生**：已验证的重命名、C 函数原型/结构体、注释与解码值自动叠加到后续反编译中；支持防注入导出至 IDA Python / Ghidra / Rizin / Markdown，也可通过 [`bridges/`](./bridges/README.md) 伴生脚本直接与活着的 IDA Pro / Ghidra GUI 双向实时同步。
-4. **样本派生血缘**：支持真实 `upx -d` 脱壳或直接捕获 Unicorn 仿真内存 / OEP 载荷注册为父子派生子样本（`sample_lineage`）。
-5. **轻盈原生、内置安全护栏**：纯 Python + `uv`，原生运行在 macOS（Apple Silicon / Intel）、Linux 与 Windows；所有工具均为真实可执行原语（当前 **32 个正交 MCP 工具** + 轻量 `tool_search` + 3 个原生 Prompts + 3 个只读 Resources，零空壳插件），内置不可信二进制 Prompt Injection 检测护栏。
+**Rikune v2** 是一次从零出发的原生 Python 彻底重写，核心围绕 **「确定性实证闭环」** 构建：
+
+```mermaid
+flowchart LR
+    A[样本只读入库<br/>SHA-256 仓库] --> B[静态分诊与取证<br/>PE/ELF/Mach-O/WASM/.NET/APK<br/>密码学指纹 · Go/Rust · Data Xrefs]
+    B --> C[Token 经济学图切片<br/>Entry ↔ API/字符串/加密锚点<br/>Rizin .rzdb 缓存 · Ghidra · IDE 桥]
+    C --> D[可验证执行闭环<br/>Unicorn Ring-3 PEB/BCrypt/Stubs<br/>SMC/OEP 脱壳 · 批量解密 · API Hash · Z3]
+    D --> E[活符号回注与派生血缘<br/>已验证改名 · 类型 · 解码值<br/>父子载荷血缘树]
+    E --> C
+    E --> F[双向导出与同步<br/>IDA · Ghidra · Rizin<br/>Markdown · JSON · 活 GUI 回写]
+```
+
+### 五大核心护城河
+
+| 支柱 | Rikune v2 的实战能力 |
+| :--- | :--- |
+| **🔬 实证优先闭环** | 将真实 PE / ELF / Mach-O 内存段映射到 **Unicorn**：内置 Win64 Ring-3 GDT（`CS=0x33`/`SS=0x2B`）、TLS、`KUSER_SHARED_DATA`、合成 `ntdll`/`kernel32`/`bcrypt` PE 导出表（含真 Win10 syscall 序言与 Python SHA-256/HMAC）、非侵入式 `hook_returns`/`hook_skips`，以及 **SMC/OEP 一键脱壳 + 自动持久化动态重建 IAT 标注**。 |
+| **🧠 Token 经济学图导航** | 拒绝盲倒数千个函数。按信号打分，从字符串、MSVC 直接 IAT 或密码学常量锚点（`AES`/`RC5`/`ChaCha20`/`SHA256`/`CRC32`/`SM4`/`TEA`）反推最短 **Entry → Sink** 子图；大输出自动溢出落盘分页读取。 |
+| **🔁 活注解回注 & 商业 IDE 共生** | 已验证的重命名、C 函数原型/结构体（`type`）、注释与解码值自动叠加进后续每次反编译；一键防注入导出 **IDA Python / Ghidra / Rizin / Markdown / JSON**，或通过伴生脚本直接实时写回活着的 **IDA Pro / Ghidra GUI**。 |
+| **🌳 非破坏性血缘树** | 支持 UPX 真实脱壳、Unicorn 脏段镜像重建（`--derive-image`）、内嵌载荷与脚本 Base85/Base64+Gzip 雕刻（`carve --derive`）、`nop`/`invert_branch` 无损补丁，全部自动记录父子血缘。 |
+| **🛡️ 原生跨平台与安全护栏** | 纯 Python + `uv`，原生运行于 **macOS（Apple Silicon / Intel）**、**Linux** 与 **Windows**；内置不可信二进制 **Prompt Injection 检测护栏**；提供可选容器用于隔离分析真实恶意样本。 |
+
+---
+
+## v1（`deprecated`）vs v2（`main`）
+
+| 维度 | 旧版 v1（`deprecated` / `v1-legacy`） | 新版 v2（`main`） |
+| :--- | :--- | :--- |
+| **代码与架构** | ~435k LOC TypeScript + 7.7k 行 Python Worker + 117 插件 | 清晰模块化的纯 Python 引擎（`uv`），零跨语言 IPC 胶水 |
+| **工具面** | ~355 工具（含大量 `plan-only` 空壳）+ 4 套元发现套娃 | **32 个真实可执行原语** + 轻量 `tool_search` + 3 Prompts + 3 Resources |
+| **持久化** | 24 张 SQLite 表 + 复杂租约锁 | **5 张干净表**（含持久 `backend_cache`）+ `.rzdb` 项目缓存 |
+| **平台支持** | 强绑 Linux 内核与 `linux/amd64` Docker | **原生 macOS (arm64/x64) / Linux / Windows** + 可选 Docker |
+| **分发体量** | 重型 Node + Python + 21 个插件 Dockerfile | **216 KB 纯 Python wheel** + 单一 `ghcr.io` 核心镜像 |
+
+---
 
 ## 快速开始
 
+### 1. 安装
+
 ```bash
-# 安装核心引擎（PE/ELF/Mach-O、Capstone、YARA-X、Unicorn、CLI、MCP）
-uv sync --extra dev
+# 方式 A：从 GitHub Releases 一键全局安装（推荐，Python 3.11–3.13）
+uv tool install --python 3.12 \
+  https://github.com/Last-emo-boy/rikune/releases/download/v2.0.1/rikune-2.0.1-py3-none-any.whl
 
-# 可选：安装 angr + Z3 符号求解扩展
-uv sync --extra symbolic
+# 可选：顺带安装 Z3 位向量约束求解支持
+uv tool install --python 3.12 --with z3-solver \
+  https://github.com/Last-emo-boy/rikune/releases/download/v2.0.1/rikune-2.0.1-py3-none-any.whl
 
-# 查看当前可用后端与引擎状态
+# 检查后端（rizin / ghidra / bridge）、脱壳器（upx）与验证引擎状态
+rikune status
+```
+
+<details>
+<summary><strong>方式 B：Docker 隔离运行（内置 Rizin 0.9.1 + UPX 5.3.1，推荐分析真实恶意样本）</strong></summary>
+
+```bash
+docker pull ghcr.io/last-emo-boy/rikune:2.0.1
+docker run --rm ghcr.io/last-emo-boy/rikune:2.0.1 status
+```
+
+</details>
+
+<details>
+<summary><strong>方式 C：源码安装（开发模式）</strong></summary>
+
+```bash
+git clone https://github.com/Last-emo-boy/rikune.git
+cd rikune
+uv sync --python 3.12 --extra dev
 uv run rikune status
 ```
 
-### 常用 CLI 命令
+</details>
 
-```bash
-# 样本导入与静态分诊（含密码学常量指纹与 Go/Rust 识别）
-uv run rikune open /path/to/binary
-uv run rikune triage /path/to/binary --json
+> **推荐安装后端**：安装 [`rizin`](https://rizin.re/)（macOS 可执行 `brew install rizin`）以获得 `.rzdb` 缓存加速的函数列表与反汇编；如需高质量伪代码，可配置 `GHIDRA_HOME` 或连接活着的 IDA/Ghidra GUI 桥接。
 
-# 按 VA 读取静态数据表/字节码、按节区过滤字符串、RIP 相对智能反汇编
-uv run rikune mem /path/to/binary --addr 0x14001f000 --length 64 --format u64
-uv run rikune strings /path/to/binary --section .rdata --exclude-exec
-uv run rikune disasm /path/to/binary --addr 0x140001bb0 --count 30
+---
 
-# 函数排名（融合 PE64 .pdata、Go pclntab 与 Rust/C++ demangle）、直接 IAT/加密锚点切片与反编译
-uv run rikune functions /path/to/binary
-uv run rikune slice /path/to/binary --api-anchor suspicious --crypto-anchors --json
-uv run rikune decompile /path/to/binary validate_candidate
+### 2. 接入 AI Agent（MCP 模式）
 
-# Unicorn 微仿真（支持 --pre-call 串联初始化、--read-mem、--end-addr 与 --stop-on-smc）
-uv run rikune emulate /path/to/binary 0x140001f00 --pre-call 0x140002290 --read-mem out:0x1400277d0:8 --json
-uv run rikune batch-decrypt /path/to/binary emit_encoded --json
-uv run rikune api-hash /path/to/binary --scan-fn resolve_imports --json
-uv run rikune export /path/to/binary --format ida -o apply_symbols.py
-uv run rikune unpack /path/to/packed.exe --json
-
-# 启动薄 MCP Server（支持 stdio / streamable-http）
-uv run rikune mcp --transport stdio
-```
-
-### MCP 接入配置
+在 **VS Code Copilot**、**Claude Code**、**Claude Desktop** 或 **Cursor** 的 MCP 配置中加入：
 
 ```json
 {
   "mcpServers": {
     "rikune": {
-      "command": "uv",
-      "args": ["run", "--directory", "/path/to/rikune", "rikune", "mcp"]
+      "command": "rikune",
+      "args": ["mcp", "--transport", "stdio"]
     }
   }
 }
 ```
 
-AI Agent 推荐配合加载 [`SKILL.md`](./SKILL.md) 驱动「静态分诊 → 锚点切片 → 反编译 → 微仿真/求解实证 → 活注解回注 → 导出」工作流。
+强烈建议把 [`SKILL.md`](./SKILL.md) 放入你的 Agent Skills 目录，让 AI 自动按 **「静态分诊 → 锚点切片 → 反编译 → 微仿真/求解实证 → 活注解回注 → 导出」** 的标准流程工作。
+
+---
+
+### 3. 常用 CLI 命令
+
+所有命令均支持 `--json` 输出结构化数据：
+
+```bash
+# 导入与精简静态分诊（PE/ELF/Mach-O/WASM/.NET/APK、加密常量指纹、Go/Rust 符号）
+rikune open ./target.exe
+rikune triage ./target.exe --json
+
+# 静态取证：按节区查字符串、按 VA 读内存表、通配符搜字节、数据交叉引用、载荷雕刻
+rikune strings ./target.exe --section .rdata --exclude-exec -q "flag"
+rikune mem ./target.exe 0x14001f000 --length 64 --format u64   # hexdump|hex|u32|u64|i8|i16|i32|f32|f64|ascii|utf16
+rikune search-bytes ./target.exe "65 48 8b ?? 25 60 00 00 00"
+rikune data-xrefs ./target.exe 0x140067760 --range 0x100
+rikune carve ./dropper.py --derive
+
+# 代码导航：函数排名（融合 .pdata/WASM/Go/Rust）、锚点切片、智能 RIP 反汇编、字节级 Diff
+rikune functions ./target.exe
+rikune slice ./target.exe --api-anchor suspicious --crypto-anchors --json
+rikune decompile ./target.exe main
+rikune disasm ./target.exe 0x140001bb0 --count 40
+rikune diff ./v1.bin ./v2.bin --json
+
+# 实证闭环：跨段 SMC/OEP 一键脱壳并自动持久化 IAT、断点/VM 追踪、批量解密、API Hash、Z3
+rikune emulate ./target.exe 0x1400bc000 --stop-on-smc --smc-cross-section --derive-image unpacked.exe --max-insns 20000000
+rikune emulate ./target.exe 0x140001f00 --pre-call 0x140002290 --hook-ret 0x140001bb0=0 --read-mem out:@rdx:64 --json
+rikune trace ./target.exe 0x140001f00 --bp 0x140001f80 --regs all --json
+rikune batch-decrypt ./target.exe emit_encoded --json
+rikune api-hash ./target.exe --scan-fn 0x140509000 --json
+rikune solve-z3 -v x -b 32 -a "(= (bvxor x #x5a5a5a5a) #x13371337)" --json
+
+# 无损补丁、活标注、血缘树与双向导出
+rikune patch ./target.exe 0x140001234 --kind invert_branch --filename patched.exe
+rikune lineage ./target.exe
+rikune annotate ./target.exe 0x140002290 --kind rename --value init_vm_table --verified
+rikune export ./target.exe --format ida -o apply_symbols.py   # ida | ghidra | rizin | markdown | json
+```
+
+---
+
+## MCP 工具矩阵（32 个真实可执行原语）
+
+全部 32 个工具均为真实可执行原语（零空壳、零隐藏套娃代理），并配套 **3 个原生 MCP Prompts**（`triage-binary`、`decrypt-and-verify`、`diff-security-patch`）与 **3 个只读 MCP Resources**（`rikune://status`、`rikune://samples`、`rikune://sample/{sha256}/report.md`）。
+
+<details>
+<summary><strong>点击展开完整 32 个 MCP 工具清单</strong></summary>
+
+| 分组 | 工具 |
+| :--- | :--- |
+| **工作区与血缘 (6)** | `engine_status`, `sample_open`, `sample_list`, `sample_derive`, `sample_lineage`, `unpack_sample` |
+| **静态与取证 (9)** | `static_triage`, `strings_search`, `memory_read`, `bytes_search`, `data_xrefs`, `carve_payloads`, `binary_patch`, `yara_scan`, `disassemble_bytes` |
+| **代码、图与导出 (8)** | `functions_list`, `call_graph_slice`, `function_decompile`, `function_xrefs`, `function_cfg`, `binary_diff`, `annotate_symbol`, `export_annotations` |
+| **实证引擎 (6)** | `emulate_function`, `emulate_trace`, `emulate_batch_decrypt`, `resolve_api_hashes`, `solve_symbolic`, `solve_z3` |
+| **发现与异步 (3)** | `tool_search`, `job_manage`, `artifact_read` |
+
+</details>
+
+---
+
+## 与活着的 IDA Pro / Ghidra GUI 双向联动
+
+把商业反编译器的眼睛与 Rikune 的 Unicorn/Z3 实证引擎合二为一：
+
+1. 在 IDA Pro 中运行 [`bridges/ida_rikune_bridge.py`](./bridges/ida_rikune_bridge.py)（或 Ghidra 中运行 [`bridges/ghidra_rikune_bridge.py`](./bridges/ghidra_rikune_bridge.py)）。
+2. 设置环境变量：`export RIKUNE_BRIDGE_URL="http://127.0.0.1:18765"`。
+3. 使用 `--backend bridge` 读取实时伪代码，经 Unicorn 实证后执行 `rikune export <sample> --push-bridge` 把 `[VERIFIED]` 函数名、类型与解码值实时推回 GUI。详见 [`bridges/README.md`](./bridges/README.md)。
+
+---
+
+## 真实高难度 CrackMe 实战淬火
+
+Rikune v2 已在 8 个来自 `crackmes.one` 的真实高难度样本上反复打磨并验证：
+
+- **多层加密 VM 与密码学**：159 KB MSVC PE64 双层嵌套加密 VM + 异常椭圆曲线 Schnorr（`ouroboros.exe`），以及 **4.8 MB Aegis v1.44 保护壳**（97 个虚拟化函数，13 秒全脱 11 个加密段，Unicorn 实跑 **9,762 万条指令**正反验证通过）。
+- **自定义 PEB 加密壳 + 量化神经网络**：774 KB 自定义反调试 PEB 壳 + 4,096 神经元 QNN（`NNcrackme-t.exe`）—— **1 条 `--stop-on-smc --derive-image` 自动脱壳直达 OEP 并自动持久化 134 条动态重建 `imp_*` IAT 标注**。
+- **5.25 MB 多引擎 XYVM 巨兽**：`.rzdb` 缓存 8.2× 提速、`0.58s` 全自动解出 13/13 `.xyvm1` ROR13 与 UTF-16LE DLL 哈希、纯 CLI 零补丁穿过 Ring-3 PEB/TLS/`bcrypt.dll` SHA-256 & HMAC 并恢复真 OEP。
+- **混合 WebAssembly / JS / Python 混淆脚本**：纯 Python WASM 1.0 解析 + Z3 MBA 求解（`syferit-defender`、`syfer-drift`），以及 `carve --derive` 一键从 5.33 MB 混淆 Python 外壳静默剥出 5.43 MB 二阶段脚本。
+
+---
 
 ## 实测 Benchmark（10/10 通过）
 
-在 Apple Silicon（macOS ARM64、Python 3.12、Rizin 0.9、Unicorn 2.1.4）实测：
+在 Apple Silicon（macOS ARM64、Python 3.12、Rizin 0.9、Unicorn 2.1.4）实测（**296 个单测/E2E** + **10/10 基准总计 ~1.6s**）：
 
 | 基准用例 | 结果 | 耗时 | 约 Token | 验证内容 |
 | :--- | :---: | ---: | ---: | :--- |
-| `crackme_full_loop` | PASS | ~288 ms | ~2,859 | 3 处隐藏消息全自动批量解密 + `validate_candidate` 正反实证 + 报告导出 |
-| `xor_batch_string_decrypt` | PASS | ~67 ms | ~310 | 3 处加密 IOC 全自动调用点还原 + IDAPython 导出 |
-| `stage2_emulate_to_derive_lineage` | PASS | ~64 ms | ~231 | Unicorn 解密 26B 二阶段 ELF 并自动派生接入血缘树 |
-| `patch_binary_diff` | PASS | ~133 ms | ~205 | 精准定位新增 `validate_bounds` 与修改后的 `process_packet` |
-| `api_hash_static_and_unicorn` | PASS | ~73 ms | ~213 | 静态 ROR13（`VirtualAlloc`/`LoadLibraryA`）+ Unicorn 动态反查自定义哈希（`GetProcAddress`） |
-| `crypto_anchor_aes_slice` | PASS | ~828 ms | ~1,682 | AES S-Box 常量锚点直达 `entry0 -> encrypt_block -> aes_sub_byte`（0 诱饵） |
-| `win64_peb_dynamic_api_chain` | PASS | ~1.2 ms | ~321 | `gs:[0x60]` PEB + `LoadLibraryA -> GetProcAddress -> VirtualAlloc` → 写入 `"IREV"` |
-| `smc_self_decrypt_oep` | PASS | ~1.2 ms | ~180 | 自解密 x86_64 Shellcode 自动 OEP 停机并复跑二阶段载荷得 `0x1337` |
-| `indirect_trace_and_branch_patch` | PASS | ~5.1 ms | ~225 | 间接函数表动态追踪（3 目标）+ 非破坏性分支翻转补丁验证 `0 -> 1` |
-| `pattern_data_xref_and_carve` | PASS | ~3.7 ms | ~145 | 通配符字节搜索 + 静态 Data Xref + 内嵌 gzip 雕刻派生入血缘树 |
+| `crackme_full_loop` | PASS | ~300 ms | ~2,906 | 3 处隐藏消息全自动批量解密 + `validate_candidate` 正反实证 + 报告导出 |
+| `xor_batch_string_decrypt` | PASS | ~105 ms | ~310 | 3 处加密 IOC 全自动调用点还原 + IDAPython 导出 |
+| `stage2_emulate_to_derive_lineage` | PASS | ~115 ms | ~231 | Unicorn 解密 26B 二阶段 ELF 并自动派生接入血缘树 |
+| `patch_binary_diff` | PASS | ~170 ms | ~205 | 字节级 Diff 精准定位新增 `validate_bounds` 与修改函数 |
+| `api_hash_static_and_unicorn` | PASS | ~100 ms | ~213 | 静态 ROR13（`VirtualAlloc`/`LoadLibraryA`）+ Unicorn 动态反查自定义哈希（`GetProcAddress`） |
+| `crypto_anchor_aes_slice` | PASS | ~800 ms | ~1,744 | AES S-Box 常量锚点直达 `entry0 -> encrypt_block -> aes_sub_byte`（0 诱饵） |
+| `win64_peb_dynamic_api_chain` | PASS | ~2 ms | ~349 | `gs:[0x60]` PEB + `LoadLibraryA -> GetProcAddress -> VirtualAlloc` → 写入 `"IREV"` |
+| `smc_self_decrypt_oep` | PASS | ~2 ms | ~180 | 自解密 x86_64 Shellcode 自动 OEP 停机并复跑二阶段载荷得 `0x1337` |
+| `indirect_trace_and_branch_patch` | PASS | ~6 ms | ~225 | 间接函数表动态追踪（3 目标）+ 非破坏性分支翻转补丁验证 `0 -> 1` |
+| `pattern_data_xref_and_carve` | PASS | ~4 ms | ~145 | 通配符字节搜索 + 静态 Data Xref + 内嵌 gzip 雕刻派生入血缘树 |
 
-## 可选 Docker 隔离运行
+---
 
-分析真实不可信恶意样本时，推荐使用容器隔离运行（已内置 Rizin 0.9.1、UPX 5.3.1 与默认 YARA 规则）：
+## 开发与测试
 
 ```bash
-docker build -f docker/Dockerfile.core -t rikune:core .
-docker build -f docker/Dockerfile.full -t rikune:full .
+uv run ruff check src tests benchmarks bridges
+uv run mypy src
+uv run pytest -v
+uv run python benchmarks/runner.py
+uv run python benchmarks/agent_eval.py --self-test
 ```
 
-更多架构与迁移说明见 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)、[`bridges/README.md`](./bridges/README.md) 与 [`CHANGELOG.md`](./CHANGELOG.md)。
+更多架构与迁移细节见 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)、[`CHANGELOG.md`](./CHANGELOG.md) 与 [`SECURITY.md`](./SECURITY.md)。采用 [MIT](./LICENSE) 协议开源。
