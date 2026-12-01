@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.3.3 — Official PyPI OIDC Trusted Publishing Release
+
+- **PyPI Publish CI (`.github/workflows/release.yml`)**: Strip `dist/SHA256SUMS.txt` before `pypa/gh-action-pypi-publish` so `rikune` publishes cleanly to official PyPI (`uvx rikune` / `uv tool install rikune` / `pip install rikune`).
+
 ## 2.3.2 — Release Asset Deduplication & PyPI Metadata Polish
 
 - **GitHub Release CI (`.github/workflows/release.yml`)**: Deduplicate release asset globs (`rikune-linux-*`, `rikune-macos-*`, `rikune-windows-*`) so wheel/sdist are never uploaded twice alongside standalone binaries.
