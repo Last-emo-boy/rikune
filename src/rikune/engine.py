@@ -131,6 +131,7 @@ _STDLIB_PREFIXES: tuple[str, ...] = (
 _LARGE_DISASM_DIGEST_THRESHOLD = 6000
 _DIGEST_IMM_RE = re.compile(r"\b0x[0-9a-fA-F]{7,16}\b")
 _DIGEST_CALL_RE = re.compile(r"\b(?:call|callq|bl|jal)\s+([^\s;,]+)")
+_DIGEST_LINE_ADDR_PREFIX_RE = re.compile(r"^[^0-9a-zA-Z]*0x[0-9a-fA-F]+:?\s+")
 
 
 def _is_stdlib_function(fn: FunctionInfo) -> bool:
@@ -152,20 +153,28 @@ def _prepend_disasm_digest(res: DecompileResult) -> DecompileResult:
     seen_refs: set[str] = set()
 
     for line in lines:
-        cm = _DIGEST_CALL_RE.search(line)
+        code_part, sep, comment_part = line.partition(";")
+        body = _DIGEST_LINE_ADDR_PREFIX_RE.sub("", code_part.strip())
+        cm = _DIGEST_CALL_RE.search(body)
         if cm:
             tok = cm.group(1)
             if tok not in seen_calls and len(calls) < 16:
                 seen_calls.add(tok)
                 calls.append(tok)
-        for im in _DIGEST_IMM_RE.findall(line):
+        for im in _DIGEST_IMM_RE.findall(body):
             il = im.lower()
             if il not in seen_imms and len(imms) < 32:
                 seen_imms.add(il)
                 imms.append(il)
-        if ";" in line and ("0x" in line.split(";", 1)[1] or "'" in line.split(";", 1)[1]):
-            cmt = line.split(";", 1)[1].strip()
-            if cmt and cmt not in seen_refs and len(refs) < 16:
+        if sep:
+            cmt = comment_part.strip()
+            if (
+                cmt
+                and not cmt.startswith(("CALL XREF", "CODE XREF", "DATA XREF", "arg ", "var "))
+                and ("0x" in cmt or "'" in cmt or '"' in cmt)
+                and cmt not in seen_refs
+                and len(refs) < 16
+            ):
                 seen_refs.add(cmt)
                 refs.append(cmt[:80])
 

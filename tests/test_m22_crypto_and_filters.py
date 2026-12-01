@@ -77,10 +77,11 @@ def test_stdlib_filter_and_large_disasm_digest() -> None:
     )
 
     big_lines = [
+        "│       ╎   0x0001ea48      push  rbp",
         "0x10e0: movabs rax, 0xd995450a467316aa",
         "0x10ea: call 0x2220 ; key_derive",
         "0x10ef: lea rdi, [rip + 0x2200] ; 0x3300 -> 'Ciphertext:'",
-    ] + [f"0x{0x1100 + i * 4:x}: xor eax, ebx" for i in range(400)]
+    ] + [f"│       ╎   0x0001{0xeb00 + i:04x}      xor eax, ebx" for i in range(400)]
     res = DecompileResult(
         backend="rizin",
         address=0x10E0,
@@ -92,6 +93,9 @@ def test_stdlib_filter_and_large_disasm_digest() -> None:
     assert "=== Function Digest" in digested.pseudocode
     assert "0xd995450a467316aa" in digested.pseudocode
     assert "0x2220" in digested.pseudocode
+    # Line PC addresses must NOT pollute Key Immediates
+    digest_block = digested.pseudocode.split("=== End Digest ===")[0]
+    assert "0x0001ea48" not in digest_block
 
 
 def test_cli_crypto_command(tmp_path: Path, monkeypatch: object) -> None:
