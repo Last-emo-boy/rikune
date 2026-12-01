@@ -19,8 +19,8 @@
   <a href="./LICENSE">
     <img src="https://img.shields.io/badge/license-MIT-22c55e" alt="License MIT" />
   </a>
-  <a href="#mcp-工具矩阵32-个真实可执行原语">
-    <img src="https://img.shields.io/badge/MCP%20Tools-32%20%E4%B8%AA%E7%9C%9F%E5%AE%9E%E5%8E%9F%E8%AF%AD-8b5cf6" alt="32 MCP Tools" />
+  <a href="#mcp-工具矩阵33-个真实可执行原语">
+    <img src="https://img.shields.io/badge/MCP%20Tools-33%20%E4%B8%AA%E7%9C%9F%E5%AE%9E%E5%8E%9F%E8%AF%AD-8b5cf6" alt="33 MCP Tools" />
   </a>
   <a href="#实测-benchmark1010-通过">
     <img src="https://img.shields.io/badge/Benchmarks-10%2F10%20Passing-10b981" alt="10/10 Benchmarks" />
@@ -88,11 +88,11 @@ flowchart LR
 ```bash
 # 方式 A：从 GitHub Releases 一键全局安装（推荐，Python 3.11–3.13）
 uv tool install --python 3.12 \
-  https://github.com/Last-emo-boy/rikune/releases/download/v2.1.1/rikune-2.1.1-py3-none-any.whl
+  https://github.com/Last-emo-boy/rikune/releases/download/v2.2.0/rikune-2.2.0-py3-none-any.whl
 
 # 可选：顺带安装 Z3 位向量约束求解支持
 uv tool install --python 3.12 --with z3-solver \
-  https://github.com/Last-emo-boy/rikune/releases/download/v2.1.1/rikune-2.1.1-py3-none-any.whl
+  https://github.com/Last-emo-boy/rikune/releases/download/v2.2.0/rikune-2.2.0-py3-none-any.whl
 
 # 检查后端（rizin / ghidra / bridge）、脱壳器（upx）与验证引擎状态
 rikune status
@@ -102,8 +102,8 @@ rikune status
 <summary><strong>方式 B：Docker 隔离运行（内置 Rizin 0.9.1 + UPX 5.3.1，推荐分析真实恶意样本）</strong></summary>
 
 ```bash
-docker pull ghcr.io/last-emo-boy/rikune:2.1.1
-docker run --rm ghcr.io/last-emo-boy/rikune:2.1.1 status
+docker pull ghcr.io/last-emo-boy/rikune:2.2.0
+docker run --rm ghcr.io/last-emo-boy/rikune:2.2.0 status
 ```
 
 </details>
@@ -183,19 +183,19 @@ rikune export ./target.exe --format ida -o apply_symbols.py   # ida | ghidra | r
 
 ---
 
-## MCP 工具矩阵（32 个真实可执行原语）
+## MCP 工具矩阵（33 个真实可执行原语）
 
-全部 32 个工具均为真实可执行原语（零空壳、零隐藏套娃代理），并配套 **3 个原生 MCP Prompts**（`triage-binary`、`decrypt-and-verify`、`diff-security-patch`）与 **3 个只读 MCP Resources**（`rikune://status`、`rikune://samples`、`rikune://sample/{sha256}/report.md`）。
+全部 33 个工具均为真实可执行原语（零空壳、零隐藏套娃代理），并配套 **3 个原生 MCP Prompts**（`triage-binary`、`decrypt-and-verify`、`diff-security-patch`）与 **3 个只读 MCP Resources**（`rikune://status`、`rikune://samples`、`rikune://sample/{sha256}/report.md`）。
 
 <details>
-<summary><strong>点击展开完整 32 个 MCP 工具清单</strong></summary>
+<summary><strong>点击展开完整 33 个 MCP 工具清单</strong></summary>
 
 | 分组 | 工具 |
 | :--- | :--- |
 | **工作区与血缘 (6)** | `engine_status`, `sample_open`, `sample_list`, `sample_derive`, `sample_lineage`, `unpack_sample` |
 | **静态与取证 (9)** | `static_triage`, `strings_search`, `memory_read`, `bytes_search`, `data_xrefs`, `carve_payloads`, `binary_patch`, `yara_scan`, `disassemble_bytes` |
 | **代码、图与导出 (8)** | `functions_list`, `call_graph_slice`, `function_decompile`, `function_xrefs`, `function_cfg`, `binary_diff`, `annotate_symbol`, `export_annotations` |
-| **实证引擎 (6)** | `emulate_function`, `emulate_trace`, `emulate_batch_decrypt`, `resolve_api_hashes`, `solve_symbolic`, `solve_z3` |
+| **实证引擎 (7)** | `emulate_function`, `emulate_trace`, `emulate_batch_decrypt`, `resolve_api_hashes`, `solve_symbolic`, `solve_z3`, `crypto_transform` |
 | **发现与异步 (3)** | `tool_search`, `job_manage`, `artifact_read` |
 
 </details>
@@ -231,7 +231,7 @@ Rikune v2 已在 **8 个 `crackmes.one` 高难度样本**与 **4 个 2026 公开
 
 ## 实测 Benchmark（10/10 通过）
 
-在 Apple Silicon（macOS ARM64、Python 3.12、Rizin 0.9、Unicorn 2.1.4）实测（**309 个单测/E2E** + **10/10 基准总计 ~1.5s**）：
+在 Apple Silicon（macOS ARM64、Python 3.12、Rizin 0.9、Unicorn 2.1.4）实测（**312 个单测/E2E** + **10/10 基准总计 ~1.5s**）：
 
 | 基准用例 | 结果 | 耗时 | 约 Token | 验证内容 |
 | :--- | :---: | ---: | ---: | :--- |

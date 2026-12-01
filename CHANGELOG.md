@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.2.0 — Verified Cipher Primitive, Large-Function Digests & Stdlib Noise Filtering
+
+Driven by controlled same-model (`deepseek-v4.1-flash-fast`) A/B ablation findings:
+
+- **Verified Pure-Python Cipher Primitive (`static/crypto_ops.py`, CLI `rikune crypto`, MCP `crypto_transform`)**:
+  - Added 33rd executable MCP primitive and `rikune crypto encrypt|decrypt` CLI supporting FIPS/RFC-verified `aes-ecb/cbc/ctr` (128/192/256), `sm4-ecb/cbc`, `chacha20` (IETF & DJB), `rc4`, `xtea-ecb/cbc`, `tea-ecb`, `rc5-ecb/cbc`, and `xor` with zero new external dependencies.
+- **Large-Function Disassembly Digest & Budget Cap (`engine.py`, `cli.py`)**:
+  - Automatically prepends a compact structural digest (`Calls`, `Key Immediates` prioritizing 64-bit inline IVs/magics, and `Data/String Refs`) to large `disassembly_fallback` outputs (>6 KB), plus `--max-chars` on `rikune decompile` to prevent LLM context dilution.
+- **Business-Code Function Filtering (`engine.py`, `cli.py`, `mcp_server.py`)**:
+  - Added `--exclude-stdlib` and `--regex` to `functions_list` / `rikune functions` to strip Go/C++/CRT stdlib noise when auditing 50 MB+ binaries.
+- **Controlled A/B Verification (`deepseek-v4.1-flash-fast`)**:
+  - Cut average wall time across 4 hard `CREBench` tasks (`AES-constxor`, `RC5-constxor`, `XTEA-constxor`, `RC4-O3`) by **1.82×** (`148.0s` vs `269.6s`) and total tokens by **28.5%** (`1.53M` vs `2.14M`) under strictly symmetric `run_python` parity.
+
 ## 2.1.1 — Controlled A/B Harness Evaluator, Full 100k Go `.gopclntab`, ARIA/Camellia Detection & Verification Rule
 
 Driven by controlled same-model A/B ablation (`deepseek-v4.1-flash-fast`: Baseline Unix tools vs. Rikune v2.1):

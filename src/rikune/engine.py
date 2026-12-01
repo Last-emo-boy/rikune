@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from pathlib import Path
 from typing import Any, Literal
@@ -39,6 +40,7 @@ from rikune.graph.export import ExportFormat
 from rikune.graph.export import export_annotations as build_annotation_export
 from rikune.graph.overlay import apply_overlay_to_decompile, apply_overlay_to_functions
 from rikune.graph.slicer import rank_functions, slice_call_graph
+from rikune.static.crypto_ops import CryptoTransformResult, crypto_transform
 from rikune.static.disasm import disassemble_sample
 from rikune.static.formats import extract_pe64_pdata, parse_binary_metadata
 from rikune.static.heuristics import build_static_triage
@@ -75,6 +77,114 @@ from rikune.verify.symbolic import (
 )
 from rikune.verify.trace import EmulationTraceResult, trace_function
 from rikune.verify.unicorn_emu import emulate_function
+
+_STDLIB_PREFIXES: tuple[str, ...] = (
+    "runtime.",
+    "runtime/",
+    "internal/",
+    "reflect.",
+    "sync.",
+    "sync/",
+    "syscall.",
+    "os.",
+    "fmt.",
+    "io.",
+    "io/",
+    "math.",
+    "math/",
+    "strings.",
+    "strconv.",
+    "time.",
+    "unicode.",
+    "unicode/",
+    "bufio.",
+    "bytes.",
+    "compress/",
+    "context.",
+    "crypto/",
+    "encoding/",
+    "hash/",
+    "net.",
+    "net/",
+    "path/",
+    "regexp.",
+    "sort.",
+    "slices.",
+    "maps.",
+    "cmp.",
+    "errors.",
+    "flag.",
+    "log.",
+    "log/",
+    "vendor/",
+    "type:",
+    "go:",
+    "std::",
+    "__gnu_cxx::",
+    "__cxxabiv1::",
+    "__mingw",
+    "__cxa_",
+    "__dyn_tls",
+    "_crt",
+)
+
+_LARGE_DISASM_DIGEST_THRESHOLD = 6000
+_DIGEST_IMM_RE = re.compile(r"\b0x[0-9a-fA-F]{7,16}\b")
+_DIGEST_CALL_RE = re.compile(r"\b(?:call|callq|bl|jal)\s+([^\s;,]+)")
+
+
+def _is_stdlib_function(fn: FunctionInfo) -> bool:
+    label = (fn.display_name or fn.name).strip()
+    low = label.lower()
+    return low.startswith(_STDLIB_PREFIXES)
+
+
+def _prepend_disasm_digest(res: DecompileResult) -> DecompileResult:
+    """Prepend a compact structural digest to large disassembly outputs so LLMs see key clues first."""
+    if res.output_kind != "disassembly_fallback" or len(res.pseudocode) < _LARGE_DISASM_DIGEST_THRESHOLD:
+        return res
+    lines = res.pseudocode.splitlines()
+    calls: list[str] = []
+    seen_calls: set[str] = set()
+    imms: list[str] = []
+    seen_imms: set[str] = set()
+    refs: list[str] = []
+    seen_refs: set[str] = set()
+
+    for line in lines:
+        cm = _DIGEST_CALL_RE.search(line)
+        if cm:
+            tok = cm.group(1)
+            if tok not in seen_calls and len(calls) < 16:
+                seen_calls.add(tok)
+                calls.append(tok)
+        for im in _DIGEST_IMM_RE.findall(line):
+            il = im.lower()
+            if il not in seen_imms and len(imms) < 32:
+                seen_imms.add(il)
+                imms.append(il)
+        if ";" in line and ("0x" in line.split(";", 1)[1] or "'" in line.split(";", 1)[1]):
+            cmt = line.split(";", 1)[1].strip()
+            if cmt and cmt not in seen_refs and len(refs) < 16:
+                seen_refs.add(cmt)
+                refs.append(cmt[:80])
+
+    if not (calls or imms or refs):
+        return res
+    # Prioritize 64-bit immediates (e.g. inline CBC IVs / crypto magics) ahead of 32-bit constants.
+    imms.sort(key=lambda h: (0 if len(h) >= 13 else 1))
+    imms = imms[:16]
+    header = [
+        f"; === Function Digest ({res.display_name or res.name} @ 0x{res.address:x}, {len(lines)} lines) ===",
+    ]
+    if calls:
+        header.append(f"; Calls: {', '.join(calls)}")
+    if imms:
+        header.append(f"; Key Immediates: {', '.join(imms)}")
+    if refs:
+        header.append(f"; Data/String Refs: {' | '.join(refs[:8])}")
+    header.append("; === End Digest ===")
+    return res.model_copy(update={"pseudocode": "\n".join(header) + "\n" + res.pseudocode})
 
 
 class RikuneEngine:
@@ -418,6 +528,8 @@ class RikuneEngine:
         *,
         backend: str = "auto",
         query: str | None = None,
+        regex: bool = False,
+        exclude_stdlib: bool = False,
         include_imports: bool = False,
         include_pdata: bool = True,
         rank: bool = True,
@@ -496,15 +608,27 @@ class RikuneEngine:
         fns = enrich_functions_with_lang_symbols(fns, lang_meta)
         if not include_imports:
             fns = [f for f in fns if not f.is_import]
+        if exclude_stdlib:
+            fns = [f for f in fns if not _is_stdlib_function(f)]
         if query:
-            q = query.lower()
-            fns = [
-                f
-                for f in fns
-                if q in f.name.lower()
-                or (f.display_name and q in f.display_name.lower())
-                or q in hex(f.address)
-            ]
+            if regex:
+                pat = re.compile(query, re.IGNORECASE)
+                fns = [
+                    f
+                    for f in fns
+                    if pat.search(f.name)
+                    or (f.display_name and pat.search(f.display_name))
+                    or pat.search(hex(f.address))
+                ]
+            else:
+                q = query.lower()
+                fns = [
+                    f
+                    for f in fns
+                    if q in f.name.lower()
+                    or (f.display_name and q in f.display_name.lower())
+                    or q in hex(f.address)
+                ]
         if min_addr is not None:
             fns = [f for f in fns if f.address >= min_addr]
         if max_addr is not None:
@@ -525,6 +649,7 @@ class RikuneEngine:
         *,
         backend: str = "auto",
         include_disasm: bool = False,
+        max_chars: int | None = None,
     ) -> DecompileResult:
         sample = self.workspace.resolve(sample_id_or_path)
         be = self.backends.get(backend)
@@ -533,7 +658,38 @@ class RikuneEngine:
         res = be.decompile(path, sample.sha256, resolved_target, include_disasm=include_disasm)
         anns = self.store.list_annotations(sample.sha256)
         known = be.list_functions(path, sample.sha256)
-        return apply_overlay_to_decompile(res, anns, known_functions=known)
+        overlaid = apply_overlay_to_decompile(res, anns, known_functions=known)
+        overlaid = _prepend_disasm_digest(overlaid)
+        if max_chars is not None and max_chars > 0 and len(overlaid.pseudocode) > max_chars:
+            truncated = (
+                overlaid.pseudocode[:max_chars]
+                + f"\n; ... [truncated {len(overlaid.pseudocode) - max_chars} chars; use disasm <addr> for specific ranges]"
+            )
+            overlaid = overlaid.model_copy(update={"pseudocode": truncated})
+        return overlaid
+
+    def crypto_transform(
+        self,
+        *,
+        algorithm: str,
+        operation: Literal["encrypt", "decrypt"],
+        data: bytes,
+        key: bytes,
+        iv: bytes | None = None,
+        rounds: int | None = None,
+        counter: int = 0,
+        word_endian: Literal["big", "little"] | None = None,
+    ) -> CryptoTransformResult:
+        return crypto_transform(
+            algorithm=algorithm,
+            operation=operation,
+            data=data,
+            key=key,
+            iv=iv,
+            rounds=rounds,
+            counter=counter,
+            word_endian=word_endian,
+        )
 
     def xrefs(
         self,

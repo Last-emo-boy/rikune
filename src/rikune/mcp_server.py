@@ -63,6 +63,7 @@ _TOOL_CATALOG: tuple[dict[str, Any], ...] = (
     {"name": "resolve_api_hashes", "category": "verify", "tags": ["hash", "ror13", "djb2", "fnv1a", "api", "obfuscation"], "summary": "Resolve hidden 32-bit API hashes statically or dynamically via Unicorn custom-hash emulation."},
     {"name": "solve_symbolic", "category": "verify", "tags": ["angr", "symbolic", "path", "crackme"], "summary": "Solve execution paths with angr and cross-verify candidate inputs in Unicorn."},
     {"name": "solve_z3", "category": "verify", "tags": ["z3", "smt", "constraints", "keygen", "bitvector"], "summary": "Solve bitvector SMT-LIB2 constraints directly via Z3."},
+    {"name": "crypto_transform", "category": "verify", "tags": ["crypto", "decrypt", "encrypt", "aes", "sm4", "chacha20", "rc4", "xtea", "tea", "rc5", "xor"], "summary": "Run verified pure-Python standard cipher encrypt/decrypt (AES, SM4, ChaCha20, RC4, XTEA, TEA, RC5, XOR)."},
     {"name": "job_manage", "category": "jobs", "tags": ["async", "job", "ghidra", "index"], "summary": "Start or poll background jobs such as headless Ghidra indexing."},
     {"name": "artifact_read", "category": "jobs", "tags": ["artifact", "pagination", "truncated"], "summary": "Read persisted or truncated tool outputs in paginated slices."},
     {"name": "tool_search", "category": "jobs", "tags": ["search", "discover", "help", "intent"], "summary": "Find Rikune tools by natural-language intent, tag, or category."},
@@ -328,6 +329,8 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
         sample: str,
         backend: str = "auto",
         query: str | None = None,
+        regex: bool = False,
+        exclude_stdlib: bool = False,
         include_imports: bool = False,
         sort_by: Literal["score", "address", "size"] = "score",
         min_addr: str | int | None = None,
@@ -345,6 +348,8 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
                 resolved.sha256,
                 backend=backend,
                 query=query,
+                regex=regex,
+                exclude_stdlib=exclude_stdlib,
                 include_imports=include_imports,
                 sort_by=sort_by,
                 min_addr=lo,
@@ -728,6 +733,36 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
             variables=variables,
             smt2_assertions=smt2_assertions,
             bitwidth=bitwidth,
+        ).model_dump()
+
+    @server.tool(name="crypto_transform", annotations=READ_ONLY)
+    def crypto_transform_tool(
+        algorithm: str,
+        operation: Literal["encrypt", "decrypt"],
+        data_hex: str,
+        key_hex: str,
+        iv_hex: str | None = None,
+        rounds: int | None = None,
+        counter: int = 0,
+        word_endian: Literal["big", "little"] | None = None,
+    ) -> dict[str, Any]:
+        """Run verified pure-Python standard cipher encrypt/decrypt (aes-ecb/cbc/ctr, sm4-ecb/cbc, chacha20, rc4, xtea-ecb/cbc, tea-ecb, rc5-ecb/cbc, xor)."""
+        raw_data = bytes.fromhex(data_hex.strip().removeprefix("0x").replace(" ", ""))
+        raw_key = bytes.fromhex(key_hex.strip().removeprefix("0x").replace(" ", ""))
+        raw_iv = (
+            bytes.fromhex(iv_hex.strip().removeprefix("0x").replace(" ", ""))
+            if iv_hex is not None
+            else None
+        )
+        return eng.crypto_transform(
+            algorithm=algorithm,
+            operation=operation,
+            data=raw_data,
+            key=raw_key,
+            iv=raw_iv,
+            rounds=rounds,
+            counter=counter,
+            word_endian=word_endian,
         ).model_dump()
 
     # ------------------------------------------------------------------

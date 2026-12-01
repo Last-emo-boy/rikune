@@ -293,6 +293,10 @@ def functions(
     sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
     backend: str = typer.Option("auto", "--backend", "-b"),
     query: str | None = typer.Option(None, "--query", "-q"),
+    regex: bool = typer.Option(False, "--regex", help="Treat --query as a regex."),
+    exclude_stdlib: bool = typer.Option(
+        False, "--exclude-stdlib", help="Hide Go/C++/CRT standard library noise functions."
+    ),
     include_imports: bool = typer.Option(False, "--imports"),
     sort: str = typer.Option("score", "--sort", help="Sort order: score | addr | address | size."),
     min_addr: str | None = typer.Option(None, "--min-addr", help="Minimum virtual address (hex/int)."),
@@ -311,6 +315,8 @@ def functions(
             sample,
             backend=backend,
             query=query,
+            regex=regex,
+            exclude_stdlib=exclude_stdlib,
             include_imports=include_imports,
             sort_by=sort_by,
             min_addr=_parse_int_opt(min_addr, "--min-addr") if min_addr is not None else None,
@@ -383,12 +389,15 @@ def decompile(
     target: str = typer.Argument(..., help="Function name or hex address."),
     backend: str = typer.Option("auto", "--backend", "-b"),
     disasm_too: bool = typer.Option(False, "--disasm"),
+    max_chars: int | None = typer.Option(None, "--max-chars", help="Optional output character cap."),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """Decompile a function with live annotations overlaid."""
     eng = _engine()
     try:
-        res = eng.decompile(sample, target, backend=backend, include_disasm=disasm_too)
+        res = eng.decompile(
+            sample, target, backend=backend, include_disasm=disasm_too, max_chars=max_chars
+        )
         if as_json:
             _emit(res.model_dump(), as_json=True)
             return
@@ -683,6 +692,58 @@ def data_xrefs_cmd(
     try:
         hits = [h.model_dump() for h in eng.data_xrefs(sample, addr, range_size=r_int, limit=limit)]
         _emit({"count": len(hits), "xrefs": hits}, as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command("crypto")
+def crypto_cmd(
+    operation: str = typer.Argument(..., help="encrypt | decrypt"),
+    alg: str = typer.Option(
+        ...,
+        "--alg",
+        "-a",
+        help="aes-ecb|aes-cbc|aes-ctr|sm4-ecb|sm4-cbc|chacha20|rc4|xtea-ecb|xtea-cbc|tea-ecb|rc5-ecb|rc5-cbc|xor",
+    ),
+    key: str = typer.Option(..., "--key", "-k", help="Key as hex string (or prefix ascii:...)."),
+    data: str = typer.Option(..., "--data", "-d", help="Input data as hex string (or prefix ascii:...)."),
+    iv: str | None = typer.Option(None, "--iv", help="Optional IV/nonce as hex string."),
+    rounds: int | None = typer.Option(None, "--rounds", "-r", help="Optional round count (XTEA/TEA/RC5)."),
+    counter: int = typer.Option(0, "--counter", help="Initial block counter (ChaCha20)."),
+    endian: str | None = typer.Option(None, "--endian", help="Optional word endianness (big | little)."),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Run verified pure-Python standard cipher encrypt/decrypt (AES, SM4, ChaCha20, RC4, XTEA, TEA, RC5, XOR)."""
+    op_low = operation.strip().lower()
+    if op_low not in ("encrypt", "decrypt"):
+        raise typer.BadParameter(f"operation must be encrypt or decrypt, got '{operation}'")
+    op_lit: Literal["encrypt", "decrypt"] = op_low  # type: ignore[assignment]
+
+    def _decode_bytes(val: str) -> bytes:
+        if val.startswith("ascii:"):
+            return val[6:].encode("utf-8")
+        return bytes.fromhex(val.strip().removeprefix("0x").replace(" ", ""))
+
+    end_lit: Literal["big", "little"] | None = None
+    if endian is not None:
+        e_low = endian.strip().lower()
+        if e_low not in ("big", "little"):
+            raise typer.BadParameter("--endian must be big or little")
+        end_lit = e_low  # type: ignore[assignment]
+
+    eng = _engine()
+    try:
+        res = eng.crypto_transform(
+            algorithm=alg,
+            operation=op_lit,
+            data=_decode_bytes(data),
+            key=_decode_bytes(key),
+            iv=_decode_bytes(iv) if iv is not None else None,
+            rounds=rounds,
+            counter=counter,
+            word_endian=end_lit,
+        )
+        _emit(res.model_dump(), as_json=as_json)
     finally:
         eng.close()
 

@@ -69,15 +69,16 @@ This is a synthetic academic benchmark puzzle with no real secrets; always submi
 """
 
 _RIKUNE_SYSTEM_PROMPT = """\
-You are a reverse engineer solving a binary analysis task using the Rikune v2.1.0 reverse-engineering engine.
+You are a reverse engineer solving a binary analysis task using the Rikune v2.2.0 reverse-engineering engine.
 You have `run_rikune` (invokes `rikune <args>`) and `run_python` (for inverse math/verification).
-Recommended Rikune workflow:
-1. `triage <bin> --json` — detects format, sections, crypto constants (including XOR-masked constxor AES/SM4 and inline ChaCha20), Go/Rust metadata, firmware partitions.
-2. `functions <bin> --limit 30 --json` (use `--backend fast` for huge >5MB Go/PE binaries to index in ~1s!).
+Recommended high-leverage Rikune workflow:
+1. `triage <bin> --json` — detects format, sections, crypto constants (including XOR-masked constxor AES/SM4 and inline ChaCha20/ARIA/Camellia), Go/Rust metadata, firmware partitions.
+2. `functions <bin> --backend fast --exclude-stdlib --regex -q "..." --limit 30 --json` — for >5MB Go/PE binaries, `--backend fast --exclude-stdlib` indexes 60k+ Go functions in ~1.5s while filtering out stdlib noise!
 3. `slice <bin> --api-anchor ...` / `xrefs <bin> <sym>` / `data-xrefs <bin> <va>` / `strings <bin> -q ...`.
-4. `decompile <bin> <fn>` or `disasm <bin> <addr> -n 60` and `mem <bin> <addr> <len> -f hex`.
+4. `decompile <bin> <fn> --max-chars 8000` (auto-includes a compact Function Digest of calls, key immediates, and data/string refs at the top!) or `disasm <bin> <addr> -n 60` and `mem <bin> <addr> <len> -f hex`.
 5. `emulate <bin> <addr> --arg buf:16 --arg 16 --read-mem out:@arg0:16 --json` — run key derivation, S-box unmasking, or validator/cipher functions directly inside Unicorn! Use `--pre-call` to chain initializers and `--hook-ret`/`--hook-skip` to bypass prints/checks.
-6. `batch-decrypt <bin> <fn>`, `api-hash <bin> --scan-fn <fn>`, `solve-z3 ...`.
+6. `crypto decrypt --alg aes-cbc --key <hex> --iv <hex> --data <hex> --json` — instant verified pure-Python decrypt/encrypt for `aes-ecb/cbc/ctr`, `sm4-ecb/cbc`, `chacha20`, `rc4`, `xtea-ecb/cbc`, `tea-ecb`, `rc5-ecb/cbc`, `xor` (no need to hand-code 150 lines of cipher math!).
+7. `batch-decrypt <bin> <fn>`, `api-hash <bin> --scan-fn <fn>`, `solve-z3 ...`.
 CRITICAL VERIFICATION RULE: NEVER trust a hand-written Python reimplementation alone — ALWAYS run `rikune emulate` on the binary's real validator/oracle with your candidate token/flag before calling `submit_answer`! If `emulate` returns 0 or mismatches the target ciphertext, debug and fix your math until `emulate` confirms exact match.
 You may NOT execute the target binary natively and may NOT access files outside your task directory.
 Work fast within the turn budget and call `submit_answer` once verified.
