@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.3.1 — Standalone Single-File Binary Packaging Fix (`--collect-data rikune`)
+
+- **PyInstaller Standalone Packaging (`.github/workflows/release.yml`)**: Include `--collect-data rikune` (so `rikune/verify/data/api_names.txt` is bundled into single-file executables) and normalize Windows `--name` without double `.exe` suffix.
+
 ## 2.3.0 — Business, Software, Mobile, Protocol & Frontend JS RE (Zero-Venv, Single-Binary Releases)
 
 Zero new mandatory dependencies — every new core capability runs in-process in pure Python, plus automated single-file executable builds for Linux, macOS, and Windows:

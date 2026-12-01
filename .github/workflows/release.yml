@@ -86,12 +86,15 @@ jobs:
         include:
           - os: ubuntu-latest
             label: linux-x86_64
+            bin_name: rikune-linux-x86_64
             asset: rikune-linux-x86_64
           - os: macos-latest
             label: macos-arm64
+            bin_name: rikune-macos-arm64
             asset: rikune-macos-arm64
           - os: windows-latest
             label: windows-x86_64
+            bin_name: rikune-windows-x86_64
             asset: rikune-windows-x86_64.exe
     runs-on: ${{ matrix.os }}
     steps:
@@ -108,7 +111,8 @@ jobs:
           uv sync --python 3.12
           uv run --with pyinstaller pyinstaller \
             --onefile \
-            --name "${{ matrix.asset }}" \
+            --name "${{ matrix.bin_name }}" \
+            --collect-data rikune \
             --collect-all unicorn \
             --collect-all capstone \
             --collect-all yara_x \
