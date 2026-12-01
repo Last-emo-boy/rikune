@@ -87,17 +87,17 @@ flowchart LR
 
 ```bash
 # Option A: Standalone single-file binary (zero Python / zero venv — download & run!)
-#   Linux x86_64 : https://github.com/Last-emo-boy/rikune/releases/download/v2.3.1/rikune-linux-x86_64
-#   macOS arm64  : https://github.com/Last-emo-boy/rikune/releases/download/v2.3.1/rikune-macos-arm64
-#   Windows x64  : https://github.com/Last-emo-boy/rikune/releases/download/v2.3.1/rikune-windows-x86_64.exe
+#   Linux x86_64 : https://github.com/Last-emo-boy/rikune/releases/download/v2.3.2/rikune-linux-x86_64
+#   macOS arm64  : https://github.com/Last-emo-boy/rikune/releases/download/v2.3.2/rikune-macos-arm64
+#   Windows x64  : https://github.com/Last-emo-boy/rikune/releases/download/v2.3.2/rikune-windows-x86_64.exe
 
 # Option B: Install globally via uv tool (zero manual venv, Python 3.11–3.13)
 uv tool install --python 3.12 \
-  https://github.com/Last-emo-boy/rikune/releases/download/v2.3.1/rikune-2.3.1-py3-none-any.whl
+  https://github.com/Last-emo-boy/rikune/releases/download/v2.3.2/rikune-2.3.2-py3-none-any.whl
 
 # Optional: include Z3 symbolic constraint solving
 uv tool install --python 3.12 --with z3-solver \
-  https://github.com/Last-emo-boy/rikune/releases/download/v2.3.1/rikune-2.3.1-py3-none-any.whl
+  https://github.com/Last-emo-boy/rikune/releases/download/v2.3.2/rikune-2.3.2-py3-none-any.whl
 
 # Verify detected backends (fast built-in, rizin, ghidra, bridge), unpackers, and verification engines
 rikune status
@@ -107,8 +107,8 @@ rikune status
 <summary><strong>Option B: Docker (isolated analysis with Rizin 0.9.1 + UPX 5.3.1 pre-installed)</strong></summary>
 
 ```bash
-docker pull ghcr.io/last-emo-boy/rikune:2.3.1
-docker run --rm ghcr.io/last-emo-boy/rikune:2.3.1 status
+docker pull ghcr.io/last-emo-boy/rikune:2.3.2
+docker run --rm ghcr.io/last-emo-boy/rikune:2.3.2 status
 ```
 
 </details>

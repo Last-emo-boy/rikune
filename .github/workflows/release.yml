@@ -160,14 +160,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd dist
-          sha256sum *.whl *.tar.gz rikune-* > SHA256SUMS.txt
+          rm -f SHA256SUMS.txt
+          sha256sum *.whl *.tar.gz rikune-linux-* rikune-macos-* rikune-windows-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
           cd ..
           TAG="${GITHUB_REF_NAME}"
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
             TAG="${{ inputs.tag }}"
           fi
-          ASSETS=(dist/*.whl dist/*.tar.gz dist/rikune-* dist/SHA256SUMS.txt)
+          ASSETS=(dist/*.whl dist/*.tar.gz dist/rikune-linux-* dist/rikune-macos-* dist/rikune-windows-* dist/SHA256SUMS.txt)
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" "${ASSETS[@]}" --clobber
           else

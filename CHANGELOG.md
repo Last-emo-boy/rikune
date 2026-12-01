@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.3.2 — Release Asset Deduplication & PyPI Metadata Polish
+
+- **GitHub Release CI (`.github/workflows/release.yml`)**: Deduplicate release asset globs (`rikune-linux-*`, `rikune-macos-*`, `rikune-windows-*`) so wheel/sdist are never uploaded twice alongside standalone binaries.
+- **PyPI Metadata (`pyproject.toml`)**: Add PyPI trove classifiers and `[project.urls]` (`Homepage`, `Repository`, `Issues`, `Changelog`) ready for official PyPI Trusted Publishing.
+
 ## 2.3.1 — Standalone Single-File Binary Packaging Fix (`--collect-data rikune`)
 
 - **PyInstaller Standalone Packaging (`.github/workflows/release.yml`)**: Include `--collect-data rikune` (so `rikune/verify/data/api_names.txt` is bundled into single-file executables) and normalize Windows `--name` without double `.exe` suffix.

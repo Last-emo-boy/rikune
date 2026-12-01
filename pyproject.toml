@@ -4,13 +4,29 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rikune"
-version = "2.3.1"
+version = "2.3.2"
 description = "Verified reverse-engineering core engine: static analysis, call-graph slicing, multi-backend decompilation, and micro-emulation/symbolic verification via CLI and MCP."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11,<3.14"
 authors = [
   { name = "Last-emo-boy" },
+]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Information Technology",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Security",
+  "Topic :: Software Development :: Disassemblers",
 ]
 keywords = [
   "reverse-engineering",
@@ -32,6 +48,12 @@ dependencies = [
   "unicorn>=2.1.1",
   "yara-x>=0.12.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Last-emo-boy/rikune"
+Repository = "https://github.com/Last-emo-boy/rikune"
+Issues = "https://github.com/Last-emo-boy/rikune/issues"
+Changelog = "https://github.com/Last-emo-boy/rikune/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 symbolic = [

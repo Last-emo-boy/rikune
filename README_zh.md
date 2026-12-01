@@ -87,17 +87,17 @@ flowchart LR
 
 ```bash
 # 方式 A：单文件独立可执行程序（零 Python / 零虚拟环境，下载直接运行！）
-#   Linux x86_64 : https://github.com/Last-emo-boy/rikune/releases/download/v2.3.1/rikune-linux-x86_64
-#   macOS arm64  : https://github.com/Last-emo-boy/rikune/releases/download/v2.3.1/rikune-macos-arm64
-#   Windows x64  : https://github.com/Last-emo-boy/rikune/releases/download/v2.3.1/rikune-windows-x86_64.exe
+#   Linux x86_64 : https://github.com/Last-emo-boy/rikune/releases/download/v2.3.2/rikune-linux-x86_64
+#   macOS arm64  : https://github.com/Last-emo-boy/rikune/releases/download/v2.3.2/rikune-macos-arm64
+#   Windows x64  : https://github.com/Last-emo-boy/rikune/releases/download/v2.3.2/rikune-windows-x86_64.exe
 
 # 方式 B：通过 uv tool 一键全局安装（无需手动建 venv，Python 3.11–3.13）
 uv tool install --python 3.12 \
-  https://github.com/Last-emo-boy/rikune/releases/download/v2.3.1/rikune-2.3.1-py3-none-any.whl
+  https://github.com/Last-emo-boy/rikune/releases/download/v2.3.2/rikune-2.3.2-py3-none-any.whl
 
 # 可选：顺带安装 Z3 位向量约束求解支持
 uv tool install --python 3.12 --with z3-solver \
-  https://github.com/Last-emo-boy/rikune/releases/download/v2.3.1/rikune-2.3.1-py3-none-any.whl
+  https://github.com/Last-emo-boy/rikune/releases/download/v2.3.2/rikune-2.3.2-py3-none-any.whl
 
 # 检查内置 fast 后端、rizin / ghidra / bridge 与验证引擎状态
 rikune status
@@ -107,8 +107,8 @@ rikune status
 <summary><strong>方式 B：Docker 隔离运行（内置 Rizin 0.9.1 + UPX 5.3.1，推荐分析真实恶意样本）</strong></summary>
 
 ```bash
-docker pull ghcr.io/last-emo-boy/rikune:2.3.1
-docker run --rm ghcr.io/last-emo-boy/rikune:2.3.1 status
+docker pull ghcr.io/last-emo-boy/rikune:2.3.2
+docker run --rm ghcr.io/last-emo-boy/rikune:2.3.2 status
 ```
 
 </details>
