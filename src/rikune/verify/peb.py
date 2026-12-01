@@ -56,7 +56,7 @@ SYNTHETIC_MOD_STRIDE = 0x1_0000
 SYNTHETIC_DLL_IMAGE_SIZE = 0x8000  # 32 KiB per synthetic DLL (fits in SYNTHETIC_MOD_STRIDE)
 SYNTHETIC_EXPORT_DIR_RVA = 0x1000
 SYNTHETIC_TRAMPOLINE_RVA = 0x2000
-SYNTHETIC_TRAMPOLINE_STRIDE = 16
+SYNTHETIC_TRAMPOLINE_STRIDE = 32
 
 BCRYPT_ALG_HANDLE_HMAC_FLAG = 0x0000_0008
 STATUS_SUCCESS = 0
@@ -101,6 +101,8 @@ KERNEL32_EXPORTS: tuple[str, ...] = tuple(
             "CloseHandle",
             "FreeLibrary",
             "ExitProcess",
+            "TerminateProcess",
+            "TerminateThread",
             "lstrlenA",
             "lstrlenW",
             "SetUnhandledExceptionFilter",
@@ -109,7 +111,13 @@ KERNEL32_EXPORTS: tuple[str, ...] = tuple(
             "GetModuleFileNameA",
             "GetModuleFileNameW",
             "HeapAlloc",
+            "HeapFree",
             "GetProcessHeap",
+            "FlsAlloc",
+            "FlsGetValue",
+            "FlsSetValue",
+            "FlsFree",
+            "RaiseException",
             "InitializeSRWLock",
             "AcquireSRWLockExclusive",
             "ReleaseSRWLockExclusive",
@@ -127,12 +135,15 @@ NTDLL_EXPORTS: tuple[str, ...] = tuple(
         {
             "NtSetInformationThread",
             "NtQueryInformationProcess",
+            "NtGetContextThread",
+            "NtContinue",
             "NtAllocateVirtualMemory",
             "NtProtectVirtualMemory",
             "NtWriteVirtualMemory",
             "NtClose",
             "RtlAddVectoredExceptionHandler",
             "RtlRemoveVectoredExceptionHandler",
+            "RtlPcToFileHeader",
             "RtlZeroMemory",
             "RtlCopyMemory",
             "NtDelayExecution",
@@ -292,6 +303,10 @@ def _populate_kuser_shared_data(uc: Uc, map_range: Callable[[int, int], None]) -
             map_range(KUSER_SHARED_DATA_ADDR, PAGE_SIZE)
     buf = bytearray(PAGE_SIZE)
     struct.pack_into("<I", buf, 0x004, 0x0FA0_0000)  # TickCountMultiplier
+    # InterruptTime (KSYSTEM_TIME at +0x08: LowPart, High1Time, High2Time)
+    struct.pack_into("<III", buf, 0x008, 0x0010_0000, 1, 1)
+    # SystemTime (KSYSTEM_TIME at +0x14: non-zero Windows FILETIME ~2026)
+    struct.pack_into("<III", buf, 0x014, 0x2000_0000, 0x01DC_0000, 0x01DC_0000)
     struct.pack_into("<I", buf, 0x260, 19045)  # NtBuildNumber (Windows 10 22H2)
     struct.pack_into("<I", buf, 0x264, 1)  # NtProductType (NtProductWinNt)
     buf[0x268] = 1  # ProductTypeIsValid
@@ -335,6 +350,7 @@ def _populate_teb_peb_64(
     stack_base: int,
     stack_top: int,
     tls_addr: int,
+    heap_base: int = 0x6000_0000_0000,
 ) -> None:
     """Write 64-bit Windows TEB, TLS array, and PEB fields."""
     tls_slot_0 = tls_addr + 0x100
@@ -349,11 +365,18 @@ def _populate_teb_peb_64(
     uc.mem_write(teb_addr + 0x58, struct.pack("<Q", tls_addr))
     uc.mem_write(teb_addr + 0x60, struct.pack("<Q", peb_addr))
 
+    heaps_array_addr = tls_addr + 0x200
+    uc.mem_write(heaps_array_addr, struct.pack("<Q", heap_base))
+
     uc.mem_write(peb_addr + 0x02, b"\x00")  # BeingDebugged = 0
     uc.mem_write(peb_addr + 0x10, struct.pack("<Q", img_base))
     uc.mem_write(peb_addr + 0x18, struct.pack("<Q", ldr_addr))
+    uc.mem_write(peb_addr + 0x30, struct.pack("<Q", heap_base))  # ProcessHeap
     uc.mem_write(peb_addr + 0x68, struct.pack("<I", 0))  # NtGlobalFlag = 0
     uc.mem_write(peb_addr + 0xBC, struct.pack("<I", 0))  # Win64 NtGlobalFlag = 0
+    uc.mem_write(peb_addr + 0xE8, struct.pack("<I", 1))  # NumberOfHeaps = 1
+    uc.mem_write(peb_addr + 0xEC, struct.pack("<I", 16))  # MaximumNumberOfHeaps = 16
+    uc.mem_write(peb_addr + 0xF0, struct.pack("<Q", heaps_array_addr))  # ProcessHeaps
 
 
 def _populate_ldr_64(
@@ -476,19 +499,27 @@ def _build_synthetic_dll_image(
         slot_addr = allocate_stub(api_name) if allocate_stub is not None else None
         if slot_addr is not None:
             if is_64:
-                # movabs rax, <slot_addr>; jmp rax; nop * 4
-                tramp = b"\x48\xb8" + struct.pack("<Q", slot_addr) + b"\xff\xe0" + b"\x90" * 4
+                if dll_name.lower() == "ntdll.dll" and api_name.startswith(("Nt", "Zw")):
+                    # Realistic Win10 x64 ntdll syscall prologue: mov r10, rcx; mov eax, <ssn>
+                    # followed by movabs rax, <slot_addr>; jmp rax; NOP padding (zero 0xCC bytes).
+                    ssn = 0x10 + idx
+                    tramp = (
+                        b"\x4c\x8b\xd1\xb8"
+                        + struct.pack("<I", ssn)
+                        + b"\x48\xb8"
+                        + struct.pack("<Q", slot_addr)
+                        + b"\xff\xe0"
+                    )
+                else:
+                    # movabs rax, <slot_addr>; jmp rax; NOP padding (zero 0xCC bytes).
+                    tramp = b"\x48\xb8" + struct.pack("<Q", slot_addr) + b"\xff\xe0"
+                tramp = tramp.ljust(SYNTHETIC_TRAMPOLINE_STRIDE, b"\x90")
             else:
-                # mov eax, <slot_addr>; jmp eax; nop * 9
                 tramp = (
-                    b"\xb8"
-                    + struct.pack("<I", slot_addr & 0xFFFF_FFFF)
-                    + b"\xff\xe0"
-                    + b"\x90" * 9
-                )
+                    b"\xb8" + struct.pack("<I", slot_addr & 0xFFFF_FFFF) + b"\xff\xe0"
+                ).ljust(SYNTHETIC_TRAMPOLINE_STRIDE, b"\x90")
         else:
-            # xor eax, eax; ret; nop * 13
-            tramp = b"\x31\xc0\xc3" + b"\x90" * 13
+            tramp = b"\x31\xc0\xc3".ljust(SYNTHETIC_TRAMPOLINE_STRIDE, b"\x90")
         img[tramp_rva : tramp_rva + len(tramp)] = tramp
 
     export_dir_size = str_rva - SYNTHETIC_EXPORT_DIR_RVA
@@ -988,7 +1019,7 @@ def _normalize_bcrypt_alg(raw_alg: str) -> str:
 def _stub_bcrypt_open_algorithm_provider(eng: StubEngine, _uc: Uc) -> int:
     ph_alg = eng.read_arg(0)
     psz_alg_id = eng.read_arg(1)
-    dw_flags = eng.read_arg(3)
+    dw_flags = eng.read_arg(3) & 0xFFFF_FFFF
     alg_name = _normalize_bcrypt_alg(eng.read_wstr(psz_alg_id)) if psz_alg_id != 0 else "SHA256"
     if not alg_name:
         alg_name = "SHA256"
@@ -1013,7 +1044,7 @@ def _stub_bcrypt_get_property(eng: StubEngine, _uc: Uc) -> int:
     h_obj = eng.read_arg(0)
     psz_prop = eng.read_arg(1)
     pb_output = eng.read_arg(2)
-    cb_output = eng.read_arg(3)
+    cb_output = eng.read_arg(3) & 0xFFFF_FFFF
     pcb_result = eng.read_arg(4)
 
     obj = eng.bcrypt_algs.get(h_obj) or eng.bcrypt_hashes.get(h_obj)
@@ -1064,7 +1095,7 @@ def _stub_bcrypt_create_hash(eng: StubEngine, uc: Uc) -> int:
         cb_secret = 0
         with contextlib.suppress(UcError):
             pb_secret = eng.read_arg(4)
-            cb_secret = eng.read_arg(5)
+            cb_secret = eng.read_arg(5) & 0xFFFF_FFFF
         secret = b""
         if pb_secret != 0 and cb_secret > 0:
             with contextlib.suppress(UcError):
@@ -1090,7 +1121,7 @@ def _stub_bcrypt_create_hash(eng: StubEngine, uc: Uc) -> int:
 def _stub_bcrypt_hash_data(eng: StubEngine, uc: Uc) -> int:
     h_hash = eng.read_arg(0)
     pb_input = eng.read_arg(1)
-    cb_input = eng.read_arg(2)
+    cb_input = eng.read_arg(2) & 0xFFFF_FFFF
     entry = eng.bcrypt_hashes.get(h_hash)
     if entry is None:
         return STATUS_INVALID_HANDLE
@@ -1103,7 +1134,7 @@ def _stub_bcrypt_hash_data(eng: StubEngine, uc: Uc) -> int:
 def _stub_bcrypt_finish_hash(eng: StubEngine, _uc: Uc) -> int:
     h_hash = eng.read_arg(0)
     pb_output = eng.read_arg(1)
-    cb_output = eng.read_arg(2)
+    cb_output = eng.read_arg(2) & 0xFFFF_FFFF
     entry = eng.bcrypt_hashes.get(h_hash)
     if entry is None:
         return STATUS_INVALID_HANDLE
@@ -1121,11 +1152,59 @@ def _stub_bcrypt_destroy_hash(eng: StubEngine, _uc: Uc) -> int:
 
 def _stub_bcrypt_gen_random(eng: StubEngine, _uc: Uc) -> int:
     pb_buffer = eng.read_arg(1)
-    cb_buffer = eng.read_arg(2)
+    cb_buffer = eng.read_arg(2) & 0xFFFF_FFFF
     if pb_buffer != 0 and cb_buffer > 0:
         n = min(cb_buffer, 4 * 1024 * 1024)
         eng.write_mem(pb_buffer, eng.next_rng_bytes(n))
     return STATUS_SUCCESS
+
+
+def _stub_nt_get_context_thread(eng: StubEngine, _uc: Uc) -> int:
+    ctx_ptr = eng.read_arg(1)
+    if ctx_ptr != 0:
+        with contextlib.suppress(UcError):
+            if eng.is_64:
+                eng.write_mem(ctx_ptr + 0x48, b"\x00" * 0x30)  # DR0..DR7
+            else:
+                eng.write_mem(ctx_ptr + 0x04, b"\x00" * 0x18)
+    return STATUS_SUCCESS
+
+
+def _stub_rtl_pc_to_file_header(eng: StubEngine, _uc: Uc) -> int:
+    base_out = eng.read_arg(1)
+    img_base = eng.peb_layout.image_base if eng.peb_layout is not None else eng.image_base
+    if base_out != 0:
+        with contextlib.suppress(UcError):
+            eng.write_mem(base_out, struct.pack(eng.ptr_fmt, img_base))
+    return img_base
+
+
+def _stub_fls_alloc(eng: StubEngine, _uc: Uc) -> int:
+    idx = len(eng.fls_slots) + 1
+    eng.fls_slots[idx] = 0
+    return idx
+
+
+def _stub_fls_get_value(eng: StubEngine, _uc: Uc) -> int:
+    idx = eng.read_arg(0) & 0xFFFF_FFFF
+    return eng.fls_slots.get(idx, 0)
+
+
+def _stub_fls_set_value(eng: StubEngine, _uc: Uc) -> int:
+    idx = eng.read_arg(0) & 0xFFFF_FFFF
+    eng.fls_slots[idx] = eng.read_arg(1)
+    return 1
+
+
+def _stub_fls_free(eng: StubEngine, _uc: Uc) -> int:
+    idx = eng.read_arg(0) & 0xFFFF_FFFF
+    eng.fls_slots.pop(idx, None)
+    return 1
+
+
+def _stub_terminate(eng: StubEngine, uc: Uc) -> int:
+    uc.emu_stop()
+    return 0
 
 
 WINAPI_STUBS: dict[str, StubHandler] = {
@@ -1162,16 +1241,27 @@ WINAPI_STUBS: dict[str, StubHandler] = {
     "GetProcAddress": _stub_get_proc_address,
     "NtSetInformationThread": _stub_return_zero,
     "NtQueryInformationProcess": _stub_nt_query_information_process,
+    "NtGetContextThread": _stub_nt_get_context_thread,
+    "NtContinue": _stub_return_zero,
     "NtClose": _stub_return_zero,
     "NtDelayExecution": _stub_return_zero,
     "RtlAddVectoredExceptionHandler": _stub_return_one,
     "RtlRemoveVectoredExceptionHandler": _stub_return_one,
+    "RtlPcToFileHeader": _stub_rtl_pc_to_file_header,
     "RtlZeroMemory": _stub_rtl_zero_memory,
     "RtlCopyMemory": _stub_rtl_copy_memory,
     "CreateThread": _stub_create_thread,
     "GetProcessHeap": _stub_get_process_heap,
     "HeapAlloc": _stub_heap_alloc,
+    "HeapFree": _stub_return_one,
+    "FlsAlloc": _stub_fls_alloc,
+    "FlsGetValue": _stub_fls_get_value,
+    "FlsSetValue": _stub_fls_set_value,
+    "FlsFree": _stub_fls_free,
+    "RaiseException": _stub_terminate,
     "ExitProcess": _stub_exit_process,
+    "TerminateProcess": _stub_terminate,
+    "TerminateThread": _stub_return_one,
     # SRWLock / ConditionVariable synchronization no-ops
     "InitializeSRWLock": _stub_return_zero,
     "AcquireSRWLockExclusive": _stub_return_zero,

@@ -678,6 +678,7 @@ def trace(
     regs: list[str] = typer.Option(None, "--regs", help="Registers to watch at breakpoints (or 'all')."),
     pre_call: list[str] = typer.Option(None, "--pre-call", help="Initializer function(s) to run first."),
     write_mem: list[str] = typer.Option(None, "--write-mem", help="Seed memory before run as ADDR:HEX."),
+    manual_iat: list[str] = typer.Option(None, "--manual-iat", help="Bind an IAT slot as ADDR:API."),
     hook_ret: list[str] = typer.Option(None, "--hook-ret", help="Non-invasive override ADDR=RETVAL."),
     hook_skip: list[str] = typer.Option(None, "--hook-skip", help="Non-invasive skip FROM_ADDR=TO_ADDR."),
     arg: list[str] = typer.Option(None, "--arg", "-a"),
@@ -694,6 +695,12 @@ def trace(
         parsed_args = [_parse_arg_value(a) for a in (arg or [])]
         pre_call_specs = [{"target": pc} for pc in (pre_call or [])]
         wmem_map = _parse_write_mem(write_mem)
+        iat_map: dict[int, str] = {}
+        for item in manual_iat or []:
+            if ":" not in item:
+                raise typer.BadParameter(f"Invalid --manual-iat '{item}'; expected ADDR:API")
+            a_s, api_s = item.split(":", 1)
+            iat_map[_parse_int_opt(a_s, "--manual-iat")] = api_s.strip()
 
         hret_map: dict[int, int] = {}
         for item in hook_ret or []:
@@ -719,6 +726,7 @@ def trace(
             end_address=end_int,
             args=parsed_args or None,
             write_memory=wmem_map,
+            manual_iat_map=iat_map or None,
             pre_calls=pre_call_specs or None,
             hook_returns=hret_map or None,
             hook_skips=hskip_map or None,
@@ -745,11 +753,27 @@ def unpack(
         eng.close()
 
 
+@app.command("diff")
+def diff_cmd(
+    sample_a: str = typer.Argument(..., help="Baseline sample SHA-256, prefix, or path."),
+    sample_b: str = typer.Argument(..., help="Target sample SHA-256, prefix, or path."),
+    backend: str = typer.Option("auto", "--backend", "-b"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Byte-aware function diff across two binaries."""
+    eng = _engine()
+    try:
+        res = eng.diff_binaries(sample_a, sample_b, backend=backend)
+        _emit(res.model_dump(), as_json=as_json)
+    finally:
+        eng.close()
+
+
 @app.command()
 def annotate(
     sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
     address: str = typer.Argument(..., help="Hex/int target address."),
-    kind: str = typer.Option("rename", "--kind", "-k", help="rename | comment | decoded_value | tag"),
+    kind: str = typer.Option("rename", "--kind", "-k", help="rename | comment | decoded_value | tag | type"),
     value: str = typer.Option(..., "--value", "-v"),
     verified: bool = typer.Option(False, "--verified"),
     as_json: bool = typer.Option(False, "--json"),

@@ -28,7 +28,7 @@ CarvedKind = Literal["pe", "elf", "macho", "zip", "gzip", "zstd", "xz", "encoded
 
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF?")
 _XREF_CHUNK_BYTES = 256 * 1024
-_DEFAULT_MAX_EXEC_BYTES = 4 * 1024 * 1024
+_DEFAULT_MAX_EXEC_BYTES = 12 * 1024 * 1024
 _MAX_CARVE_BYTES = 32 * 1024 * 1024
 _MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024
 _TEXT_LITERAL_RE = re.compile(rb"""b?(?:'([^'\r\n]{512,})'|"([^"\r\n]{512,})")""")
@@ -338,47 +338,58 @@ def find_data_xrefs(
             continue
         sec_limit = min(sec_end - sec_start, budget_left)
         adrp_pages: dict[str, int] = {}
-        pos = 0
 
-        while pos < sec_limit and len(hits) < limit:
-            chunk_end = min(sec_limit, pos + _XREF_CHUNK_BYTES)
-            chunk = data[sec_start + pos : sec_start + chunk_end]
-            chunk_va = sec.virtual_address + pos
-            last_end = pos
+        scan_starts = [0]
+        if (
+            meta.entry_point
+            and sec.virtual_address <= meta.entry_point < sec.virtual_address + (sec_end - sec_start)
+        ):
+            ep_rel = meta.entry_point - sec.virtual_address
+            if ep_rel > 0:
+                scan_starts.append(ep_rel)
 
-            for insn in cs.disasm(chunk, chunk_va):
-                last_end = (int(insn.address) - sec.virtual_address) + int(insn.size)
-                if insn.id == 0:
-                    adrp_pages.clear()
-                    continue
-                if cs.arch == CS_ARCH_X86:
-                    matched = _match_x86_data_xrefs(insn, target_va, end_va, bits)
-                else:
-                    matched = _match_arm64_data_xrefs(insn, adrp_pages, target_va, end_va)
+        for start_rel in scan_starts:
+            pos = start_rel
+            limit_end = sec_end - sec_start if start_rel > 0 else sec_limit
+            while pos < limit_end and len(hits) < limit:
+                chunk_end = min(limit_end, pos + _XREF_CHUNK_BYTES)
+                chunk = data[sec_start + pos : sec_start + chunk_end]
+                chunk_va = sec.virtual_address + pos
+                last_end = pos
 
-                for resolved_va, kind_note in matched:
-                    key = (int(insn.address), resolved_va)
-                    if key in seen:
+                for insn in cs.disasm(chunk, chunk_va):
+                    last_end = (int(insn.address) - sec.virtual_address) + int(insn.size)
+                    if insn.id == 0:
+                        adrp_pages.clear()
                         continue
-                    seen.add(key)
-                    delta = resolved_va - target_va
-                    comment = f"{kind_note} (+0x{delta:x})" if range_size > 1 else kind_note
-                    hits.append(
-                        DataXrefHit(
-                            insn_address=int(insn.address),
-                            target_address=resolved_va,
-                            mnemonic=insn.mnemonic,
-                            op_str=insn.op_str,
-                            section=sec.name,
-                            comment=comment,
+                    if cs.arch == CS_ARCH_X86:
+                        matched = _match_x86_data_xrefs(insn, target_va, end_va, bits)
+                    else:
+                        matched = _match_arm64_data_xrefs(insn, adrp_pages, target_va, end_va)
+
+                    for resolved_va, kind_note in matched:
+                        key = (int(insn.address), resolved_va)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        delta = resolved_va - target_va
+                        comment = f"{kind_note} (+0x{delta:x})" if range_size > 1 else kind_note
+                        hits.append(
+                            DataXrefHit(
+                                insn_address=int(insn.address),
+                                target_address=resolved_va,
+                                mnemonic=insn.mnemonic,
+                                op_str=insn.op_str,
+                                section=sec.name,
+                                comment=comment,
+                            )
                         )
-                    )
+                        if len(hits) >= limit:
+                            break
                     if len(hits) >= limit:
                         break
-                if len(hits) >= limit:
-                    break
 
-            pos = last_end if last_end > pos else chunk_end
+                pos = last_end if last_end > pos else chunk_end
         budget_left -= sec_limit
 
     return hits

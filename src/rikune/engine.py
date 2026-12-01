@@ -932,6 +932,8 @@ class RikuneEngine:
         args: list[Any] | None = None,
         registers: dict[str, int] | None = None,
         write_memory: dict[int, bytes] | None = None,
+        manual_iat_map: dict[int, str] | None = None,
+        auto_bind_imp_annotations: bool = True,
         pre_calls: list[dict[str, Any]] | None = None,
         hook_returns: dict[int, int] | None = None,
         hook_skips: dict[int, int] | None = None,
@@ -989,6 +991,12 @@ class RikuneEngine:
                     entry["end_address"] = _resolve_target_addr(entry["end_address"])
                 resolved_pre_calls.append(entry)
 
+        merged_iat: dict[int, str] = {}
+        if auto_bind_imp_annotations:
+            merged_iat.update(self._extract_imp_annotations(sample.sha256))
+        if manual_iat_map:
+            merged_iat.update(manual_iat_map)
+
         return trace_function(
             path,
             meta,
@@ -997,6 +1005,7 @@ class RikuneEngine:
             args=args,
             registers=registers,
             write_memory=write_memory,
+            manual_iat_map=merged_iat or None,
             pre_calls=resolved_pre_calls,
             hook_returns=hook_returns,
             hook_skips=hook_skips,

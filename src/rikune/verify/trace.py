@@ -68,12 +68,24 @@ _TRACE_X64_REG_MAP: dict[str, int] = {
     "r13": int(_x86_const.UC_X86_REG_R13),
     "r14": int(_x86_const.UC_X86_REG_R14),
     "r15": int(_x86_const.UC_X86_REG_R15),
+    "cs": int(_x86_const.UC_X86_REG_CS),
+    "ss": int(_x86_const.UC_X86_REG_SS),
+    "ds": int(_x86_const.UC_X86_REG_DS),
+    "es": int(_x86_const.UC_X86_REG_ES),
+    "fs": int(_x86_const.UC_X86_REG_FS),
+    "gs": int(_x86_const.UC_X86_REG_GS),
     "rflags": int(_x86_const.UC_X86_REG_EFLAGS),
     "eflags": int(_x86_const.UC_X86_REG_EFLAGS),
 }
 
 _TRACE_X86_REG_MAP: dict[str, int] = {
     **X86_REG_MAP,
+    "cs": int(_x86_const.UC_X86_REG_CS),
+    "ss": int(_x86_const.UC_X86_REG_SS),
+    "ds": int(_x86_const.UC_X86_REG_DS),
+    "es": int(_x86_const.UC_X86_REG_ES),
+    "fs": int(_x86_const.UC_X86_REG_FS),
+    "gs": int(_x86_const.UC_X86_REG_GS),
     "eflags": int(_x86_const.UC_X86_REG_EFLAGS),
 }
 
@@ -632,6 +644,7 @@ def trace_function(
     args: list[Any] | None = None,
     registers: dict[str, int] | None = None,
     write_memory: dict[int, bytes] | None = None,
+    manual_iat_map: dict[int, str] | None = None,
     pre_calls: list[dict[str, Any]] | None = None,
     breakpoints: list[int] | None = None,
     watch_regs: list[str] | None = None,
@@ -674,6 +687,13 @@ def trace_function(
     )
     if stub_engine is not None:
         stub_engine.install_binary_imports(parsed_bin, metadata)
+        if manual_iat_map:
+            ptr_fmt = "<Q" if is_64 else "<I"
+            for slot_va, api_name in manual_iat_map.items():
+                slot_addr = stub_engine.allocate_dynamic_stub(api_name)
+                if slot_addr is not None:
+                    _map_range_safe(uc, mapped, slot_va, 8 if is_64 else 4)
+                    uc.mem_write(slot_va, struct.pack(ptr_fmt, slot_addr))
     _apply_write_memory(uc, mapped, write_memory)
 
     return _run_trace_session(

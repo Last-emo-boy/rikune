@@ -1021,6 +1021,7 @@ def slice_call_graph(
     resolved_labels: list[str] = []
 
     def _register_seed(fn: FunctionInfo, *, is_anchor: bool = False) -> None:
+        by_addr.setdefault(fn.address, fn)
         if fn.address not in seed_addrs:
             seed_addrs.append(fn.address)
             resolved_labels.append(_fn_label(fn))

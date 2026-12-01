@@ -67,8 +67,8 @@ from rikune.verify.peb import (
 
 STUB_BASE_64 = 0x5FFE_0000_0000
 STUB_BASE_32 = 0x5FE0_0000
-STUB_SLOT_SIZE = 16
-STUB_CODE_SIZE = 0x4000  # 1024 stub slots
+STUB_SLOT_SIZE = 32
+STUB_CODE_SIZE = 0x8000  # 1024 stub slots (32B each, NOP-padded, zero 0xCC)
 STUB_DATA_SIZE = 0x1000  # Synthetic imported globals (canary, stdout/stderr/stdin)
 
 MAX_STR_LEN = 65536
@@ -287,6 +287,7 @@ class StubEngine:
         # Instance-scoped Windows CNG BCrypt state.
         self.bcrypt_algs: dict[int, dict[str, Any]] = {}
         self.bcrypt_hashes: dict[int, dict[str, Any]] = {}
+        self.fls_slots: dict[int, int] = {}
         self._next_bcrypt_alg_handle = 0xBC01_0001
         self._next_bcrypt_hash_handle = 0xBC02_0001
         self._rng_counter = 0

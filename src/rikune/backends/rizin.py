@@ -396,6 +396,8 @@ class RizinBackend:
         if raw_fn is not None:
             for ref in raw_fn.get("codexrefs") or []:
                 ref_addr = int(ref.get("addr", 0))
+                if ref_addr == 0:
+                    continue
                 fn_addr, fn_name = _containing_fn(ref_addr)
                 callers.append(
                     XrefEntry(
@@ -408,6 +410,8 @@ class RizinBackend:
                 )
             for ref in raw_fn.get("callrefs") or []:
                 dst = int(ref.get("addr", 0))
+                if dst == 0:
+                    continue
                 dst_addr, dst_name = _containing_fn(dst)
                 callees.append(
                     XrefEntry(

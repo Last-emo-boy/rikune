@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.0.1 — Final Exam A+ Polish (Win64 BCrypt HMAC, ntdll Syscall Prologues, PEB Heaps & CLI Parity)
+
+Driven by the full `v2.0.0` field exam on the 5.25 MB XYVM `crackme.exe`:
+
+- **Win64 `BCrypt*` 32-bit `ULONG` masking (`verify/peb.py`)**: Mask 32-bit `ULONG`/`DWORD` stack/register parameters (`cbSecret`, `cbInput`, `cbOutput`, `dwFlags`, `cbBuffer`) with `& 0xFFFFFFFF` so MSVC 32-bit stack writes with stale upper bits never corrupt HMAC-SHA256.
+- **Stealthier Synthetic DLLs & Stubs (`verify/peb.py`, `verify/stubs.py`)**: Emit realistic Win10 x64 `ntdll.dll` syscall prologues (`4c 8b d1 b8 <ssn>`), bump stub/trampoline stride to 32 bytes with pure `0x90` NOP padding (zero `0xCC`), populate `KUSER_SHARED_DATA` `InterruptTime`/`SystemTime` and PEB `ProcessHeap`/`NumberOfHeaps`/`ProcessHeaps`, and add `TerminateProcess`/`TerminateThread`/`NtGetContextThread`/`NtContinue`/`RtlPcToFileHeader`/`HeapFree`/`Fls*`/`RaiseException` stubs.
+- **Slicer, Xrefs & Rizin Fixes (`graph/slicer.py`, `static/pattern.py`, `backends/rizin.py`)**: Register synthetic `code_*`/`pdata_*` string-anchor seeds into `by_addr` so `slice --string-anchor` never returns empty; expand `data_xrefs` budget to 12 MiB with entry-point resync inside large encrypted sections; filter `addr == 0` noise from Rizin xrefs.
+- **CLI & Trace Parity (`cli.py`, `verify/trace.py`)**: Add `rikune diff`, `rikune trace --manual-iat`, segment registers (`cs`/`ss`/`ds`/`es`/`fs`/`gs`) in `trace --regs`, and document `type` in `rikune annotate --help`.
+
 ## 2.0.0 — Clean-Slate Rewrite (Verified Reverse-Engineering Core Engine)
 
 Rikune v2 is a ground-up architectural rewrite of the v1 TypeScript/Node monolith (preserved on git tag `v1-legacy`), shrinking the codebase by >97% while adding a verification-first execution loop.
