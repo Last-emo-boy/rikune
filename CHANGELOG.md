@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.3.0 — Business, Software, Mobile, Protocol & Frontend JS RE (Zero-Venv, Single-Binary Releases)
+
+Zero new mandatory dependencies — every new core capability runs in-process in pure Python, plus automated single-file executable builds for Linux, macOS, and Windows:
+
+- **Wave A — Software & Business Logic RE (`graph/lifter.py`, `static/rtti.py`, `static/heuristics.py`)**:
+  - Added zero-dep structured CFG pseudocode lifter (`decompile --lift` / `function_decompile(lift=True)`) lifting x86/ARM64 `cmp`/`test`/`cbz` predicates, inlining short leaf branches, resolving annotations/calls/strings, and highlighting duplicate-branch control-flow anomalies.
+  - Added pure-Python C++ RTTI & vtable recovery for Itanium ABI (ELF/Mach-O `_ZTV`/`_ZTI`) and MSVC PE (x64/x86 `TypeDescriptor` + `CompleteObjectLocator` + vtable method pointers), surfaced automatically in `static_triage`.
+- **Wave B — Mobile (Android APK/AXML/DEX) & .NET CIL RE (`static/axml.py`, `static/dex_disasm.py`, `static/dotnet_il.py`, CLI `rikune managed`, MCP `managed_inspect`)**:
+  - Zero-JDK binary `AndroidManifest.xml` (AXML) decoder (UTF-8/UTF-16LE string pools, permissions, exported components, deep links).
+  - Pure-Python Dalvik DEX method indexer & bytecode disassembler with inline `const-string`, field, and `invoke-*` method resolution, plus APK `lib/*.so` lineage derivation for Unicorn ARM64 JNI emulation.
+  - Pure-Python .NET `MethodDef` & Tiny/Fat CIL/MSIL disassembler with `#US` user-string and `MemberRef` token resolution.
+- **Wave C — Frontend JavaScript & Mini-Program Deobfuscation (`static/js_deobf.py`, CLI `rikune js-deobf`, MCP `js_deobfuscate`)**:
+  - Safe offline pure-Python deobfuscator (zero Node.js, zero `eval`): lexical-safe beautifier, `\xNN`/`\uNNNN`/`\u{...}` unescaping, constant folding, bracket-to-dot normalization, static `obfuscator.io` string-array/rotation/Base64 decoding, business signal extraction (endpoints, headers, crypto/key/IV candidates), and `--derive` lineage support.
+- **Wave D — Binary Wire Protocols & Optional Runtime Bridge (`static/protocol.py`, `bridges/frida_rikune_bridge.py`, CLI `rikune protocol`, MCP `protocol_inspect`)**:
+  - Zero-dep schema-less Protobuf wire decoder (recursive nested messages), TLV/length-prefixed framing detector, and classic PCAP + PCAPNG L4 payload parser (with automatic embedded Protobuf decode).
+  - Optional drop-in `bridges/frida_rikune_bridge.py` (loopback HTTP + Bearer auth + offline `--self-test`) for pushing live runtime captures into Rikune annotations.
+- **Wave E — Truly Zero-Venv Standalone Distribution (`.github/workflows/release.yml`)**:
+  - Added cross-platform single-file executable builds (`rikune-linux-x86_64`, `rikune-macos-arm64`, `rikune-windows-x86_64.exe`) uploaded directly to GitHub Releases alongside wheel/sdist and GHCR Docker images.
+
 ## 2.2.0 — Verified Cipher Primitive, Large-Function Digests & Stdlib Noise Filtering
 
 Driven by controlled same-model (`deepseek-v4.1-flash-fast`) A/B ablation findings:

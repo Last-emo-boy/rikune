@@ -77,9 +77,65 @@ jobs:
           name: dist-packages
           path: dist/
 
+  standalone-binaries:
+    name: Build Standalone Single-File Binary (${{ matrix.label }})
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: linux-x86_64
+            asset: rikune-linux-x86_64
+          - os: macos-latest
+            label: macos-arm64
+            asset: rikune-macos-arm64
+          - os: windows-latest
+            label: windows-x86_64
+            asset: rikune-windows-x86_64.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build single-file executable (zero-venv user UX)
+        shell: bash
+        run: |
+          uv sync --python 3.12
+          uv run --with pyinstaller pyinstaller \
+            --onefile \
+            --name "${{ matrix.asset }}" \
+            --collect-all unicorn \
+            --collect-all capstone \
+            --collect-all yara_x \
+            --collect-all lief \
+            --collect-all mcp \
+            --collect-all rich \
+            src/rikune/cli.py
+          ls -lh dist/
+
+      - name: Smoke-test standalone executable
+        shell: bash
+        run: |
+          if [ "${{ matrix.label }}" = "windows-x86_64" ]; then
+            ./dist/${{ matrix.asset }} status --json
+          else
+            chmod +x ./dist/${{ matrix.asset }}
+            ./dist/${{ matrix.asset }} status --json
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: standalone-${{ matrix.label }}
+          path: dist/${{ matrix.asset }}
+
   github-release:
     name: Publish GitHub Release
-    needs: build-packages
+    needs: [build-packages, standalone-binaries]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -89,19 +145,30 @@ jobs:
           name: dist-packages
           path: dist/
 
-      - name: Create or update GitHub Release
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: standalone-*
+          path: dist/
+          merge-multiple: true
+
+      - name: Refresh SHA256SUMS & publish release assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          cd dist
+          sha256sum *.whl *.tar.gz rikune-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          cd ..
           TAG="${GITHUB_REF_NAME}"
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
             TAG="${{ inputs.tag }}"
           fi
+          ASSETS=(dist/*.whl dist/*.tar.gz dist/rikune-* dist/SHA256SUMS.txt)
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" dist/*.whl dist/*.tar.gz dist/SHA256SUMS.txt --clobber
+            gh release upload "${TAG}" "${ASSETS[@]}" --clobber
           else
             gh release create "${TAG}" \
-              dist/*.whl dist/*.tar.gz dist/SHA256SUMS.txt \
+              "${ASSETS[@]}" \
               --title "Rikune ${TAG}" \
               --notes-file CHANGELOG.md \
               --generate-notes

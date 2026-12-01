@@ -38,12 +38,22 @@ from rikune.core.store import SQLiteStore
 from rikune.core.workspace import SampleWorkspace
 from rikune.graph.export import ExportFormat
 from rikune.graph.export import export_annotations as build_annotation_export
+from rikune.graph.lifter import lift_cfg_to_pseudocode
 from rikune.graph.overlay import apply_overlay_to_decompile, apply_overlay_to_functions
 from rikune.graph.slicer import rank_functions, slice_call_graph
+from rikune.static.axml import parse_apk_manifest, parse_axml_bytes
 from rikune.static.crypto_ops import CryptoTransformResult, crypto_transform
+from rikune.static.dex_disasm import (
+    disassemble_dex_method,
+    extract_apk_entry,
+    list_apk_native_libs,
+    list_dex_methods,
+)
 from rikune.static.disasm import disassemble_sample
+from rikune.static.dotnet_il import disassemble_dotnet_method, list_dotnet_methods
 from rikune.static.formats import extract_pe64_pdata, parse_binary_metadata
 from rikune.static.heuristics import build_static_triage
+from rikune.static.js_deobf import JsDeobfResult, deobfuscate_js_file
 from rikune.static.lang_symbols import (
     LanguageMetadata,
     enrich_functions_with_lang_symbols,
@@ -59,6 +69,7 @@ from rikune.static.pattern import (
     find_data_xrefs,
     search_bytes_pattern,
 )
+from rikune.static.protocol import ProtocolInspectResult, inspect_protocol_file
 from rikune.static.strings import extract_strings
 from rikune.static.unpacker import (
     UnpackResult,
@@ -658,6 +669,7 @@ class RikuneEngine:
         *,
         backend: str = "auto",
         include_disasm: bool = False,
+        lift: bool = False,
         max_chars: int | None = None,
     ) -> DecompileResult:
         sample = self.workspace.resolve(sample_id_or_path)
@@ -668,7 +680,22 @@ class RikuneEngine:
         anns = self.store.list_annotations(sample.sha256)
         known = be.list_functions(path, sample.sha256)
         overlaid = apply_overlay_to_decompile(res, anns, known_functions=known)
-        overlaid = _prepend_disasm_digest(overlaid)
+        if lift and overlaid.output_kind == "disassembly_fallback":
+            cfg_res = be.cfg(path, sample.sha256, hex(overlaid.address))
+            lifted = lift_cfg_to_pseudocode(
+                cfg_res,
+                annotations=anns,
+                known_functions=known,
+                raw_disasm=overlaid.pseudocode,
+            )
+            overlaid = overlaid.model_copy(
+                update={
+                    "pseudocode": lifted,
+                    "disassembly": overlaid.disassembly or (overlaid.pseudocode if include_disasm else None),
+                }
+            )
+        else:
+            overlaid = _prepend_disasm_digest(overlaid)
         if max_chars is not None and max_chars > 0 and len(overlaid.pseudocode) > max_chars:
             truncated = (
                 overlaid.pseudocode[:max_chars]
@@ -859,6 +886,145 @@ class RikuneEngine:
         sample = self.workspace.resolve(sample_id_or_path)
         meta = self.get_metadata(sample.sha256)
         return unpack_sample(self.workspace, sample, metadata=meta, upx_bin=upx_bin)
+
+    # ------------------------------------------------------------------
+    # Business / Mobile / Managed / Frontend JS / Protocol Primitives
+    # ------------------------------------------------------------------
+
+    def managed_inspect(
+        self,
+        sample_id_or_path: str,
+        *,
+        action: Literal["manifest", "classes", "disasm_method", "extract_native"] = "classes",
+        target: str | None = None,
+        query: str | None = None,
+        limit: int = 100,
+        derive: bool = False,
+    ) -> dict[str, Any]:
+        """Unified zero-dep inspection for Android APK/DEX and .NET CLR binaries."""
+        sample = self.workspace.resolve(sample_id_or_path)
+        path = self.workspace.sample_path(sample)
+        raw = path.read_bytes()
+        is_zip = raw.startswith(b"PK\x03\x04")
+        is_dex = raw.startswith(b"dex\n")
+        is_pe = raw.startswith(b"MZ")
+
+        if action == "manifest":
+            if is_zip:
+                return {"kind": "apk_manifest", "manifest": parse_apk_manifest(path).model_dump()}
+            return {"kind": "axml_manifest", "manifest": parse_axml_bytes(raw).model_dump()}
+
+        if action == "extract_native":
+            if not is_zip:
+                raise ValueError("action='extract_native' requires an Android APK/ZIP archive.")
+            libs = list_apk_native_libs(path)
+            derived: list[dict[str, Any]] = []
+            if target:
+                entry_bytes = extract_apk_entry(path, target)
+                child = self.derive_sample(
+                    sample.sha256,
+                    data=entry_bytes,
+                    filename=Path(target).name,
+                    derivation_note=f"Extracted native library {target} from APK",
+                )
+                derived.append({"entry": target, "sha256": child.sha256, "size": child.size})
+            elif derive:
+                for lib in libs[:8]:
+                    entry_name = str(lib["name"])
+                    entry_bytes = extract_apk_entry(path, entry_name)
+                    child = self.derive_sample(
+                        sample.sha256,
+                        data=entry_bytes,
+                        filename=Path(entry_name).name,
+                        derivation_note=f"Extracted native library {entry_name} from APK",
+                    )
+                    derived.append({"entry": entry_name, "sha256": child.sha256, "size": child.size})
+            return {"kind": "apk_native_libs", "native_libs": libs, "derived": derived}
+
+        if action == "classes":
+            if is_dex:
+                methods = list_dex_methods(raw, query=query, limit=limit)
+                return {"kind": "dex", "count": len(methods), "methods": [m.model_dump() for m in methods]}
+            if is_zip:
+                dex_bytes = extract_apk_entry(path, target or "classes.dex")
+                methods = list_dex_methods(dex_bytes, query=query, limit=limit)
+                return {
+                    "kind": "apk_dex",
+                    "dex_entry": target or "classes.dex",
+                    "count": len(methods),
+                    "methods": [m.model_dump() for m in methods],
+                }
+            if is_pe:
+                dn_methods = list_dotnet_methods(path, query=query, limit=limit)
+                return {
+                    "kind": "dotnet",
+                    "count": len(dn_methods),
+                    "methods": [m.model_dump() for m in dn_methods],
+                }
+            raise ValueError("Unsupported managed format (expected APK, DEX, or .NET PE).")
+
+        if action == "disasm_method":
+            if not target:
+                raise ValueError("action='disasm_method' requires target (class/method name or token).")
+            if is_dex:
+                return {
+                    "kind": "dex_disasm",
+                    "disasm": disassemble_dex_method(raw, target, max_instructions=max(32, limit)).model_dump(),
+                }
+            if is_zip:
+                dex_bytes = extract_apk_entry(path, "classes.dex")
+                return {
+                    "kind": "apk_dex_disasm",
+                    "disasm": disassemble_dex_method(
+                        dex_bytes, target, max_instructions=max(32, limit)
+                    ).model_dump(),
+                }
+            if is_pe:
+                return {
+                    "kind": "dotnet_disasm",
+                    "disasm": disassemble_dotnet_method(
+                        path, target, max_instructions=max(32, limit)
+                    ).model_dump(),
+                }
+            raise ValueError("Unsupported managed format for method disassembly.")
+
+        raise ValueError(f"Unsupported managed_inspect action: {action!r}")
+
+    def js_deobfuscate(
+        self,
+        sample_id_or_path: str,
+        *,
+        beautify: bool = True,
+        derive: bool = False,
+        filename: str | None = None,
+        max_output_chars: int = 200_000,
+    ) -> JsDeobfResult:
+        """Safely deobfuscate JavaScript / mini-program scripts offline (zero eval, zero Node)."""
+        sample = self.workspace.resolve(sample_id_or_path)
+        path = self.workspace.sample_path(sample)
+        res = deobfuscate_js_file(path, beautify=beautify, max_output_chars=max_output_chars)
+        if derive and res.deobfuscated_code:
+            out_name = filename or f"{Path(sample.filename).stem}.deobf.js"
+            child = self.derive_sample(
+                sample.sha256,
+                data=res.deobfuscated_code.encode("utf-8"),
+                filename=out_name,
+                derivation_note=f"JS deobfuscated ({', '.join(res.transforms_applied)})",
+            )
+            res = res.model_copy(update={"derived_sample_sha256": child.sha256})
+        return res
+
+    def protocol_inspect(
+        self,
+        sample_id_or_path: str,
+        *,
+        mode: Literal["auto", "protobuf", "tlv", "pcap"] = "auto",
+        max_items: int = 100,
+    ) -> ProtocolInspectResult:
+        """Inspect binary wire protocols (schema-less Protobuf, TLV framing, PCAP/PCAPNG)."""
+        sample = self.workspace.resolve(sample_id_or_path)
+        path = self.workspace.sample_path(sample)
+        return inspect_protocol_file(path, mode=mode, max_items=max_items)
 
     # ------------------------------------------------------------------
     # Live Symbol Overlay (Annotations)

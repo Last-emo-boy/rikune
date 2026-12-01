@@ -1527,7 +1527,7 @@ wheels = [
 
 [[package]]
 name = "rikune"
-version = "2.2.0"
+version = "2.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "capstone", version = "5.0.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },

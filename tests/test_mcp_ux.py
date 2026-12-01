@@ -40,7 +40,7 @@ def test_common_api_names_loaded_from_data_file() -> None:
 async def test_mcp_tool_catalog_matches_registered_tools(engine: RikuneEngine) -> None:
     server = create_mcp_server(engine)
     tools = await server.list_tools()
-    assert len(tools) == 33
+    assert len(tools) == 36
 
     res = await server.call_tool("tool_search", {"query": "", "limit": 50})
     assert not res.is_error

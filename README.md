@@ -19,8 +19,8 @@
   <a href="./LICENSE">
     <img src="https://img.shields.io/badge/license-MIT-22c55e" alt="License MIT" />
   </a>
-  <a href="#mcp-tool-surface-33-real-primitives">
-    <img src="https://img.shields.io/badge/MCP%20Tools-33%20Real%20Primitives-8b5cf6" alt="33 MCP Tools" />
+  <a href="#mcp-tool-surface-36-real-primitives">
+    <img src="https://img.shields.io/badge/MCP%20Tools-36%20Real%20Primitives-8b5cf6" alt="36 MCP Tools" />
   </a>
   <a href="#verified-benchmark-suite-1010-passing">
     <img src="https://img.shields.io/badge/Benchmarks-10%2F10%20Passing-10b981" alt="10/10 Benchmarks" />
@@ -83,18 +83,23 @@ flowchart LR
 
 ## Quick Start
 
-### 1. Install
+### 1. Install (Zero-Venv, Out-of-the-Box)
 
 ```bash
-# Option A: Install globally from GitHub Releases (recommended, Python 3.11–3.13)
+# Option A: Standalone single-file binary (zero Python / zero venv — download & run!)
+#   Linux x86_64 : https://github.com/Last-emo-boy/rikune/releases/download/v2.3.0/rikune-linux-x86_64
+#   macOS arm64  : https://github.com/Last-emo-boy/rikune/releases/download/v2.3.0/rikune-macos-arm64
+#   Windows x64  : https://github.com/Last-emo-boy/rikune/releases/download/v2.3.0/rikune-windows-x86_64.exe
+
+# Option B: Install globally via uv tool (zero manual venv, Python 3.11–3.13)
 uv tool install --python 3.12 \
-  https://github.com/Last-emo-boy/rikune/releases/download/v2.2.0/rikune-2.2.0-py3-none-any.whl
+  https://github.com/Last-emo-boy/rikune/releases/download/v2.3.0/rikune-2.3.0-py3-none-any.whl
 
 # Optional: include Z3 symbolic constraint solving
 uv tool install --python 3.12 --with z3-solver \
-  https://github.com/Last-emo-boy/rikune/releases/download/v2.2.0/rikune-2.2.0-py3-none-any.whl
+  https://github.com/Last-emo-boy/rikune/releases/download/v2.3.0/rikune-2.3.0-py3-none-any.whl
 
-# Verify detected backends (rizin, ghidra, bridge), unpackers (upx), and verification engines
+# Verify detected backends (fast built-in, rizin, ghidra, bridge), unpackers, and verification engines
 rikune status
 ```
 
@@ -102,8 +107,8 @@ rikune status
 <summary><strong>Option B: Docker (isolated analysis with Rizin 0.9.1 + UPX 5.3.1 pre-installed)</strong></summary>
 
 ```bash
-docker pull ghcr.io/last-emo-boy/rikune:2.2.0
-docker run --rm ghcr.io/last-emo-boy/rikune:2.2.0 status
+docker pull ghcr.io/last-emo-boy/rikune:2.3.0
+docker run --rm ghcr.io/last-emo-boy/rikune:2.3.0 status
 ```
 
 </details>
@@ -183,19 +188,19 @@ rikune export ./target.exe --format ida -o apply_symbols.py   # ida | ghidra | r
 
 ---
 
-## MCP Tool Surface (33 Real Primitives)
+## MCP Tool Surface (36 Real Primitives)
 
-All 33 tools are real executable primitives (zero `plan-only` stubs, zero hidden proxy layers), accompanied by **3 native MCP Prompts** (`triage-binary`, `decrypt-and-verify`, `diff-security-patch`) and **3 read-only MCP Resources** (`rikune://status`, `rikune://samples`, `rikune://sample/{sha256}/report.md`).
+All 36 tools are real executable primitives (zero `plan-only` stubs, zero hidden proxy layers), accompanied by **3 native MCP Prompts** (`triage-binary`, `decrypt-and-verify`, `diff-security-patch`) and **3 read-only MCP Resources** (`rikune://status`, `rikune://samples`, `rikune://sample/{sha256}/report.md`).
 
 <details>
-<summary><strong>Click to expand the full 33-tool matrix</strong></summary>
+<summary><strong>Click to expand the full 36-tool matrix</strong></summary>
 
 | Group | Tools |
 | :--- | :--- |
 | **Workspace & Lineage (6)** | `engine_status`, `sample_open`, `sample_list`, `sample_derive`, `sample_lineage`, `unpack_sample` |
-| **Static & Forensics (9)** | `static_triage`, `strings_search`, `memory_read`, `bytes_search`, `data_xrefs`, `carve_payloads`, `binary_patch`, `yara_scan`, `disassemble_bytes` |
+| **Static, Business, Mobile, JS & Protocol (12)** | `static_triage`, `strings_search`, `memory_read`, `bytes_search`, `data_xrefs`, `carve_payloads`, `binary_patch`, `yara_scan`, `disassemble_bytes`, `managed_inspect`, `js_deobfuscate`, `protocol_inspect` |
 | **Code, Graph & Export (8)** | `functions_list`, `call_graph_slice`, `function_decompile`, `function_xrefs`, `function_cfg`, `binary_diff`, `annotate_symbol`, `export_annotations` |
-| **Verification (7)** | `emulate_function`, `emulate_trace`, `emulate_batch_decrypt`, `resolve_api_hashes`, `solve_symbolic`, `solve_z3`, `crypto_transform` |
+| **Verification & Crypto (7)** | `emulate_function`, `emulate_trace`, `emulate_batch_decrypt`, `resolve_api_hashes`, `solve_symbolic`, `solve_z3`, `crypto_transform` |
 | **Discovery & Async (3)** | `tool_search`, `job_manage`, `artifact_read` |
 
 </details>
@@ -234,7 +239,7 @@ Rikune v2 has been hardened end-to-end against **8 real-world `crackmes.one` cha
 
 ## Verified Benchmark Suite (10/10 Passing)
 
-Measured locally on Apple Silicon (macOS ARM64, Python 3.12, Rizin 0.9, Unicorn 2.1.4 — **312 unit/E2E tests** + **10/10 benchmarks in ~1.5s**):
+Measured locally on Apple Silicon (macOS ARM64, Python 3.12, Rizin 0.9, Unicorn 2.1.4 — **352 unit/E2E tests** + **10/10 benchmarks in ~2.0s**):
 
 | Case | Result | Time | Est. Tokens | Verified Outcome |
 | :--- | :---: | ---: | ---: | :--- |

@@ -16,6 +16,7 @@ from rikune.static.crypto_scan import CryptoConstantHit, scan_crypto_bytes
 from rikune.static.firmware import inspect_firmware_bytes
 from rikune.static.lang_symbols import extract_language_metadata
 from rikune.static.managed import inspect_managed_binary
+from rikune.static.rtti import extract_cpp_rtti
 from rikune.static.strings import extract_strings
 
 IMPORT_CATEGORIES: dict[str, tuple[str, ...]] = {
@@ -320,6 +321,29 @@ def build_static_triage(
                 },
             )
         )
+
+    if metadata.file_format in ("pe", "elf", "macho"):
+        rtti_report = extract_cpp_rtti(path, metadata=metadata, max_classes=64)
+        if rtti_report.classes:
+            metadata.extra["cpp_rtti"] = {
+                "class_count": len(rtti_report.classes),
+                "vtable_count": rtti_report.vtable_count,
+                "classes": [c.model_dump() for c in rtti_report.classes[:24]],
+            }
+            findings.append(
+                HeuristicFinding(
+                    kind="cpp_rtti",
+                    severity="info",
+                    summary=(
+                        f"Recovered {len(rtti_report.classes)} C++ RTTI class(es) and "
+                        f"{rtti_report.vtable_count} vtable(s)."
+                    ),
+                    evidence={
+                        "classes": [c.name for c in rtti_report.classes[:12]],
+                        "vtable_count": rtti_report.vtable_count,
+                    },
+                )
+            )
 
     managed_info = inspect_managed_binary(path)
     if managed_info:

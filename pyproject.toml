@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rikune"
-version = "2.2.0"
+version = "2.3.0"
 description = "Verified reverse-engineering core engine: static analysis, call-graph slicing, multi-backend decompilation, and micro-emulation/symbolic verification via CLI and MCP."
 readme = "README.md"
 license = "MIT"

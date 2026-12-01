@@ -49,6 +49,9 @@ _TOOL_CATALOG: tuple[dict[str, Any], ...] = (
     {"name": "binary_patch", "category": "static", "tags": ["patch", "nop", "invert_branch", "bypass", "crackme"], "summary": "Apply non-destructive patches (bytes, arch-aware nop, invert_branch) into a derived child sample."},
     {"name": "yara_scan", "category": "static", "tags": ["yara", "signatures", "rules", "malware"], "summary": "Scan a sample with YARA-X using built-in or inline rules."},
     {"name": "disassemble_bytes", "category": "static", "tags": ["disasm", "capstone", "assembly", "rip"], "summary": "Disassemble at VA/offset with automatic RIP-relative/ADRP target resolution and symbol/string comments."},
+    {"name": "managed_inspect", "category": "static", "tags": ["android", "apk", "dex", "axml", "manifest", "dalvik", "dotnet", "il", "cil", "mobile"], "summary": "Zero-dep Android APK/AXML/DEX & .NET CIL inspection: decode manifests, list/disassemble Dalvik & CIL methods, and derive APK native .so libraries."},
+    {"name": "js_deobfuscate", "category": "static", "tags": ["javascript", "js", "deobfuscate", "obfuscator", "web", "miniprogram", "frontend"], "summary": "Safe offline pure-Python JavaScript deobfuscator (zero Node/eval): string-array resolution, unescaping, constant folding, beautification, and API/key signal extraction."},
+    {"name": "protocol_inspect", "category": "static", "tags": ["protocol", "protobuf", "tlv", "pcap", "pcapng", "network", "wire"], "summary": "Zero-dep binary protocol & capture inspector: schema-less Protobuf decoding, TLV/length-prefixed framing detection, and PCAP/PCAPNG packet extraction."},
     {"name": "functions_list", "category": "graph", "tags": ["functions", "rank", "pdata", "demangle", "gopclntab"], "summary": "List ranked functions merging backend + PE64 .pdata functions, Go/Rust demangling, and live renames."},
     {"name": "call_graph_slice", "category": "graph", "tags": ["slice", "callgraph", "anchor", "suspicious", "crypto", "iat"], "summary": "Extract a token-budgeted Entry->Sink call-graph slice from seed, string, API/IAT, or crypto anchors."},
     {"name": "function_decompile", "category": "graph", "tags": ["decompile", "pseudocode", "rizin", "ghidra", "bridge"], "summary": "Decompile a function with live symbol/type/decoded-value overlay and explicit output_kind."},
@@ -405,10 +408,19 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
         target: str,
         backend: str = "auto",
         include_disasm: bool = False,
+        lift: bool = False,
+        max_chars: int | None = None,
     ) -> dict[str, Any]:
-        """Decompile a function by name or hex address, automatically applying live renames, comments, and verified decoded values."""
+        """Decompile a function by name or hex address, automatically applying live renames, comments, and verified decoded values. Pass lift=True for structured C-like CFG pseudocode when no external C decompiler is installed."""
         resolved = eng.workspace.resolve(sample)
-        res = eng.decompile(resolved.sha256, target, backend=backend, include_disasm=include_disasm)
+        res = eng.decompile(
+            resolved.sha256,
+            target,
+            backend=backend,
+            include_disasm=include_disasm,
+            lift=lift,
+            max_chars=max_chars,
+        )
         return eng.guard.bound_payload(
             res.model_dump(),
             sample_sha256=resolved.sha256,
@@ -764,6 +776,72 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
             counter=counter,
             word_endian=word_endian,
         ).model_dump()
+
+    @server.tool(name="managed_inspect", annotations=MUTATING)
+    def managed_inspect_tool(
+        sample: str,
+        action: Literal["manifest", "classes", "disasm_method", "extract_native"] = "classes",
+        target: str | None = None,
+        query: str | None = None,
+        limit: int = 100,
+        derive: bool = False,
+    ) -> dict[str, Any]:
+        """Zero-dep Android APK/AXML/DEX & .NET CIL inspection (decode binary manifest, list/disassemble Dalvik & CIL methods, derive APK native .so libs)."""
+        resolved = eng.workspace.resolve(sample)
+        res = eng.managed_inspect(
+            resolved.sha256,
+            action=action,
+            target=target,
+            query=query,
+            limit=limit,
+            derive=derive,
+        )
+        return eng.guard.bound_payload(
+            res,
+            sample_sha256=resolved.sha256,
+            kind="managed_inspect",
+            title=f"Managed inspect ({action})",
+        )
+
+    @server.tool(name="js_deobfuscate", annotations=MUTATING)
+    def js_deobfuscate_tool(
+        sample: str,
+        beautify: bool = True,
+        derive: bool = False,
+        filename: str | None = None,
+        max_output_chars: int = 200_000,
+    ) -> dict[str, Any]:
+        """Safe offline pure-Python JavaScript / mini-program deobfuscator (zero Node/eval): resolves string arrays, unescapes, folds constants, extracts APIs/headers/keys, optionally derives readable JS."""
+        resolved = eng.workspace.resolve(sample)
+        res = eng.js_deobfuscate(
+            resolved.sha256,
+            beautify=beautify,
+            derive=derive,
+            filename=filename,
+            max_output_chars=max_output_chars,
+        )
+        return eng.guard.bound_payload(
+            res.model_dump(),
+            sample_sha256=resolved.sha256,
+            kind="js_deobfuscate",
+            title="JavaScript deobfuscation",
+        )
+
+    @server.tool(name="protocol_inspect", annotations=READ_ONLY)
+    def protocol_inspect_tool(
+        sample: str,
+        mode: Literal["auto", "protobuf", "tlv", "pcap"] = "auto",
+        max_items: int = 100,
+    ) -> dict[str, Any]:
+        """Zero-dep binary protocol & capture inspector: schema-less Protobuf wire decoding, TLV/length-prefixed framing detection, and PCAP/PCAPNG packet extraction."""
+        resolved = eng.workspace.resolve(sample)
+        res = eng.protocol_inspect(resolved.sha256, mode=mode, max_items=max_items)
+        return eng.guard.bound_payload(
+            res.model_dump(),
+            sample_sha256=resolved.sha256,
+            kind="protocol_inspect",
+            title=f"Protocol inspect ({mode})",
+        )
 
     # ------------------------------------------------------------------
     # 5. Async Jobs, Artifact Pagination & Lightweight Tool Search (3 tools)

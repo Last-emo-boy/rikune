@@ -389,6 +389,11 @@ def decompile(
     target: str = typer.Argument(..., help="Function name or hex address."),
     backend: str = typer.Option("auto", "--backend", "-b"),
     disasm_too: bool = typer.Option(False, "--disasm"),
+    lift: bool = typer.Option(
+        False,
+        "--lift",
+        help="Lift CFG into structured C-like pseudocode when no C decompiler backend is active.",
+    ),
     max_chars: int | None = typer.Option(None, "--max-chars", help="Optional output character cap."),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
@@ -396,7 +401,12 @@ def decompile(
     eng = _engine()
     try:
         res = eng.decompile(
-            sample, target, backend=backend, include_disasm=disasm_too, max_chars=max_chars
+            sample,
+            target,
+            backend=backend,
+            include_disasm=disasm_too,
+            lift=lift,
+            max_chars=max_chars,
         )
         if as_json:
             _emit(res.model_dump(), as_json=True)
@@ -854,6 +864,81 @@ def trace(
             max_instructions=max_instructions,
             max_events=max_events,
         )
+        _emit(res.model_dump(), as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command("managed")
+def managed_cmd(
+    sample: str = typer.Argument(..., help="APK, DEX, AXML, or .NET PE sample."),
+    action: str = typer.Option(
+        "classes", "--action", "-a", help="manifest | classes | disasm_method | extract_native"
+    ),
+    target: str | None = typer.Option(None, "--target", "-t", help="Method/class/token or APK entry name."),
+    query: str | None = typer.Option(None, "--query", "-q", help="Filter classes/methods by substring."),
+    limit: int = typer.Option(100, "--limit", "-n"),
+    derive: bool = typer.Option(False, "--derive", help="Derive extracted APK native libs into vault."),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Zero-dep inspection of Android APK/DEX/AXML and .NET CIL binaries."""
+    if action not in ("manifest", "classes", "disasm_method", "extract_native"):
+        raise typer.BadParameter(f"Unsupported --action: {action}")
+    act: Literal["manifest", "classes", "disasm_method", "extract_native"] = action  # type: ignore[assignment]
+    eng = _engine()
+    try:
+        res = eng.managed_inspect(
+            sample, action=act, target=target, query=query, limit=limit, derive=derive
+        )
+        _emit(res, as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command("js-deobf")
+def js_deobf_cmd(
+    sample: str = typer.Argument(..., help="JavaScript / mini-program script file or sample SHA-256."),
+    no_beautify: bool = typer.Option(False, "--no-beautify", help="Skip indentation/newline beautification."),
+    derive: bool = typer.Option(False, "--derive", help="Register deobfuscated JS as a derived child sample."),
+    filename: str | None = typer.Option(None, "--filename", help="Filename for derived JS sample."),
+    max_chars: int = typer.Option(200000, "--max-chars"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Safely deobfuscate JS/mini-program code offline (zero Node/eval) and extract business signals."""
+    eng = _engine()
+    try:
+        res = eng.js_deobfuscate(
+            sample,
+            beautify=not no_beautify,
+            derive=derive,
+            filename=filename,
+            max_output_chars=max_chars,
+        )
+        if as_json:
+            _emit(res.model_dump(), as_json=True)
+            return
+        typer.echo(
+            f"// transforms={res.transforms_applied} arrays={res.string_arrays_resolved} inlined={res.strings_inlined}\n"
+        )
+        typer.echo(res.deobfuscated_code)
+    finally:
+        eng.close()
+
+
+@app.command("protocol")
+def protocol_cmd(
+    sample: str = typer.Argument(..., help="Binary wire payload or PCAP/PCAPNG file."),
+    mode: str = typer.Option("auto", "--mode", "-m", help="auto | protobuf | tlv | pcap"),
+    max_items: int = typer.Option(100, "--max-items", "-n"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Zero-dep inspection of Protobuf wire messages, TLV framing, and PCAP/PCAPNG captures."""
+    if mode not in ("auto", "protobuf", "tlv", "pcap"):
+        raise typer.BadParameter(f"Unsupported --mode: {mode}")
+    m_lit: Literal["auto", "protobuf", "tlv", "pcap"] = mode  # type: ignore[assignment]
+    eng = _engine()
+    try:
+        res = eng.protocol_inspect(sample, mode=m_lit, max_items=max_items)
         _emit(res.model_dump(), as_json=as_json)
     finally:
         eng.close()
