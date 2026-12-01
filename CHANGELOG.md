@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.0.2 — External Benchmark Hardening (AgentRE-Bench, CREBench, BinaryAudit & BIOPSY-Bench)
+
+Driven by live blind evaluations across four public 2026 RE benchmarks (`AgentRE-Bench`, `CREBench`, `BinaryAudit`, `BIOPSY-Bench`):
+
+- **ELF `SHT_NOBITS` (`.bss`) Fix (`static/formats.py`, `static/disasm.py`)**: Stop mapping `NOBITS` sections (`.bss`) to overlapping `.comment`/`.shstrtab` file offsets (`raw_size=0, raw_offset=0, entropy=0.0`), and annotate RIP-relative `.bss` references cleanly as `[.bss]`.
+- **Obfuscated & Inline Crypto Detection (`static/crypto_scan.py`)**: Detect single-byte XORed AES/SM4 S-boxes, adjacent two-share XOR-masked tables (`constxor` AES/SM4 S-Box, FK, CK), and inline `.text` 32-bit immediate ChaCha20 sigma constants.
+- **Firmware Carving (`static/pattern.py`)**: Add validated carving for embedded router/IoT firmware artifacts — `SquashFS` (`hsqs`/`sqsh`), `U-Boot uImage` (with header CRC32 verification), `FDT/DTB` (`0xd00dfeed`), and `CPIO` (`070701`).
+- **Decompile, Xrefs & Slicer Accuracy (`backends/rizin.py`, `graph/slicer.py`, `static/strings.py`, `static/heuristics.py`)**:
+  - Prefer exact start-address match (then narrowest enclosing span) in Rizin target resolution so overlapping `entry.init0` never hijacks user functions.
+  - Use exact PE64 `.pdata` spans in Capstone fallback so tail-jumped `WinMain` functions are never truncated.
+  - Reverse-index `callrefs` + `axtj` fallback in `RizinBackend.xrefs` so PLT imports (e.g. `sym.imp.execl`) report all calling functions.
+  - Support `.pdata` and explicit-address seeds in `call_graph_slice`.
+  - Prioritize non-executable data sections (`.rdata`/`.rodata`/`.data`) over `.text` opcode noise in default `strings_search`, and downgrade standard MinGW CRT TLS callbacks to `info`.
+- **Unicorn PIE ELF & `@argN` Reads (`verify/stubs.py`, `verify/unicorn_emu.py`)**: Add fortified glibc `_chk` stubs (`__printf_chk`, `__fprintf_chk`, `__sprintf_chk`, `__snprintf_chk`), mount safe default fallback stubs on unimplemented ELF GOT/PLT function slots (preventing jumps to `0x0` into `\x7fELF`), and snapshot initial ABI argument registers so `--read-mem out:@arg0:16` survives caller-saved clobbering.
+- **CLI & MCP Parity (`cli.py`, `engine.py`, `mcp_server.py`)**: Add `rikune xrefs`, `rikune cfg`, `functions --sort score|addr|size --min-addr --max-addr`, positional length in `rikune mem <sample> <addr> [len]`, positional seed in `rikune slice <sample> [seed]`, and `--length`/`--size` aliases on `rikune disasm`.
+
 ## 2.0.1 — Final Exam A+ Polish (Win64 BCrypt HMAC, ntdll Syscall Prologues, PEB Heaps & CLI Parity)
 
 Driven by the full `v2.0.0` field exam on the 5.25 MB XYVM `crackme.exe`:

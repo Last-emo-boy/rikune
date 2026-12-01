@@ -677,6 +677,182 @@ def _scan_gzip(
 # ---------------------------------------------------------------------------
 
 
+def _xor_bytes(a: bytes, b: bytes) -> bytes:
+    return bytes(x ^ y for x, y in zip(a, b, strict=True))
+
+
+_MASKED_TABLE_TARGETS: tuple[tuple[str, str, CryptoCategory, bytes], ...] = (
+    ("aes", "aes_sbox_xor_masked", "symmetric_cipher", AES_SBOX),
+    ("aes", "aes_inv_sbox_xor_masked", "symmetric_cipher", AES_INV_SBOX),
+    ("sm4", "sm4_sbox_xor_masked", "symmetric_cipher", SM4_SBOX),
+    ("sm4", "sm4_fk_xor_masked", "symmetric_cipher", _pack_u32(_SM4_FK_WORDS, "<")),
+    ("sm4", "sm4_fk_xor_masked", "symmetric_cipher", _pack_u32(_SM4_FK_WORDS, ">")),
+    ("sm4", "sm4_ck_xor_masked", "symmetric_cipher", _pack_u32(_SM4_CK_WORDS, "<")),
+    ("sm4", "sm4_ck_xor_masked", "symmetric_cipher", _pack_u32(_SM4_CK_WORDS, ">")),
+)
+
+_CHACHA_IMM_WORDS: tuple[bytes, ...] = tuple(
+    struct.pack("<I", w) for w in (0x61707865, 0x3320646E, 0x79622D32, 0x6B206574)
+)
+
+
+def _scan_masked_crypto_tables(
+    data: bytes,
+    metadata: BinaryMetadata | None,
+    per_sig_cap: int,
+) -> list[CryptoConstantHit]:
+    """Detect single-byte XORed S-boxes and two-share adjacent XORed crypto tables (e.g. constxor)."""
+    hits: list[CryptoConstantHit] = []
+    seen_sigs: set[tuple[str, int]] = set()
+
+    # Bound scanning to non-executable data sections (up to 2 MiB total) to stay sub-10ms.
+    scan_ranges: list[tuple[int, int]] = []
+    if metadata is not None and metadata.sections:
+        for sec in metadata.sections:
+            if sec.raw_size <= 0 or "x" in sec.permissions.lower():
+                continue
+            if not _is_code_or_data_section(sec):
+                continue
+            start = max(0, sec.raw_offset)
+            end = min(len(data), start + sec.raw_size)
+            if end - start >= 32:
+                scan_ranges.append((start, end))
+    elif len(data) <= 2 * 1024 * 1024:
+        scan_ranges.append((0, len(data)))
+
+    budget = 2 * 1024 * 1024
+    for rng_start, rng_end in scan_ranges:
+        if budget <= 0 or len(hits) >= per_sig_cap:
+            break
+        rng_end = min(rng_end, rng_start + budget)
+        budget -= rng_end - rng_start
+
+        # 1. Single-byte XOR-masked 256-byte AES/SM4 S-boxes (check 16-byte aligned + 1-byte stride on first 16B).
+        for algo, sig, target_sbox in (
+            ("aes", "aes_sbox_single_xor", AES_SBOX),
+            ("sm4", "sm4_sbox_single_xor", SM4_SBOX),
+        ):
+            d1 = target_sbox[0] ^ target_sbox[1]
+            d2 = target_sbox[0] ^ target_sbox[2]
+            d3 = target_sbox[0] ^ target_sbox[3]
+            pos = rng_start
+            limit_pos = rng_end - 256
+            while pos <= limit_pos:
+                b0 = data[pos]
+                mask = b0 ^ target_sbox[0]
+                if (
+                    mask != 0
+                    and (b0 ^ data[pos + 1]) == d1
+                    and (b0 ^ data[pos + 2]) == d2
+                    and (b0 ^ data[pos + 3]) == d3
+                    and all((data[pos + i] ^ mask) == target_sbox[i] for i in range(256))
+                ):
+                    if (sig, pos) not in seen_sigs:
+                        seen_sigs.add((sig, pos))
+                        va, sec_name, _ = _resolve_location(pos, metadata)
+                        hits.append(
+                            CryptoConstantHit(
+                                algorithm=algo,
+                                signature=f"{sig}_0x{mask:02x}",
+                                category="symmetric_cipher",
+                                file_offset=pos,
+                                virtual_address=va,
+                                section=sec_name,
+                                confidence="high",
+                                byte_length=256,
+                            )
+                        )
+                    pos += 256
+                    continue
+                pos += 1
+
+        # 2. Adjacent two-share XOR-masked tables (shareA || shareB where shareA ^ shareB == table).
+        # Compilers align static tables to 16 bytes (or 8/4 bytes for small tables).
+        for algo, sig, cat, target in _MASKED_TABLE_TARGETS:
+            tlen = len(target)
+            if rng_end - rng_start < tlen * 2:
+                continue
+            step = 16 if tlen >= 32 else 8
+            first_aligned = rng_start if (rng_start % step == 0) else rng_start + (step - (rng_start % step))
+            limit_pos = rng_end - tlen * 2
+            for off in range(first_aligned, limit_pos + 1, step):
+                # Quick 4-byte prefix check before full XOR
+                if (
+                    (data[off] ^ data[off + tlen]) == target[0]
+                    and (data[off + 1] ^ data[off + tlen + 1]) == target[1]
+                    and (data[off + 2] ^ data[off + tlen + 2]) == target[2]
+                    and (data[off + 3] ^ data[off + tlen + 3]) == target[3]
+                ):
+                    # Ignore trivial zero-mask (already matched by plaintext scan)
+                    if data[off : off + tlen] == target or data[off + tlen : off + 2 * tlen] == target:
+                        continue
+                    if (
+                        _xor_bytes(data[off : off + tlen], data[off + tlen : off + 2 * tlen]) == target
+                        and (sig, off) not in seen_sigs
+                    ):
+                        seen_sigs.add((sig, off))
+                        va, sec_name, _ = _resolve_location(off, metadata)
+                        hits.append(
+                            CryptoConstantHit(
+                                algorithm=algo,
+                                signature=sig,
+                                category=cat,
+                                file_offset=off,
+                                virtual_address=va,
+                                section=sec_name,
+                                confidence="high",
+                                byte_length=tlen * 2,
+                            )
+                        )
+                        break
+    return hits
+
+
+def _scan_inline_chacha20(
+    data: bytes,
+    metadata: BinaryMetadata | None,
+    per_sig_cap: int,
+) -> list[CryptoConstantHit]:
+    """Detect ChaCha20 sigma loaded as four 32-bit immediates within a 256-byte code window."""
+    hits: list[CryptoConstantHit] = []
+    w0, w1, w2, w3 = _CHACHA_IMM_WORDS
+    pos = 0
+    while len(hits) < per_sig_cap:
+        idx = data.find(w0, pos)
+        if idx == -1:
+            break
+        pos = idx + 4
+        # Skip contiguous plaintext sigma/tau already caught by _PATTERN_SPECS
+        if data[idx : idx + 16] in (CHACHA20_SIGMA, CHACHA20_TAU):
+            continue
+        win_lo = max(0, idx - 64)
+        win_hi = min(len(data), idx + 256)
+        if CHACHA20_SIGMA in data[win_lo:win_hi]:
+            continue
+        if (
+            data.find(w1, win_lo, win_hi) != -1
+            and data.find(w2, win_lo, win_hi) != -1
+            and data.find(w3, win_lo, win_hi) != -1
+        ):
+            va, sec_name, sec = _resolve_location(idx, metadata)
+            if metadata is not None and metadata.sections and not _is_code_or_data_section(sec):
+                continue
+            hits.append(
+                CryptoConstantHit(
+                    algorithm="chacha20",
+                    signature="chacha20_sigma_inline_imm",
+                    category="symmetric_cipher",
+                    file_offset=idx,
+                    virtual_address=va,
+                    section=sec_name,
+                    confidence="high",
+                    byte_length=16,
+                )
+            )
+            pos = win_hi
+    return hits
+
+
 def scan_crypto_bytes(
     data: bytes,
     *,
@@ -734,6 +910,8 @@ def scan_crypto_bytes(
             pos = idx + byte_length
 
     hits.extend(_scan_tea_xtea(data, metadata, per_sig_cap))
+    hits.extend(_scan_masked_crypto_tables(data, metadata, per_sig_cap))
+    hits.extend(_scan_inline_chacha20(data, metadata, per_sig_cap))
     hits.extend(_scan_bzip2(data, metadata, per_sig_cap))
     hits.extend(_scan_gzip(data, metadata, per_sig_cap))
 

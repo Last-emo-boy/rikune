@@ -1046,15 +1046,44 @@ def slice_call_graph(
             _register_seed(fn, is_anchor=True)
 
     if seed_targets:
+        meta = resolver.get_metadata()
+        pdata_by_addr: dict[int, dict[str, int | str]] | None = None
         for query in seed_targets:
             q = query.strip().lower()
             if not q:
                 continue
-            for f in ranked:
-                hay = f"{f.name} {f.display_name or ''} 0x{f.address:x}".lower()
-                if q in hay:
-                    _register_seed(f, is_anchor=False)
-                    break
+            parsed_q = _parse_imm(q)
+            matched_fn: FunctionInfo | None = None
+            if parsed_q is not None and parsed_q in by_addr:
+                matched_fn = by_addr[parsed_q]
+            if matched_fn is None:
+                for f in ranked:
+                    hay = f"{f.name} {f.display_name or ''} 0x{f.address:x}".lower()
+                    if q in hay:
+                        matched_fn = f
+                        break
+            if matched_fn is None and parsed_q is not None and parsed_q > 0:
+                # Fall back to PE64 .pdata or synthetic explicit-address seed.
+                if pdata_by_addr is None and meta is not None and meta.file_format == "pe":
+                    entries = meta.extra.get("pdata_functions") or extract_pe64_pdata(sample_path, meta)
+                    pdata_by_addr = {int(e["address"]): e for e in entries if e.get("address")}
+                p_entry = (pdata_by_addr or {}).get(parsed_q)
+                if p_entry is not None:
+                    matched_fn = FunctionInfo(
+                        address=parsed_q,
+                        name=str(p_entry.get("name", f"pdata_{parsed_q:x}")),
+                        size=int(p_entry.get("size", 0) or 0),
+                        tags=["pdata"],
+                    )
+                else:
+                    matched_fn = FunctionInfo(
+                        address=parsed_q,
+                        name=f"sub_{parsed_q:x}",
+                        size=0,
+                        tags=["seed"],
+                    )
+            if matched_fn is not None:
+                _register_seed(matched_fn, is_anchor=False)
 
     if not seed_addrs:
         # Prefer entry/main + top high-value functions.

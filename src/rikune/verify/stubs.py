@@ -93,6 +93,12 @@ _SPECIAL_SYMBOL_ALIASES: dict[str, str] = {
         ("strcpy", ("___strcpy_chk", "__strcpy_chk", "_strcpy_chk", "strcpy_chk")),
         ("strncpy", ("___strncpy_chk", "__strncpy_chk", "_strncpy_chk", "strncpy_chk")),
         ("strcat", ("___strcat_chk", "__strcat_chk", "_strcat_chk", "strcat_chk")),
+        ("printf", ("__printf_chk", "___printf_chk", "printf")),
+        ("fprintf", ("__fprintf_chk", "___fprintf_chk", "fprintf")),
+        ("sprintf", ("__sprintf_chk", "___sprintf_chk", "sprintf")),
+        ("snprintf", ("__snprintf_chk", "___snprintf_chk", "snprintf")),
+        ("vprintf", ("__vprintf_chk", "vprintf")),
+        ("vfprintf", ("__vfprintf_chk", "vfprintf")),
         (
             "operator new",
             (
@@ -713,7 +719,14 @@ class StubEngine:
                 except UcError:
                     pass
                 continue
-            if self._patch_pointer_slot(slot_addr, raw_name):
+            # For PLT/GOT function slots (not data COPY relocs), mount a safe zero-returning
+            # fallback stub so unimplemented libc calls never jump through GOT 0x0 into ELF headers.
+            is_func_reloc = "JUMP_SLOT" in reloc_type or "GLOB_DAT" in reloc_type
+            if self._patch_pointer_slot(
+                slot_addr,
+                raw_name,
+                allow_fallback=is_func_reloc and canonical not in _DATA_SYMBOLS,
+            ):
                 patched_slots.add(slot_addr)
                 patched_symbols.add(canonical)
 
@@ -1105,6 +1118,25 @@ def _stub_stop(name: str) -> StubHandler:
     return _handler
 
 
+def _stub_printf_like(engine: StubEngine, _uc: Uc) -> int:
+    """Capture format string for printf/__printf_chk/fprintf/__fprintf_chk without faulting."""
+    # For __printf_chk(flag, fmt, ...): arg0 is small int flag (0/1/2), arg1 is fmt ptr.
+    a0 = engine.read_arg(0)
+    a1 = engine.read_arg(1)
+    a2 = engine.read_arg(2)
+    fmt_ptr = a0
+    if a0 <= 4 and a1 > 0x100:
+        fmt_ptr = a1
+    elif a1 <= 4 and a2 > 0x100:
+        fmt_ptr = a2
+    if fmt_ptr > 0x100:
+        raw = engine.read_cstr(fmt_ptr, max_len=256)
+        if raw:
+            engine.stdout.extend(raw)
+            return len(raw)
+    return 0
+
+
 _BUILTIN_STUBS: dict[str, StubHandler] = {
     "strlen": _stub_strlen,
     "strnlen": _stub_strnlen,
@@ -1134,6 +1166,12 @@ _BUILTIN_STUBS: dict[str, StubHandler] = {
     "putchar": _stub_fputc,
     "puts": _stub_puts,
     "fputs": _stub_fputs,
+    "printf": _stub_printf_like,
+    "fprintf": _stub_printf_like,
+    "sprintf": _stub_printf_like,
+    "snprintf": _stub_printf_like,
+    "vprintf": _stub_printf_like,
+    "vfprintf": _stub_printf_like,
     "dlopen": _stub_dlopen,
     "dlsym": _stub_dlsym,
     "__stack_chk_fail": _stub_stop("__stack_chk_fail"),

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Literal
 
 import typer
 from rich.console import Console
@@ -191,9 +191,10 @@ def strings(
 def mem_cmd(
     sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
     target: str | None = typer.Argument(None, help="Optional positional virtual address (hex/int)."),
+    size_pos: str | None = typer.Argument(None, help="Optional positional byte length (dec or 0x hex)."),
     address: str | None = typer.Option(None, "--addr", "-a", help="Virtual address (hex/int)."),
     offset: str | None = typer.Option(None, "--offset", help="Raw file offset (hex/int)."),
-    length: str = typer.Option("256", "--length", "--size", "-l", help="Bytes to read (dec or 0x hex)."),
+    length: str | None = typer.Option(None, "--length", "--size", "-l", help="Bytes to read (dec or 0x hex)."),
     fmt: str = typer.Option(
         "hexdump",
         "--format",
@@ -212,7 +213,8 @@ def mem_cmd(
         raw_addr = address if address is not None else target
         addr_int = _parse_int_opt(raw_addr, "address") if raw_addr is not None else None
         off_int = _parse_int_opt(offset, "--offset") if offset is not None else None
-        len_int = _parse_int_opt(length, "--length")
+        raw_len = length if length is not None else (size_pos if size_pos is not None else "256")
+        len_int = _parse_int_opt(raw_len, "--length")
         res = eng.read_memory(sample, address=addr_int, file_offset=off_int, length=len_int, fmt=mem_fmt)
         if as_json:
             _emit(res.model_dump(), as_json=True)
@@ -247,7 +249,12 @@ def disasm(
     address: str | None = typer.Option(None, "--addr", "-a", help="Virtual address (hex/int)."),
     offset: str | None = typer.Option(None, "--offset", help="Raw file offset (hex/int)."),
     length: str | None = typer.Option(
-        None, "--bytes", "-b", help="Optional byte window (auto-sized from --count when omitted)."
+        None,
+        "--bytes",
+        "--length",
+        "--size",
+        "-b",
+        help="Optional byte window (auto-sized from --count when omitted).",
     ),
     count: int = typer.Option(40, "--count", "-n"),
     as_json: bool = typer.Option(False, "--json"),
@@ -287,10 +294,17 @@ def functions(
     backend: str = typer.Option("auto", "--backend", "-b"),
     query: str | None = typer.Option(None, "--query", "-q"),
     include_imports: bool = typer.Option(False, "--imports"),
+    sort: str = typer.Option("score", "--sort", help="Sort order: score | addr | address | size."),
+    min_addr: str | None = typer.Option(None, "--min-addr", help="Minimum virtual address (hex/int)."),
+    max_addr: str | None = typer.Option(None, "--max-addr", help="Maximum virtual address (hex/int)."),
     limit: int = typer.Option(40, "--limit", "-n"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """List ranked functions with live symbol overlay."""
+    sort_norm = "address" if sort.strip().lower() in ("addr", "address") else sort.strip().lower()
+    if sort_norm not in ("score", "address", "size"):
+        raise typer.BadParameter(f"Unsupported --sort value: {sort} (expected score | addr | size)")
+    sort_by: Literal["score", "address", "size"] = sort_norm  # type: ignore[assignment]
     eng = _engine()
     try:
         fns = eng.list_functions(
@@ -298,6 +312,9 @@ def functions(
             backend=backend,
             query=query,
             include_imports=include_imports,
+            sort_by=sort_by,
+            min_addr=_parse_int_opt(min_addr, "--min-addr") if min_addr is not None else None,
+            max_addr=_parse_int_opt(max_addr, "--max-addr") if max_addr is not None else None,
             limit=limit,
         )
         if as_json:
@@ -323,6 +340,43 @@ def functions(
         eng.close()
 
 
+@app.command("xrefs")
+def xrefs_cmd(
+    sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    target: str = typer.Argument(..., help="Function name or hex address."),
+    backend: str = typer.Option("auto", "--backend", "-b"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Show incoming callers and outgoing callees for a function."""
+    eng = _engine()
+    try:
+        res = eng.xrefs(sample, target, backend=backend)
+        payload = {
+            "target": target,
+            "callers": [x.model_dump() for x in res["callers"]],
+            "callees": [x.model_dump() for x in res["callees"]],
+        }
+        _emit(payload, as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command("cfg")
+def cfg_cmd(
+    sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    target: str = typer.Argument(..., help="Function name or hex address."),
+    backend: str = typer.Option("auto", "--backend", "-b"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Return basic-block control-flow graph (CFG) for a function."""
+    eng = _engine()
+    try:
+        res = eng.cfg(sample, target, backend=backend)
+        _emit(res.model_dump(), as_json=as_json)
+    finally:
+        eng.close()
+
+
 @app.command()
 def decompile(
     sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
@@ -338,7 +392,7 @@ def decompile(
         if as_json:
             _emit(res.model_dump(), as_json=True)
             return
-        typer.echo(f"// {res.display_name or res.name} @ 0x{res.address:x} ({res.backend})\n")
+        typer.echo(f"// {res.display_name or res.name} @ 0x{res.address:x} ({res.backend}, {res.output_kind})\n")
         typer.echo(res.pseudocode)
     finally:
         eng.close()
@@ -347,6 +401,7 @@ def decompile(
 @app.command("slice")
 def slice_cmd(
     sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    target: str | None = typer.Argument(None, help="Optional positional seed function or hex address."),
     seed: list[str] = typer.Option(None, "--seed", "-s", help="Target function/API seed(s)."),
     string_anchor: list[str] = typer.Option(
         None, "--string-anchor", help="Locate functions referencing matching string(s)."
@@ -365,10 +420,13 @@ def slice_cmd(
     """Build a token-budgeted call-graph slice around seeds, strings, API, or crypto anchors."""
     eng = _engine()
     try:
+        seeds = list(seed or [])
+        if target and target not in seeds:
+            seeds.insert(0, target)
         res = eng.slice_graph(
             sample,
             backend=backend,
-            seed_targets=seed or None,
+            seed_targets=seeds or None,
             string_anchors=string_anchor or None,
             api_anchors=api_anchor or None,
             crypto_anchors=crypto_anchors,

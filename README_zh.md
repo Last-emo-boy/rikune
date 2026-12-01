@@ -88,11 +88,11 @@ flowchart LR
 ```bash
 # 方式 A：从 GitHub Releases 一键全局安装（推荐，Python 3.11–3.13）
 uv tool install --python 3.12 \
-  https://github.com/Last-emo-boy/rikune/releases/download/v2.0.1/rikune-2.0.1-py3-none-any.whl
+  https://github.com/Last-emo-boy/rikune/releases/download/v2.0.2/rikune-2.0.2-py3-none-any.whl
 
 # 可选：顺带安装 Z3 位向量约束求解支持
 uv tool install --python 3.12 --with z3-solver \
-  https://github.com/Last-emo-boy/rikune/releases/download/v2.0.1/rikune-2.0.1-py3-none-any.whl
+  https://github.com/Last-emo-boy/rikune/releases/download/v2.0.2/rikune-2.0.2-py3-none-any.whl
 
 # 检查后端（rizin / ghidra / bridge）、脱壳器（upx）与验证引擎状态
 rikune status
@@ -102,8 +102,8 @@ rikune status
 <summary><strong>方式 B：Docker 隔离运行（内置 Rizin 0.9.1 + UPX 5.3.1，推荐分析真实恶意样本）</strong></summary>
 
 ```bash
-docker pull ghcr.io/last-emo-boy/rikune:2.0.1
-docker run --rm ghcr.io/last-emo-boy/rikune:2.0.1 status
+docker pull ghcr.io/last-emo-boy/rikune:2.0.2
+docker run --rm ghcr.io/last-emo-boy/rikune:2.0.2 status
 ```
 
 </details>
@@ -212,20 +212,26 @@ rikune export ./target.exe --format ida -o apply_symbols.py   # ida | ghidra | r
 
 ---
 
-## 真实高难度 CrackMe 实战淬火
+## 真实 CrackMe & 2026 四大公开逆向 Benchmark 实战淬火
 
-Rikune v2 已在 8 个来自 `crackmes.one` 的真实高难度样本上反复打磨并验证：
+Rikune v2 已在 **8 个 `crackmes.one` 高难度样本**与 **4 个 2026 公开逆向 Benchmark** 上反复实测打磨：
 
-- **多层加密 VM 与密码学**：159 KB MSVC PE64 双层嵌套加密 VM + 异常椭圆曲线 Schnorr（`ouroboros.exe`），以及 **4.8 MB Aegis v1.44 保护壳**（97 个虚拟化函数，13 秒全脱 11 个加密段，Unicorn 实跑 **9,762 万条指令**正反验证通过）。
-- **自定义 PEB 加密壳 + 量化神经网络**：774 KB 自定义反调试 PEB 壳 + 4,096 神经元 QNN（`NNcrackme-t.exe`）—— **1 条 `--stop-on-smc --derive-image` 自动脱壳直达 OEP 并自动持久化 134 条动态重建 `imp_*` IAT 标注**。
-- **5.25 MB 多引擎 XYVM 巨兽**：`.rzdb` 缓存 8.2× 提速、`0.58s` 全自动解出 13/13 `.xyvm1` ROR13 与 UTF-16LE DLL 哈希、纯 CLI 零补丁穿过 Ring-3 PEB/TLS/`bcrypt.dll` SHA-256 & HMAC 并恢复真 OEP。
-- **混合 WebAssembly / JS / Python 混淆脚本**：纯 Python WASM 1.0 解析 + Z3 MBA 求解（`syferit-defender`、`syfer-drift`），以及 `carve --derive` 一键从 5.33 MB 混淆 Python 外壳静默剥出 5.43 MB 二阶段脚本。
+- **四大公开 Benchmark 实战（`AgentRE-Bench`、`CREBench`、`BinaryAudit`、`BIOPSY-Bench`）**：
+  - **CREBench（`constxor` + PRNG/分片密钥）**：静态自动检出双份 XOR 掩码的 AES/SM4 S-Box 与 `.text` 内联 ChaCha20 魔数，配合 Unicorn `@arg0` 读出密钥并 100% 字节级精准解出并验证 Flag（`AES-128-CBC`、`SM4-CBC`）。
+  - **BinaryAudit（400 KB stripped `dnsmasq` 真实大程序）**：`rikune xrefs` / `slice --api-anchor execl` 不到 1 秒精准锁定隐藏在 `dhcp_reply`（`0x2e0d0`）的混淆后门，且在干净阴性对照上保持 **0 误报**。
+  - **AgentRE-Bench（V3.1 Stripped PE32+）**：在 Levels 15/16/18/19/22 上实现 **100% 密钥提取命中**（RC4、XOR、自定义 AES S-Box、PEB/Hell's Gate/Reflective DLL/Code Cave）。
+  - **BIOPSY-Bench（嵌入式路由器固件）**：直接从 7–14 MB 真实固件中雕刻 `SquashFS`、CRC 校验 `U-Boot uImage`、`FDT`、`CPIO` 与 `XZ` 分区。
+- **高难度 `crackmes.one` 实战（8/8 打穿）**：
+  - **多层加密 VM 与密码学**：159 KB MSVC PE64 双层嵌套加密 VM + 异常椭圆曲线 Schnorr（`ouroboros.exe`），以及 **4.8 MB Aegis v1.44 保护壳**（97 个虚拟化函数，13 秒全脱 11 个加密段，Unicorn 实跑 **9,762 万条指令**正反验证通过）。
+  - **自定义 PEB 加密壳 + 量化神经网络**：774 KB 自定义反调试 PEB 壳 + 4,096 神经元 QNN（`NNcrackme-t.exe`）—— **1 条 `--stop-on-smc --derive-image` 自动脱壳直达 OEP 并自动持久化 134 条动态重建 `imp_*` IAT 标注**。
+  - **5.25 MB 多引擎 XYVM 巨兽**：`.rzdb` 缓存 8.2× 提速、`0.58s` 全自动解出 13/13 `.xyvm1` ROR13 与 UTF-16LE DLL 哈希、纯 CLI 零补丁穿过 Ring-3 PEB/TLS/`bcrypt.dll` SHA-256 & HMAC 并恢复真 OEP。
+  - **混合 WebAssembly / JS / Python 混淆脚本**：纯 Python WASM 1.0 解析 + Z3 MBA 求解（`syferit-defender`、`syfer-drift`），以及 `carve --derive` 一键从 5.33 MB 混淆 Python 外壳静默剥出 5.43 MB 二阶段脚本。
 
 ---
 
 ## 实测 Benchmark（10/10 通过）
 
-在 Apple Silicon（macOS ARM64、Python 3.12、Rizin 0.9、Unicorn 2.1.4）实测（**296 个单测/E2E** + **10/10 基准总计 ~1.6s**）：
+在 Apple Silicon（macOS ARM64、Python 3.12、Rizin 0.9、Unicorn 2.1.4）实测（**303 个单测/E2E** + **10/10 基准总计 ~1.4s**）：
 
 | 基准用例 | 结果 | 耗时 | 约 Token | 验证内容 |
 | :--- | :---: | ---: | ---: | :--- |

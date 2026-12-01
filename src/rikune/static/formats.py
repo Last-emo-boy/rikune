@@ -346,14 +346,15 @@ def _parse_elf(binary: lief.ELF.Binary, raw_bytes: bytes) -> BinaryMetadata:
         perms = "r"
         perms += "w" if flags & 0x1 else "-"
         perms += "x" if flags & 0x4 else "-"
+        is_nobits = sec.type == lief.ELF.Section.TYPE.NOBITS
         sections.append(
             SectionInfo(
                 name=sec_name,
                 virtual_address=int(sec.virtual_address),
                 virtual_size=int(sec.size),
-                raw_offset=int(sec.file_offset),
-                raw_size=int(sec.size),
-                entropy=round(float(sec.entropy), 4),
+                raw_offset=0 if is_nobits else int(sec.file_offset),
+                raw_size=0 if is_nobits else int(sec.size),
+                entropy=0.0 if is_nobits else round(float(sec.entropy), 4),
                 permissions=perms,
             )
         )

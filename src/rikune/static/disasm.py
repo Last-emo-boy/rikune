@@ -244,6 +244,12 @@ def _build_target_comment(
         preview = _read_ascii_string_preview(target, metadata, raw_bytes)
         if preview is not None:
             return f"0x{target:x} -> {preview!r}"
+        for sec in metadata.sections:
+            span = max(sec.virtual_size, sec.raw_size)
+            if sec.virtual_address <= target < sec.virtual_address + span:
+                if sec.raw_size == 0 and sec.name:
+                    return f"0x{target:x} -> [{sec.name}]"
+                break
     if is_relative_calc:
         return f"0x{target:x}"
     return None

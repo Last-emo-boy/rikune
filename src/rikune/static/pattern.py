@@ -24,7 +24,20 @@ from rikune.core.workspace import SampleWorkspace, compute_sha256_bytes
 from rikune.static.disasm import _arm64_reg_key, _capstone_engine
 from rikune.static.formats import parse_binary_metadata
 
-CarvedKind = Literal["pe", "elf", "macho", "zip", "gzip", "zstd", "xz", "encoded_blob"]
+CarvedKind = Literal[
+    "pe",
+    "elf",
+    "macho",
+    "zip",
+    "gzip",
+    "zstd",
+    "xz",
+    "squashfs",
+    "uimage",
+    "fdt",
+    "cpio",
+    "encoded_blob",
+]
 
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF?")
 _XREF_CHUNK_BYTES = 256 * 1024
@@ -42,10 +55,14 @@ _KIND_EXT: dict[CarvedKind, str] = {
     "gzip": ".gz",
     "zstd": ".zst",
     "xz": ".xz",
+    "squashfs": ".sqsh",
+    "uimage": ".uimage",
+    "fdt": ".dtb",
+    "cpio": ".cpio",
     "encoded_blob": ".bin",
 }
 _MAGIC_RE = re.compile(
-    rb"MZ|\x7fELF|\xcf\xfa\xed\xfe|\xce\xfa\xed\xfe|PK\x03\x04|\x1f\x8b\x08|\xfd7zXZ\x00|\x28\xb5\x2f\xfd"
+    rb"MZ|\x7fELF|\xcf\xfa\xed\xfe|\xce\xfa\xed\xfe|PK\x03\x04|\x1f\x8b\x08|\xfd7zXZ\x00|\x28\xb5\x2f\xfd|hsqs|sqsh|\x27\x05\x19\x56|\xd0\x0d\xfe\xed|070701"
 )
 _MAGIC_TO_KIND: dict[bytes, CarvedKind] = {
     b"MZ": "pe",
@@ -56,6 +73,11 @@ _MAGIC_TO_KIND: dict[bytes, CarvedKind] = {
     b"\x1f\x8b\x08": "gzip",
     b"\xfd7zXZ\x00": "xz",
     b"\x28\xb5\x2f\xfd": "zstd",
+    b"hsqs": "squashfs",
+    b"sqsh": "squashfs",
+    b"\x27\x05\x19\x56": "uimage",
+    b"\xd0\x0d\xfe\xed": "fdt",
+    b"070701": "cpio",
 }
 
 
@@ -625,6 +647,76 @@ def _validate_zstd(data: bytes, offset: int) -> tuple[int, Literal["high", "medi
     return (end_pos - offset, "medium") if end_pos > offset + 4 else None
 
 
+def _validate_squashfs(data: bytes, offset: int) -> tuple[int, Literal["high", "medium"]] | None:
+    avail = len(data) - offset
+    if avail < 96:
+        return None
+    magic = data[offset : offset + 4]
+    endian = "<" if magic == b"hsqs" else ">"
+    inodes, _, block_size, _, compression, block_log, _, _, v_major, v_minor = struct.unpack_from(
+        f"{endian}IIIH HHHH HH".replace(" ", ""), data, offset + 4
+    )
+    if v_major != 4 or v_minor > 2 or inodes == 0 or not (1 <= compression <= 6):
+        return None
+    if block_size < 4096 or block_size > (1 << 20) or (1 << block_log) != block_size:
+        return None
+    bytes_used = struct.unpack_from(f"{endian}Q", data, offset + 40)[0]
+    if bytes_used < 96 or bytes_used > avail:
+        return None
+    return int(bytes_used), "high"
+
+
+def _validate_uimage(data: bytes, offset: int) -> tuple[int, Literal["high", "medium"]] | None:
+    avail = len(data) - offset
+    if avail < 64:
+        return None
+    # U-Boot legacy uImage header (big-endian, 64 bytes)
+    _, _, _, ih_size, _, _, _, ih_os, ih_arch, ih_type, ih_comp = struct.unpack_from(
+        ">IIIIIIIBBBB", data, offset
+    )
+    if ih_size == 0 or 64 + ih_size > avail:
+        return None
+    if ih_os > 30 or ih_arch > 35 or ih_type == 0 or ih_type > 45 or ih_comp > 6:
+        return None
+    # Validate header CRC32 (with ih_hcrc zeroed) for high confidence
+    hdr = bytearray(data[offset : offset + 64])
+    expected_hcrc = struct.unpack_from(">I", hdr, 4)[0]
+    hdr[4:8] = b"\x00\x00\x00\x00"
+    if (zlib.crc32(hdr) & 0xFFFFFFFF) != expected_hcrc:
+        return None
+    return 64 + int(ih_size), "high"
+
+
+def _validate_fdt(data: bytes, offset: int) -> tuple[int, Literal["high", "medium"]] | None:
+    avail = len(data) - offset
+    if avail < 40:
+        return None
+    _, totalsize, off_struct, off_strings, _, version, last_comp = struct.unpack_from(
+        ">IIIIIII", data, offset
+    )
+    if totalsize < 40 or totalsize > avail or totalsize > _MAX_CARVE_BYTES:
+        return None
+    if version not in (16, 17) or last_comp > version:
+        return None
+    if not (40 <= off_struct < totalsize and 40 <= off_strings < totalsize):
+        return None
+    return int(totalsize), "high"
+
+
+def _validate_cpio(data: bytes, offset: int) -> tuple[int, Literal["high", "medium"]] | None:
+    avail = len(data) - offset
+    if avail < 110:
+        return None
+    hdr = data[offset : offset + 110]
+    if not all(b in b"0123456789abcdefABCDEF" for b in hdr[6:]):
+        return None
+    trailer = data.find(b"TRAILER!!!\x00", offset, min(len(data), offset + _MAX_CARVE_BYTES))
+    if trailer == -1:
+        return None
+    end_pos = min(len(data), ((trailer + 11) + 3) & ~3)
+    return end_pos - offset, "high"
+
+
 def _validate_kind(
     kind: CarvedKind, data: bytes, offset: int
 ) -> tuple[int, Literal["high", "medium"]] | None:
@@ -640,6 +732,14 @@ def _validate_kind(
         return _validate_gzip(data, offset)
     if kind == "xz":
         return _validate_xz(data, offset)
+    if kind == "squashfs":
+        return _validate_squashfs(data, offset)
+    if kind == "uimage":
+        return _validate_uimage(data, offset)
+    if kind == "fdt":
+        return _validate_fdt(data, offset)
+    if kind == "cpio":
+        return _validate_cpio(data, offset)
     return _validate_zstd(data, offset)
 
 

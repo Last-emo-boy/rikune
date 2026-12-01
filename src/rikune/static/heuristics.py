@@ -238,14 +238,23 @@ def build_static_triage(
     tls_callbacks = metadata.extra.get("tls_callbacks")
     if isinstance(tls_callbacks, list) and tls_callbacks:
         cb_hex = [hex(int(cb)) for cb in tls_callbacks]
+        is_mingw_crt_tls = (
+            any(h in ("mingw", "gcc") for h in metadata.compiler_hints)
+            and len(tls_callbacks) <= 2
+        )
         findings.append(
             HeuristicFinding(
                 kind="tls_callbacks",
-                severity="medium",
+                severity="info" if is_mingw_crt_tls else "medium",
                 summary=(
-                    f"Detected {len(tls_callbacks)} PE TLS callback(s) executing before the main entry point."
+                    f"Detected {len(tls_callbacks)} PE TLS callback(s)"
+                    + (
+                        " (likely standard MinGW CRT __dyn_tls_init/__dyn_tls_dtor)."
+                        if is_mingw_crt_tls
+                        else " executing before the main entry point."
+                    )
                 ),
-                evidence={"callbacks": cb_hex},
+                evidence={"callbacks": cb_hex, "likely_mingw_crt": is_mingw_crt_tls},
             )
         )
 

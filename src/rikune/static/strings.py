@@ -104,6 +104,12 @@ def extract_strings(
             if hit is not None:
                 hits.append(hit)
 
-    hits.sort(key=lambda h: h.offset)
+    exec_section_names = {
+        s.name for s in sections if "x" in s.permissions.lower()
+    }
+    if section_filter is None and not exclude_executable and exec_section_names:
+        hits.sort(key=lambda h: (1 if h.section in exec_section_names else 0, h.offset))
+    else:
+        hits.sort(key=lambda h: h.offset)
     start = max(0, offset)
     return hits[start : start + max(1, limit)]

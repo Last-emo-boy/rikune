@@ -88,11 +88,11 @@ flowchart LR
 ```bash
 # Option A: Install globally from GitHub Releases (recommended, Python 3.11–3.13)
 uv tool install --python 3.12 \
-  https://github.com/Last-emo-boy/rikune/releases/download/v2.0.1/rikune-2.0.1-py3-none-any.whl
+  https://github.com/Last-emo-boy/rikune/releases/download/v2.0.2/rikune-2.0.2-py3-none-any.whl
 
 # Optional: include Z3 symbolic constraint solving
 uv tool install --python 3.12 --with z3-solver \
-  https://github.com/Last-emo-boy/rikune/releases/download/v2.0.1/rikune-2.0.1-py3-none-any.whl
+  https://github.com/Last-emo-boy/rikune/releases/download/v2.0.2/rikune-2.0.2-py3-none-any.whl
 
 # Verify detected backends (rizin, ghidra, bridge), unpackers (upx), and verification engines
 rikune status
@@ -102,8 +102,8 @@ rikune status
 <summary><strong>Option B: Docker (isolated analysis with Rizin 0.9.1 + UPX 5.3.1 pre-installed)</strong></summary>
 
 ```bash
-docker pull ghcr.io/last-emo-boy/rikune:2.0.1
-docker run --rm ghcr.io/last-emo-boy/rikune:2.0.1 status
+docker pull ghcr.io/last-emo-boy/rikune:2.0.2
+docker run --rm ghcr.io/last-emo-boy/rikune:2.0.2 status
 ```
 
 </details>
@@ -215,20 +215,26 @@ Combine commercial decompilers with Rikune's Unicorn/Z3 verification engine:
 
 ---
 
-## Battle-Tested on Real Hard CrackMes
+## Battle-Tested on Real CrackMes & Public 2026 RE Benchmarks
 
-Rikune v2 was hardened end-to-end against 8 diverse real-world challenges from `crackmes.one`, including:
+Rikune v2 has been hardened end-to-end against **8 real-world `crackmes.one` challenges** and **4 public 2026 RE benchmarks**:
 
-- **Nested Encrypted VMs & Crypto**: 159 KB MSVC PE64 double-nested VM + anomalous-curve Schnorr (`ouroboros.exe`), and **4.8 MB Aegis v1.44** (97 virtualized functions, 11 encrypted sections unpacked in 13s, verified across **97.6M Unicorn instructions**).
-- **Custom PEB Crypters & Quantized Neural Nets**: 774 KB custom anti-debug PEB packer + 4,096-neuron QNN (`NNcrackme-t.exe`) — **1-command `--stop-on-smc --derive-image` auto-unpacked to OEP and auto-persisted 134 dynamic `imp_*` IAT annotations**.
-- **5.25 MB Multi-Engine XYVM**: Sub-second `.rzdb`-cached workflow, 13/13 `.xyvm1` ROR13 + UTF-16LE DLL hashes resolved in `0.58s`, Ring-3 PEB/TLS/`bcrypt.dll` SHA-256 & HMAC verified natively from CLI.
-- **Hybrid WebAssembly, JS & Python Droppers**: Pure-Python WASM 1.0 export parsing + Z3 MBA solving (`syferit-defender`, `syfer-drift`), and 1-command `carve --derive` unpacking a 5.33 MB Base85+Gzip obfuscated Python VM.
+- **Public Benchmarks (`AgentRE-Bench`, `CREBench`, `BinaryAudit`, `BIOPSY-Bench`)**:
+  - **CREBench (`constxor` + PRNG/fragmented keys)**: Auto-detects XOR-masked AES/SM4 S-boxes & inline ChaCha20 constants statically, extracts keys via Unicorn `@arg0` reads, and recovers byte-exact verified flags (`AES-128-CBC` & `SM4-CBC`).
+  - **BinaryAudit (400 KB stripped `dnsmasq`)**: `rikune xrefs` / `slice --api-anchor execl` pinpoints the exact obfuscated backdoor function (`0x2e0d0`, `dhcp_reply`) in <1s with **0 false positives** on the clean negative control.
+  - **AgentRE-Bench (V3.1 stripped PE32+)**: 100% encryption-key recovery across stripped Levels 15/16/18/19/22 (RC4, XOR, custom AES S-box, PEB/Hell's Gate/Reflective DLL/Code Cave).
+  - **BIOPSY-Bench (Router Firmware)**: Carves embedded `SquashFS`, CRC-verified `U-Boot uImage`, `FDT`, `CPIO`, and `XZ` partitions directly from 7–14 MB router images.
+- **Hard `crackmes.one` Corpus (8/8 Analyzed)**:
+  - **Nested Encrypted VMs & Crypto**: 159 KB MSVC PE64 double-nested VM + anomalous-curve Schnorr (`ouroboros.exe`), and **4.8 MB Aegis v1.44** (97 virtualized functions, 11 encrypted sections unpacked in 13s, verified across **97.6M Unicorn instructions**).
+  - **Custom PEB Crypters & Quantized Neural Nets**: 774 KB custom anti-debug PEB packer + 4,096-neuron QNN (`NNcrackme-t.exe`) — **1-command `--stop-on-smc --derive-image` auto-unpacked to OEP and auto-persisted 134 dynamic `imp_*` IAT annotations**.
+  - **5.25 MB Multi-Engine XYVM**: Sub-second `.rzdb`-cached workflow, 13/13 `.xyvm1` ROR13 + UTF-16LE DLL hashes resolved in `0.58s`, Ring-3 PEB/TLS/`bcrypt.dll` SHA-256 & HMAC verified natively from CLI.
+  - **Hybrid WebAssembly, JS & Python Droppers**: Pure-Python WASM 1.0 export parsing + Z3 MBA solving (`syferit-defender`, `syfer-drift`), and 1-command `carve --derive` unpacking a 5.33 MB Base85+Gzip obfuscated Python VM.
 
 ---
 
 ## Verified Benchmark Suite (10/10 Passing)
 
-Measured locally on Apple Silicon (macOS ARM64, Python 3.12, Rizin 0.9, Unicorn 2.1.4 — **296 unit/E2E tests** + **10/10 benchmarks in ~1.6s**):
+Measured locally on Apple Silicon (macOS ARM64, Python 3.12, Rizin 0.9, Unicorn 2.1.4 — **303 unit/E2E tests** + **10/10 benchmarks in ~1.4s**):
 
 | Case | Result | Time | Est. Tokens | Verified Outcome |
 | :--- | :---: | ---: | ---: | :--- |

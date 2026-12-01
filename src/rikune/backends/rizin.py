@@ -21,7 +21,7 @@ from rikune.core.models import (
 )
 from rikune.core.store import SQLiteStore
 from rikune.static.disasm import disassemble_sample, vaddr_to_file_offset
-from rikune.static.formats import parse_binary_metadata
+from rikune.static.formats import extract_pe64_pdata, parse_binary_metadata
 
 
 def parse_address(value: str | int) -> int | None:
@@ -239,11 +239,21 @@ class RizinBackend:
         addr = parse_address(target)
         raw_fns = self._raw_functions(sample_path, sample_sha256)
         if addr is not None:
+            # 1. Exact start-address match always wins over overlapping outer spans (e.g. entry.init0).
             for f in raw_fns:
-                offset = int(f.get("offset", 0))
-                size = int(f.get("size", 0))
-                if offset == addr or (size > 0 and offset <= addr < offset + size):
-                    return offset, str(f.get("name", f"fcn_{offset:x}")), f
+                if int(f.get("offset", 0)) == addr:
+                    return addr, str(f.get("name", f"fcn_{addr:x}")), f
+            # 2. Otherwise pick the narrowest enclosing function.
+            containing = [
+                f
+                for f in raw_fns
+                if int(f.get("size", 0)) > 0
+                and int(f.get("offset", 0)) <= addr < int(f.get("offset", 0)) + int(f.get("size", 0))
+            ]
+            if containing:
+                best = min(containing, key=lambda f: int(f.get("size", 0)))
+                off = int(best.get("offset", 0))
+                return off, str(best.get("name", f"fcn_{off:x}")), best
             return addr, f"sub_{addr:x}", None
 
         needle = target.strip()
@@ -384,10 +394,17 @@ class RizinBackend:
 
         def _containing_fn(a: int) -> tuple[int, str]:
             for f in raw_fns:
-                start = int(f.get("offset", 0))
-                size = int(f.get("size", 0))
-                if start <= a < start + max(1, size):
-                    return start, str(f.get("name", f"sub_{start:x}"))
+                if int(f.get("offset", 0)) == a:
+                    return a, str(f.get("name", f"sub_{a:x}"))
+            containing = [
+                f
+                for f in raw_fns
+                if int(f.get("offset", 0)) <= a < int(f.get("offset", 0)) + max(1, int(f.get("size", 0)))
+            ]
+            if containing:
+                best = min(containing, key=lambda f: max(1, int(f.get("size", 0))))
+                start = int(best.get("offset", 0))
+                return start, str(best.get("name", f"sub_{start:x}"))
             return a, addr_to_name.get(a, f"0x{a:x}")
 
         callers: list[XrefEntry] = []
@@ -422,6 +439,48 @@ class RizinBackend:
                         to_name=dst_name,
                     )
                 )
+
+        if not callers:
+            # Reverse-index callrefs across already-cached raw_fns (O(N), zero extra subprocess)
+            # so PLT thunks / imports like sym.imp.execl always report all calling functions.
+            for fn_entry in raw_fns:
+                src_start = int(fn_entry.get("offset", 0))
+                src_name = str(fn_entry.get("name", f"sub_{src_start:x}"))
+                for ref in fn_entry.get("callrefs") or []:
+                    if int(ref.get("addr", 0)) == addr:
+                        callers.append(
+                            XrefEntry(
+                                from_addr=src_start,
+                                to_addr=addr,
+                                xref_type=str(ref.get("type", "call")).lower(),
+                                from_name=src_name,
+                                to_name=name,
+                            )
+                        )
+                        break
+
+        if not callers and addr > 0:
+            # Final fallback: query Rizin `axtj` directly (cached via .rzdb) for PLT/GOT xrefs.
+            try:
+                axtj_raw = self._run_cached(sample_path, sample_sha256, f"axtj @ {addr}")
+                axtj_data = _extract_json(axtj_raw, default=[])
+                if isinstance(axtj_data, list):
+                    for ref in axtj_data:
+                        ref_from = int(ref.get("from", 0))
+                        if ref_from == 0:
+                            continue
+                        fn_addr, fn_name = _containing_fn(ref_from)
+                        callers.append(
+                            XrefEntry(
+                                from_addr=fn_addr,
+                                to_addr=addr,
+                                xref_type=str(ref.get("type", "call")).lower(),
+                                from_name=fn_name,
+                                to_name=name,
+                            )
+                        )
+            except Exception:  # noqa: BLE001
+                pass
 
         # Deduplicate while preserving order.
         callers = _dedup_xrefs(callers)
@@ -641,7 +700,20 @@ def _capstone_disasm_fallback(
     except Exception:
         meta = BinaryMetadata(file_format="raw")
 
-    byte_len = max(512, max_instructions * 8)
+    pdata_size: int | None = None
+    if meta.file_format == "pe" and meta.bits == 64:
+        pdata_list = meta.extra.get("pdata_functions") or extract_pe64_pdata(sample_path, meta)
+        for entry in pdata_list:
+            if int(entry.get("address", 0)) == addr and int(entry.get("size", 0)) > 0:
+                pdata_size = min(int(entry["size"]), 16384)
+                break
+
+    if pdata_size is not None:
+        byte_len = pdata_size
+        eff_max_insns = max(max_instructions, min(2048, pdata_size))
+    else:
+        byte_len = max(512, max_instructions * 8)
+        eff_max_insns = max_instructions
     insns = []
     err_detail: str | None = None
     try:
@@ -650,7 +722,7 @@ def _capstone_disasm_fallback(
             meta,
             address=addr,
             byte_length=byte_len,
-            max_instructions=max_instructions,
+            max_instructions=eff_max_insns,
         )
     except Exception as exc:
         err_detail = str(exc)
@@ -661,7 +733,7 @@ def _capstone_disasm_fallback(
                     meta,
                     address=addr,
                     byte_length=byte_len,
-                    max_instructions=max_instructions,
+                    max_instructions=eff_max_insns,
                     arch_override="x86_64",
                 )
             except Exception:

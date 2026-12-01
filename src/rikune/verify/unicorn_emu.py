@@ -1225,6 +1225,7 @@ def emulate_function(
                     heap_cursor = max(heap_cursor, stub_engine.heap_cursor)
         in_pre_call = False
 
+    initial_arg_snap: dict[str, int] = {}
     if ok:
         heap_cursor, allocated_ptrs = _setup_call_frame(
             uc,
@@ -1236,6 +1237,21 @@ def emulate_function(
             registers=registers,
             heap_cursor=heap_cursor,
         )
+        # Snapshot initial ABI argument registers so `--read-mem out:@arg0:16` survives caller-saved clobbering.
+        pre_regs, _ = _snapshot_registers(uc, arch)
+        arch_l = arch.lower()
+        arg_names: tuple[str, ...]
+        if arch_l in ("x86_64", "amd64", "x64"):
+            arg_names = ("rcx", "rdx", "r8", "r9") if cc == "win64" else ("rdi", "rsi", "rdx", "rcx", "r8", "r9")
+        elif arch_l in ("arm64", "aarch64"):
+            arg_names = ("x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7")
+        else:
+            arg_names = ()
+        for i, rname in enumerate(arg_names):
+            if rname in pre_regs:
+                initial_arg_snap[f"arg{i}"] = pre_regs[rname]
+        for label, ptr in allocated_ptrs.items():
+            initial_arg_snap.setdefault(label.lower(), ptr)
         if stub_engine is not None:
             stub_engine.heap_cursor = max(
                 stub_engine.heap_cursor, (heap_cursor + 0xF) & ~0xF
@@ -1264,7 +1280,8 @@ def emulate_function(
     merged_writes = _collect_memory_writes(uc, write_tracker)
 
     # Read requested memory ranges plus any auto-allocated buffer arguments (e.g. buf:64).
-    mem_reads = _read_requested_memory(uc, read_memory, reg_snap)
+    combined_reg_snap = {**initial_arg_snap, **reg_snap}
+    mem_reads = _read_requested_memory(uc, read_memory, combined_reg_snap)
 
     for label, ptr in allocated_ptrs.items():
         if label not in mem_reads:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from rikune.backends.base import BackendRegistry
 from rikune.backends.bridge import ExternalBridgeBackend
@@ -418,6 +418,9 @@ class RikuneEngine:
         include_imports: bool = False,
         include_pdata: bool = True,
         rank: bool = True,
+        sort_by: Literal["score", "address", "size"] = "score",
+        min_addr: int | None = None,
+        max_addr: int | None = None,
         offset: int = 0,
         limit: int = 100,
     ) -> list[FunctionInfo]:
@@ -499,8 +502,16 @@ class RikuneEngine:
                 or (f.display_name and q in f.display_name.lower())
                 or q in hex(f.address)
             ]
+        if min_addr is not None:
+            fns = [f for f in fns if f.address >= min_addr]
+        if max_addr is not None:
+            fns = [f for f in fns if f.address <= max_addr]
         if rank:
             fns = rank_functions(fns, anns)
+        if sort_by == "address":
+            fns.sort(key=lambda f: f.address)
+        elif sort_by == "size":
+            fns.sort(key=lambda f: (-f.size, f.address))
         start = max(0, offset)
         return fns[start : start + max(1, limit)]
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
@@ -41,7 +41,7 @@ _TOOL_CATALOG: tuple[dict[str, Any], ...] = (
     {"name": "memory_read", "category": "static", "tags": ["memory", "hexdump", "bytes", "u32", "u64", "table", "bss", "rodata"], "summary": "Read static binary data by virtual address or offset as hexdump, hex, u32, u64, ascii, or utf16."},
     {"name": "bytes_search", "category": "static", "tags": ["bytes", "pattern", "hex", "wildcard", "signature"], "summary": "Search binary bytes using IDA/YARA-style hex patterns with ?? wildcards."},
     {"name": "data_xrefs", "category": "static", "tags": ["xref", "data", "table", "constant", "reference"], "summary": "Find code instructions referencing a static data address or table range."},
-    {"name": "carve_payloads", "category": "static", "tags": ["carve", "binwalk", "embedded", "pe", "elf", "zip", "gzip", "zstd"], "summary": "Scan for and optionally carve embedded payloads into derived child samples."},
+    {"name": "carve_payloads", "category": "static", "tags": ["carve", "binwalk", "embedded", "firmware", "squashfs", "uimage", "pe", "elf", "zip", "gzip", "zstd"], "summary": "Scan for and optionally carve embedded payloads and firmware images (PE/ELF/Mach-O/ZIP/Gzip/XZ/Zstd/SquashFS/uImage/FDT/CPIO/b85+gzip) into derived child samples."},
     {"name": "binary_patch", "category": "static", "tags": ["patch", "nop", "invert_branch", "bypass", "crackme"], "summary": "Apply non-destructive patches (bytes, arch-aware nop, invert_branch) into a derived child sample."},
     {"name": "yara_scan", "category": "static", "tags": ["yara", "signatures", "rules", "malware"], "summary": "Scan a sample with YARA-X using built-in or inline rules."},
     {"name": "disassemble_bytes", "category": "static", "tags": ["disasm", "capstone", "assembly", "rip"], "summary": "Disassemble at VA/offset with automatic RIP-relative/ADRP target resolution and symbol/string comments."},
@@ -325,11 +325,16 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
         backend: str = "auto",
         query: str | None = None,
         include_imports: bool = False,
+        sort_by: Literal["score", "address", "size"] = "score",
+        min_addr: str | int | None = None,
+        max_addr: str | int | None = None,
         offset: int = 0,
         limit: int = 60,
     ) -> dict[str, Any]:
         """List ranked functions (with live renamed display names and tags applied)."""
         resolved = eng.workspace.resolve(sample)
+        lo = parse_address(min_addr) if min_addr is not None else None
+        hi = parse_address(max_addr) if max_addr is not None else None
         fns = [
             f.model_dump()
             for f in eng.list_functions(
@@ -337,6 +342,9 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
                 backend=backend,
                 query=query,
                 include_imports=include_imports,
+                sort_by=sort_by,
+                min_addr=lo,
+                max_addr=hi,
                 offset=offset,
                 limit=limit,
             )
