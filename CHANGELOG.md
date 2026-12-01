@@ -1,5 +1,25 @@
 # Changelog
 
+## 2.6.0 — Struct Recovery, Whole-Binary Patch Audit, Multi-Binary Linking, Static Taint Audit, VM Trace Slicing, RISC-V/Win32/ObjC Stubs & Evidence Reports
+
+Zero new external dependencies — pure Python + existing cross-platform wheels, expanding Rikune to **48 real executable MCP/CLI primitives**:
+
+- **Cross-Function C Struct & Type Recovery (`graph/type_recovery.py`, CLI `rikune types`, MCP `recover_types`)**:
+  - Tracks x86_64/ARM64 argument pointers (including register copies & stack spills), infers field sizes and semantic C types (`char *`, `void *`, `size_t`, `uint32_t`, etc.) from API usage, clusters compatible layouts across functions, and generates byte-exact padded C headers + IDA Python `idc.add_struc` snippets.
+- **Whole-Binary Semantic Patch Audit (`graph/patch_diff.py`, CLI `rikune diff --audit`, MCP `binary_diff(audit=True)`)**:
+  - Automatically ranks modified functions between two binary versions by security-review relevance (added bounds/null checks, dangerous API replacements, auth logic edits, error branches, constant changes).
+- **Multi-Binary Project Cross-Linker (`graph/project_link.py`, CLI `rikune link-project`, MCP `link_project`)**:
+  - Connects Android APK/DEX `native` methods & `System.loadLibrary` to `.so` JNI `Java_*`/`JNI_OnLoad` exports, JS/Electron ASAR references to `.wasm` exports & `.node` libraries, and native imports to shared library exports.
+- **Defensive Static Source-to-Sink Data-Flow Auditor (`graph/taint_audit.py`, CLI `rikune taint-audit`, MCP `taint_audit`)**:
+  - Performs intra-procedural x86_64/ARM64 register & stack-slot taint tracking with bounds-guard detection, inter-procedural call chains, and concrete defensive remediation recommendations.
+- **VM Trace Slicing & Cross-Platform Emulation Stubs (`verify/trace_slice.py`, `verify/platform_stubs.py`, CLI `rikune trace-slice`, MCP `slice_trace`)**:
+  - Live Unicorn tracing with indirect-branch VM dispatcher detection, hot-handler ranking, and backward dependency slicing to eliminate VM fetch/decode overhead.
+  - Added modular **RISC-V 32/64** Unicorn emulation & Linux `ecall` table, **Win32 (x86) PEB/TEB + WinINet/Crypt32/Registry** stub recorder, and **macOS ARM64 `objc_msgSend`** selector logger & Foundation stubs.
+- **Evidence-Backed Audit Reports, Validated YARA Synthesizer & Smart Triage Routing (`static/report_yara.py`, CLI `rikune report`, MCP `audit_report`, integrated in `static_triage`)**:
+  - Generates self-contained Markdown and XSS-escaped single-file HTML audit reports combining fingerprints, lineage, `[VERIFIED]` annotations, and reproducible commands.
+  - Synthesizes defensive YARA rules empirically validated via `yara_x.compile()` + live self-match verification against the sample.
+  - Adds format- and finding-aware `recommended_next_steps` inside `static_triage` to guide analysts and AI agents accurately across 48 primitives.
+
 ## 2.5.0 — Cross-Platform Pro Suite: Windows Evasion/API-Hash, macOS/iOS Mach-O ObjC/Swift/Entitlements, App Bundles & Native OLLVM Deobfuscation
 
 Zero new external dependencies — pure Python + existing cross-platform wheels, expanding Rikune to **43 real executable MCP/CLI primitives** across Windows, Linux, and macOS:

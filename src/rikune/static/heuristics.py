@@ -19,6 +19,7 @@ from rikune.static.firmware import inspect_firmware_bytes
 from rikune.static.lang_symbols import extract_language_metadata
 from rikune.static.macho_meta import inspect_macho_metadata
 from rikune.static.managed import inspect_managed_binary
+from rikune.static.report_yara import recommend_next_actions
 from rikune.static.rtti import extract_cpp_rtti
 from rikune.static.strings import extract_strings
 from rikune.static.win_malware import inspect_win_malware
@@ -715,6 +716,10 @@ def build_static_triage(
     raw_strings = [h.value for h in hits]
     readable_strings = [s for s in raw_strings if _is_readable_string(s)]
     top_strings = (readable_strings if readable_strings else raw_strings)[:30]
+
+    next_actions = recommend_next_actions(metadata, findings, sample_ref=sample.sha256[:12])
+    if next_actions:
+        metadata.extra["recommended_next_steps"] = [a.model_dump() for a in next_actions]
 
     return StaticTriageReport(
         sample=sample,

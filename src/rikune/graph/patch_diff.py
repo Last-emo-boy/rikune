@@ -8,7 +8,13 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from rikune.core.models import AnnotationRecord, CfgResult, FunctionInfo
+from rikune.core.models import (
+    AnnotationRecord,
+    BinaryDiffEntry,
+    BinaryDiffResult,
+    CfgResult,
+    FunctionInfo,
+)
 from rikune.graph.lifter import (
     _ABI_PARAM_MAPS,
     LiftedBlockSummary,
@@ -619,4 +625,413 @@ def diff_function_cfgs(
         removed_checks=removed_checks,
         security_hint=security_hint,
         items=items,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Whole-Binary Semantic Patch Audit (v2.6.0)
+# ---------------------------------------------------------------------------
+
+RiskLevel = Literal["high", "medium", "low", "info"]
+
+_DANGEROUS_API_REPLACEMENTS: dict[str, frozenset[str]] = {
+    "strcpy": frozenset(
+        {"strncpy", "strlcpy", "strcpy_s", "memcpy_s", "snprintf", "__strcpy_chk", "__strncpy_chk"}
+    ),
+    "strcat": frozenset({"strncat", "strlcat", "strcat_s", "__strcat_chk", "__strncat_chk"}),
+    "sprintf": frozenset({"snprintf", "sprintf_s", "__sprintf_chk", "__snprintf_chk", "asprintf"}),
+    "vsprintf": frozenset({"vsnprintf", "vsprintf_s", "__vsprintf_chk", "__vsnprintf_chk"}),
+    "gets": frozenset({"fgets", "gets_s", "getline"}),
+    "scanf": frozenset({"fgets", "strtol", "strtoul", "sscanf_s"}),
+    "sscanf": frozenset({"fgets", "strtol", "strtoul", "sscanf_s"}),
+    "memcpy": frozenset({"__memcpy_chk", "memcpy_s", "memmove_s", "memmove"}),
+    "memmove": frozenset({"__memmove_chk", "memmove_s"}),
+    "memset": frozenset({"__memset_chk", "memset_s", "explicit_bzero"}),
+    "system": frozenset({"execve", "execvp", "execv", "posix_spawn"}),
+    "popen": frozenset({"execve", "execvp", "posix_spawn"}),
+    "mktemp": frozenset({"mkstemp", "mkdtemp"}),
+    "rand": frozenset({"arc4random", "arc4random_buf", "getrandom", "rand_bytes"}),
+    "atoi": frozenset({"strtol", "strtoul", "strtoll", "strtoull"}),
+    "alloca": frozenset({"malloc", "calloc"}),
+}
+
+_AUTH_LOGIC_KEYWORDS = (
+    "auth",
+    "userauth",
+    "login",
+    "passwd",
+    "password",
+    "token",
+    "sig",
+    "verify",
+    "perm",
+    "access",
+    "priv",
+    "acl",
+    "policy",
+    "cert",
+    "hmac",
+    "mac",
+    "cred",
+    "role",
+    "admin",
+    "grant",
+    "deny",
+    "reject",
+    "forbid",
+    "approve",
+    "bypass",
+)
+
+_ERROR_BRANCH_KEYWORDS = (
+    "err",
+    "error",
+    "fail",
+    "abort",
+    "exit",
+    "panic",
+    "stack_chk",
+    "cleanup",
+)
+
+_BENIGN_LOG_KEYWORDS = (
+    "log",
+    "syslog",
+    "printf",
+    "fprintf",
+    "puts",
+    "fputs",
+    "vprintf",
+    "dprintf",
+    "trace",
+    "debug",
+    "perror",
+)
+
+
+class RankedPatchFunction(BaseModel):
+    """Single modified function ranked by security-review priority."""
+
+    name_a: str
+    name_b: str
+    addr_a: int | None = None
+    addr_b: int | None = None
+    similarity: float = 0.0
+    risk_score: float = 0.0
+    risk_level: RiskLevel = "info"
+    categories: list[str] = Field(default_factory=list)
+    security_hints: list[str] = Field(default_factory=list)
+    diff_summary: SemanticFunctionDiff | None = None
+
+
+class WholeBinaryPatchAudit(BaseModel):
+    """Whole-binary semantic patch audit ranking modified functions by security relevance."""
+
+    sample_a: str
+    sample_b: str
+    total_modified_functions: int
+    audited_functions: int
+    high_risk_count: int
+    ranked_functions: list[RankedPatchFunction] = Field(default_factory=list)
+    summary: list[str] = Field(default_factory=list)
+
+
+def _normalize_callee_for_audit(name: str) -> str:
+    s = _clean_symbol_prefix(name.strip())
+    for suffix in ("@plt", "@got", "@got.plt"):
+        if s.endswith(suffix):
+            s = s[: -len(suffix)]
+    if s.startswith("_") and not s.startswith("__"):
+        s = s[1:]
+    return s.lower()
+
+
+def _is_dangerous_replacement(old_call: str, new_call: str) -> bool:
+    old_n = _normalize_callee_for_audit(old_call)
+    new_n = _normalize_callee_for_audit(new_call)
+    if old_n not in _DANGEROUS_API_REPLACEMENTS or old_n == new_n:
+        return False
+    if new_n in _DANGEROUS_API_REPLACEMENTS[old_n]:
+        return True
+    return new_n.endswith(("_chk", "_s")) and old_n in new_n
+
+
+def _risk_level_for_score(score: float) -> RiskLevel:
+    if score >= 50.0:
+        return "high"
+    if score >= 25.0:
+        return "medium"
+    if score > 0.0:
+        return "low"
+    return "info"
+
+
+def _score_semantic_diff(
+    diff: SemanticFunctionDiff,
+    *,
+    func_name: str,
+) -> tuple[float, list[str], list[str]]:
+    """Score a SemanticFunctionDiff for security-review relevance."""
+    score = 0.0
+    categories: list[str] = []
+    hints: list[str] = []
+
+    def _add_cat(cat: str) -> None:
+        if cat not in categories:
+            categories.append(cat)
+
+    def _add_hint(hint: str | None) -> None:
+        if hint and hint not in hints:
+            hints.append(hint)
+
+    _add_hint(diff.security_hint)
+
+    # 1. Added / removed / modified bounds & null checks
+    changed_consts = [it for it in diff.items if it.kind == "changed_constant"]
+    added_bounds = [c for c in diff.added_checks if _BOUNDS_OP_RE.search(c)]
+    added_nulls = [c for c in diff.added_checks if _NULL_CHECK_RE.search(c) and c not in added_bounds]
+    other_added_checks = [
+        c for c in diff.added_checks if c not in added_bounds and c not in added_nulls
+    ]
+    removed_bounds = [c for c in diff.removed_checks if _BOUNDS_OP_RE.search(c)]
+    removed_nulls = [
+        c for c in diff.removed_checks if _NULL_CHECK_RE.search(c) and c not in removed_bounds
+    ]
+
+    in_place_threshold_edit = (
+        bool(changed_consts)
+        and len(diff.added_checks) == len(diff.removed_checks)
+        and len(diff.added_checks) > 0
+    )
+
+    if in_place_threshold_edit:
+        score += 15.0
+        _add_cat("check_modified")
+        _add_hint(f"Modified branch check threshold ({diff.removed_checks[0]} -> {diff.added_checks[0]})")
+    else:
+        if added_bounds and len(added_bounds) > len(removed_bounds):
+            score += 40.0
+            _add_cat("bounds_check_added")
+            _add_hint(f"Added bounds/size check: {added_bounds[0]}")
+
+        if added_nulls and len(added_nulls) > len(removed_nulls):
+            score += 20.0 if "bounds_check_added" in categories else 40.0
+            _add_cat("null_check_added")
+            _add_hint(f"Added null/zero check: {added_nulls[0]}")
+
+        if other_added_checks and not added_bounds and not added_nulls and not diff.removed_checks:
+            score += 15.0
+            _add_cat("check_added")
+            _add_hint(f"Added branch check: {other_added_checks[0]}")
+
+        if removed_bounds and len(removed_bounds) > len(added_bounds):
+            score += 35.0
+            _add_cat("bounds_check_removed")
+            _add_hint(f"Removed bounds/size check: {removed_bounds[0]}")
+        elif removed_nulls and len(removed_nulls) > len(added_nulls):
+            score += 35.0
+            _add_cat("null_check_removed")
+            _add_hint(f"Removed null/zero check: {removed_nulls[0]}")
+        elif diff.removed_checks and not diff.added_checks:
+            score += 20.0
+            _add_cat("check_removed")
+            _add_hint(f"Removed guard check: {diff.removed_checks[0]}")
+        elif diff.added_checks and diff.removed_checks and not categories:
+            score += 15.0
+            _add_cat("check_modified")
+            _add_hint(f"Modified branch check ({diff.removed_checks[0]} -> {diff.added_checks[0]})")
+
+    # 3. Replaced dangerous API calls (+35) or newly added dangerous API (+20)
+    replaced_pairs: list[tuple[str, str]] = []
+    for it in diff.items:
+        if (
+            it.kind == "changed_call"
+            and it.detail_a
+            and it.detail_b
+            and _is_dangerous_replacement(it.detail_a, it.detail_b)
+        ):
+            pair = (it.detail_a, it.detail_b)
+            if pair not in replaced_pairs:
+                replaced_pairs.append(pair)
+
+    if not replaced_pairs:
+        for old_c in diff.removed_calls:
+            for new_c in diff.added_calls:
+                if _is_dangerous_replacement(old_c, new_c):
+                    pair = (old_c, new_c)
+                    if pair not in replaced_pairs:
+                        replaced_pairs.append(pair)
+
+    if replaced_pairs:
+        score += 35.0
+        _add_cat("dangerous_api_replaced")
+        old_c, new_c = replaced_pairs[0]
+        _add_hint(f"Replaced dangerous API '{old_c}' with '{new_c}'")
+    else:
+        added_dangerous = [
+            c for c in diff.added_calls if _normalize_callee_for_audit(c) in _DANGEROUS_API_REPLACEMENTS
+        ]
+        if added_dangerous:
+            score += 20.0
+            _add_cat("dangerous_api_added")
+            _add_hint(f"Added dangerous API call '{added_dangerous[0]}'")
+
+    # 4. Auth / permission call or check changed (+25, or +50 for explicit bypass pattern)
+    removed_auth = [c for c in diff.removed_calls if _matches_any(c, _AUTH_LOGIC_KEYWORDS)]
+    added_auth = [c for c in diff.added_calls if _matches_any(c, _AUTH_LOGIC_KEYWORDS)]
+    removed_fail_or_auth = [
+        c
+        for c in diff.removed_calls
+        if _matches_any(c, _AUTH_FAIL_KEYWORDS) or _matches_any(c, _AUTH_LOGIC_KEYWORDS)
+    ]
+    added_success = [c for c in diff.added_calls if _matches_any(c, _AUTH_SUCCESS_KEYWORDS)]
+
+    is_bypass = bool(removed_fail_or_auth and added_success)
+    if not is_bypass:
+        for it in diff.items:
+            if (
+                it.kind == "changed_call"
+                and it.detail_a
+                and it.detail_b
+                and _matches_any(it.detail_a, _AUTH_FAIL_KEYWORDS)
+                and _matches_any(it.detail_b, _AUTH_SUCCESS_KEYWORDS)
+            ):
+                is_bypass = True
+                break
+
+    if is_bypass:
+        score += 50.0
+        _add_cat("auth_logic_changed")
+        _add_hint("Potential auth bypass / backdoor pattern detected")
+    elif removed_auth or added_auth:
+        score += 25.0
+        _add_cat("auth_logic_changed")
+        changed_auth_names = (added_auth + removed_auth)[:2]
+        _add_hint(f"Auth/permission call changed: {', '.join(changed_auth_names)}")
+    elif _matches_any(func_name, _AUTH_LOGIC_KEYWORDS) and (diff.added_checks or diff.removed_checks):
+        score += 25.0
+        _add_cat("auth_logic_changed")
+        _add_hint(f"Control-flow check modified in auth-related function '{func_name}'")
+
+    # 5. New error / early-return branch (+15)
+    added_error_blocks = [
+        it
+        for it in diff.items
+        if it.kind == "added_block"
+        and it.detail_b
+        and (
+            "returns " in it.detail_b.lower()
+            or _matches_any(it.detail_b, _ERROR_BRANCH_KEYWORDS)
+        )
+    ]
+    if added_error_blocks:
+        score += 15.0
+        _add_cat("error_branch_added")
+        _add_hint(f"Added error/return branch: {added_error_blocks[0].detail_b}")
+
+    # 6. Changed constants (+10)
+    if changed_consts:
+        score += 10.0
+        _add_cat("constant_changed")
+        cc = changed_consts[0]
+        _add_hint(f"Changed constant {cc.detail_a} -> {cc.detail_b}")
+
+    # 7. Non-logging call edits without any higher-signal category (+5)
+    if score == 0.0:
+        non_log_calls = [
+            c
+            for c in (diff.added_calls + diff.removed_calls)
+            if not _matches_any(_normalize_callee_for_audit(c), _BENIGN_LOG_KEYWORDS)
+        ]
+        if non_log_calls:
+            score += 5.0
+            _add_cat("call_changed")
+            _add_hint(f"Modified callee: {non_log_calls[0]}")
+
+    return round(score, 2), categories, hints
+
+
+def audit_binary_patches(
+    diff_result: BinaryDiffResult,
+    cfg_pairs: list[tuple[BinaryDiffEntry, CfgResult, CfgResult]],
+    *,
+    top_k: int = 15,
+    annotations_a: list[AnnotationRecord] | None = None,
+    annotations_b: list[AnnotationRecord] | None = None,
+    known_functions_a: list[FunctionInfo] | None = None,
+    known_functions_b: list[FunctionInfo] | None = None,
+) -> WholeBinaryPatchAudit:
+    """Rank modified functions across two binary versions by security-review relevance."""
+    ranked: list[RankedPatchFunction] = []
+
+    for entry, cfg_a, cfg_b in cfg_pairs:
+        sem_diff = diff_function_cfgs(
+            cfg_a,
+            cfg_b,
+            annotations_a=annotations_a,
+            annotations_b=annotations_b,
+            known_functions_a=known_functions_a,
+            known_functions_b=known_functions_b,
+        )
+        name_a = entry.name_a or cfg_a.name or sem_diff.function_name
+        name_b = entry.name_b or cfg_b.name or sem_diff.function_name
+        addr_a = entry.addr_a if entry.addr_a is not None else cfg_a.address
+        addr_b = entry.addr_b if entry.addr_b is not None else cfg_b.address
+
+        risk_score, categories, security_hints = _score_semantic_diff(
+            sem_diff,
+            func_name=name_b or name_a,
+        )
+        risk_level = _risk_level_for_score(risk_score)
+
+        ranked.append(
+            RankedPatchFunction(
+                name_a=name_a,
+                name_b=name_b,
+                addr_a=addr_a,
+                addr_b=addr_b,
+                similarity=entry.similarity,
+                risk_score=risk_score,
+                risk_level=risk_level,
+                categories=categories,
+                security_hints=security_hints,
+                diff_summary=sem_diff,
+            )
+        )
+
+    ranked.sort(key=lambda r: (-r.risk_score, r.similarity, r.name_b, r.name_a))
+
+    modified_in_diff = sum(1 for e in diff_result.entries if e.status == "modified")
+    total_modified = max(modified_in_diff, len(cfg_pairs))
+    high_risk_count = sum(1 for r in ranked if r.risk_level == "high")
+    medium_risk_count = sum(1 for r in ranked if r.risk_level == "medium")
+
+    top_ranked = ranked[: max(0, top_k)]
+
+    summary = [
+        (
+            f"Audited {len(cfg_pairs)} of {total_modified} modified function(s) between "
+            f"{diff_result.sample_a} and {diff_result.sample_b}: "
+            f"{high_risk_count} high-risk, {medium_risk_count} medium-risk."
+        )
+    ]
+    notable = [r for r in top_ranked if r.risk_score > 0.0][:5]
+    if notable:
+        for r in notable:
+            cats = ", ".join(r.categories) if r.categories else "general"
+            summary.append(
+                f"[{r.risk_level.upper()} {r.risk_score:.0f}] {r.name_b}: {cats}"
+                + (f" — {r.security_hints[0]}" if r.security_hints else "")
+            )
+    else:
+        summary.append("No security-relevant patch patterns detected among audited functions.")
+
+    return WholeBinaryPatchAudit(
+        sample_a=diff_result.sample_a,
+        sample_b=diff_result.sample_b,
+        total_modified_functions=total_modified,
+        audited_functions=len(cfg_pairs),
+        high_risk_count=high_risk_count,
+        ranked_functions=top_ranked,
+        summary=summary,
     )

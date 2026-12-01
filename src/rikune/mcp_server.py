@@ -74,6 +74,11 @@ _TOOL_CATALOG: tuple[dict[str, Any], ...] = (
     {"name": "macho_inspect", "category": "static", "tags": ["macos", "ios", "macho", "objc", "swift", "entitlements", "codesign", "cfstring"], "summary": "Pure-Python macOS/iOS Mach-O Objective-C 2.0 classes/methods/IMPs/CFStrings, Swift 5+ types/demangling, and LC_CODE_SIGNATURE entitlements inspector."},
     {"name": "bundle_inspect", "category": "static", "tags": ["pyinstaller", "asar", "electron", "hermes", "flutter", "dart", "pyc", "bundle", "unpack"], "summary": "Inspect or extract cross-platform app bundles & bytecode (PyInstaller MEI/.pyc, Electron ASAR, React Native Hermes .hbc, Flutter Dart AOT)."},
     {"name": "deobf_cfg", "category": "graph", "tags": ["ollvm", "cff", "deobfuscate", "unflatten", "opaque-predicate", "mba", "cfg"], "summary": "Deobfuscate native x86_64/ARM64 function CFGs: OLLVM control-flow unflattening, opaque-predicate/dead-block pruning, and MBA simplification."},
+    {"name": "recover_types", "category": "graph", "tags": ["struct", "types", "c-header", "ida", "offsets", "fields"], "summary": "Recover cross-function C struct layouts, field types, compilable C headers, and IDA Python snippets."},
+    {"name": "link_project", "category": "graph", "tags": ["multi-binary", "project", "apk", "jni", "asar", "wasm", "imports", "exports"], "summary": "Cross-link multi-binary projects: Android APK DEX<->JNI .so, JS/Electron ASAR<->WASM, and native imports<->exports."},
+    {"name": "taint_audit", "category": "graph", "tags": ["taint", "audit", "source-to-sink", "bounds", "security", "remediation"], "summary": "Run defensive static source-to-sink data-flow & missing-validation audit with remediation recommendations."},
+    {"name": "slice_trace", "category": "verify", "tags": ["vm", "devirtualize", "trace", "slice", "dispatcher", "unicorn", "dead-code"], "summary": "Emulate in Unicorn, detect VM indirect-branch dispatchers, and backward-slice execution traces to core semantics."},
+    {"name": "audit_report", "category": "static", "tags": ["report", "html", "markdown", "yara", "evidence", "lineage", "export"], "summary": "Build an evidence-backed Markdown/HTML audit report and yara-x-validated defensive YARA rule."},
     {"name": "job_manage", "category": "jobs", "tags": ["async", "job", "ghidra", "index"], "summary": "Start or poll background jobs such as headless Ghidra indexing."},
     {"name": "artifact_read", "category": "jobs", "tags": ["artifact", "pagination", "truncated"], "summary": "Read persisted or truncated tool outputs in paginated slices."},
     {"name": "tool_search", "category": "jobs", "tags": ["search", "discover", "help", "intent"], "summary": "Find Rikune tools by natural-language intent, tag, or category."},
@@ -468,8 +473,19 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
         backend: str = "auto",
         semantic_target: str | None = None,
         semantic_target_b: str | None = None,
+        audit: bool = False,
+        top_k: int = 15,
     ) -> dict[str, Any]:
-        """Compare functions across two binaries to pinpoint added, removed, and modified code. Pass semantic_target for CFG-level semantic patch diff (added checks, changed calls, security hints)."""
+        """Compare functions across two binaries. Pass semantic_target for single-function CFG patch diff, or audit=True for whole-binary semantic patch risk ranking."""
+        if audit:
+            rec_a = eng.workspace.resolve(sample_a)
+            rep = eng.audit_patch(sample_a, sample_b, backend=backend, top_k=top_k)
+            return eng.guard.bound_payload(
+                rep.model_dump(),
+                sample_sha256=rec_a.sha256,
+                kind="patch_audit",
+                title="Whole-binary semantic patch audit",
+            )
         if semantic_target:
             rec_a = eng.workspace.resolve(sample_a)
             sem = eng.diff_function_semantic(
@@ -1066,6 +1082,114 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
             sample_sha256=resolved.sha256,
             kind="deobf_cfg",
             title=f"CFG deobfuscation for {target}",
+        )
+
+    @server.tool(name="recover_types", annotations=READ_ONLY)
+    def recover_types_tool(
+        sample: str,
+        targets: list[str] | None = None,
+        base_name: str = "auto_struct",
+        limit: int = 12,
+        backend: str = "auto",
+    ) -> dict[str, Any]:
+        """Recover cross-function C struct layouts, field types, compilable C headers, and IDA Python snippets."""
+        resolved = eng.workspace.resolve(sample)
+        res = eng.recover_types(
+            resolved.sha256,
+            targets=targets,
+            backend=backend,
+            base_name=base_name,
+            limit=limit,
+        )
+        return eng.guard.bound_payload(
+            res.model_dump(),
+            sample_sha256=resolved.sha256,
+            kind="recover_types",
+            title="Cross-function C struct recovery",
+        )
+
+    @server.tool(name="link_project", annotations=READ_ONLY)
+    def link_project_tool(
+        samples: list[str],
+    ) -> dict[str, Any]:
+        """Cross-link multi-binary projects: Android APK DEX<->JNI .so, JS/Electron ASAR<->WASM, and native imports<->exports."""
+        res = eng.link_project(samples)
+        first_sha = eng.workspace.resolve(samples[0]).sha256 if samples else None
+        return eng.guard.bound_payload(
+            res.model_dump(),
+            sample_sha256=first_sha,
+            kind="link_project",
+            title="Multi-binary project cross-linking",
+        )
+
+    @server.tool(name="taint_audit", annotations=READ_ONLY)
+    def taint_audit_tool(
+        sample: str,
+        targets: list[str] | None = None,
+        limit: int = 15,
+        backend: str = "auto",
+    ) -> dict[str, Any]:
+        """Run defensive static source-to-sink data-flow & missing-validation audit with remediation recommendations."""
+        resolved = eng.workspace.resolve(sample)
+        res = eng.taint_audit(
+            resolved.sha256,
+            targets=targets,
+            backend=backend,
+            limit=limit,
+        )
+        return eng.guard.bound_payload(
+            res.model_dump(),
+            sample_sha256=resolved.sha256,
+            kind="taint_audit",
+            title="Static source-to-sink data-flow audit",
+        )
+
+    @server.tool(name="slice_trace", annotations=READ_ONLY)
+    def slice_trace_tool(
+        sample: str,
+        target: str,
+        target_reg: str = "rax",
+        args: list[int] | None = None,
+        max_instructions: int = 4000,
+        max_sliced: int = 200,
+    ) -> dict[str, Any]:
+        """Emulate a function in Unicorn, detect VM indirect-branch dispatchers, and backward-slice execution traces to core semantics."""
+        resolved = eng.workspace.resolve(sample)
+        res = eng.slice_trace(
+            resolved.sha256,
+            target,
+            target_reg=target_reg,
+            args=args,
+            max_instructions=max_instructions,
+            max_sliced=max_sliced,
+        )
+        return eng.guard.bound_payload(
+            res.model_dump(),
+            sample_sha256=resolved.sha256,
+            kind="slice_trace",
+            title=f"VM trace slice for {target}",
+        )
+
+    @server.tool(name="audit_report", annotations=READ_ONLY)
+    def audit_report_tool(
+        sample: str,
+        fmt: Literal["markdown", "html"] = "markdown",
+        include_yara: bool = True,
+        rule_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Generate an evidence-backed Markdown or XSS-safe HTML audit report and yara-x-validated defensive YARA rule."""
+        resolved = eng.workspace.resolve(sample)
+        res = eng.audit_report(
+            resolved.sha256,
+            fmt=fmt,
+            include_yara=include_yara,
+            rule_name=rule_name,
+        )
+        return eng.guard.bound_payload(
+            res.model_dump(),
+            sample_sha256=resolved.sha256,
+            kind="audit_report",
+            title=f"Audit report ({fmt})",
         )
 
     # ------------------------------------------------------------------

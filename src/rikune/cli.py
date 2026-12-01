@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any, Literal
 
 import typer
@@ -1101,11 +1102,21 @@ def diff_cmd(
         help="Optional function name/address for semantic CFG patch diff (added checks, changed calls).",
     ),
     target_b: str | None = typer.Option(None, "--target-b", help="Optional target address in sample_b for --semantic."),
+    audit: bool = typer.Option(
+        False,
+        "--audit",
+        help="Run whole-binary semantic patch audit ranking modified functions by security-review priority.",
+    ),
+    top_k: int = typer.Option(15, "--top-k", help="Top ranked functions to return when --audit is set."),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
-    """Byte-aware function diff (or --semantic CFG patch diff) across two binaries."""
+    """Byte-aware function diff, --semantic CFG patch diff, or --audit whole-binary patch triage."""
     eng = _engine()
     try:
+        if audit:
+            rep = eng.audit_patch(sample_a, sample_b, backend=backend, top_k=top_k)
+            _emit(rep.model_dump(), as_json=as_json)
+            return
         if semantic:
             sem = eng.diff_function_semantic(
                 sample_a, sample_b, semantic, target_b=target_b, backend=backend
@@ -1210,6 +1221,128 @@ def deobf_cfg_cmd(
             f"dead={len(res.removed_dead_blocks)} mba={res.mba_simplifications}\n"
         )
         typer.echo(res.lifted_pseudocode)
+    finally:
+        eng.close()
+
+
+@app.command("types")
+def types_cmd(
+    sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    target: list[str] = typer.Option(None, "--target", "-t", help="Function name(s) or hex address(es) to analyze."),
+    base_name: str = typer.Option("auto_struct", "--name", help="Base name for recovered C structs."),
+    limit: int = typer.Option(12, "--limit", "-n"),
+    backend: str = typer.Option("auto", "--backend", "-b"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Recover cross-function C struct layouts, field types, C headers & IDA Python snippets."""
+    eng = _engine()
+    try:
+        res = eng.recover_types(
+            sample,
+            targets=list(target) if target else None,
+            backend=backend,
+            base_name=base_name,
+            limit=limit,
+        )
+        if as_json:
+            _emit(res.model_dump(), as_json=True)
+            return
+        typer.echo(res.combined_c_header or "// No struct layouts recovered.")
+    finally:
+        eng.close()
+
+
+@app.command("link-project")
+def link_project_cmd(
+    samples: list[str] = typer.Argument(..., help="Two or more sample paths or SHA-256 IDs to cross-link."),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Cross-link multi-binary projects (APK DEX<->JNI .so, JS/ASAR<->WASM, native import<->export)."""
+    eng = _engine()
+    try:
+        res = eng.link_project(list(samples))
+        _emit(res.model_dump(), as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command("taint-audit")
+def taint_audit_cmd(
+    sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    target: list[str] = typer.Option(None, "--target", "-t", help="Function name(s) or hex address(es)."),
+    limit: int = typer.Option(15, "--limit", "-n"),
+    backend: str = typer.Option("auto", "--backend", "-b"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Run defensive static source-to-sink data-flow & missing-validation audit with remediation hints."""
+    eng = _engine()
+    try:
+        res = eng.taint_audit(
+            sample,
+            targets=list(target) if target else None,
+            backend=backend,
+            limit=limit,
+        )
+        _emit(res.model_dump(), as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command("trace-slice")
+def trace_slice_cmd(
+    sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    target: str = typer.Argument(..., help="Target function name or hex address."),
+    reg: str = typer.Option("rax", "--reg", "-r", help="Target output register to backward-slice (e.g. rax, x0)."),
+    arg: list[str] = typer.Option(None, "--arg", "-a", help="Integer argument(s) passed to function."),
+    max_insns: int = typer.Option(4000, "--max-insns"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Emulate in Unicorn, detect VM indirect-branch dispatchers, and backward-slice trace to core semantics."""
+    parsed_args = [_parse_int_opt(a, "--arg") for a in (arg or [])]
+    eng = _engine()
+    try:
+        res = eng.slice_trace(
+            sample,
+            target,
+            target_reg=reg,
+            args=parsed_args or None,
+            max_instructions=max_insns,
+        )
+        _emit(res.model_dump(), as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command("report")
+def report_cmd(
+    sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    fmt: str = typer.Option("markdown", "--fmt", "-f", help="markdown | html"),
+    yara: bool = typer.Option(True, "--yara/--no-yara", help="Include yara-x-validated defensive YARA rule."),
+    rule_name: str | None = typer.Option(None, "--rule-name", help="Custom YARA rule identifier."),
+    output: Path | None = typer.Option(None, "--output", "-o", help="Optional output file path."),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Generate an evidence-backed Markdown/HTML audit report and validated defensive YARA rule."""
+    if fmt not in ("markdown", "html"):
+        raise typer.BadParameter(f"Unsupported --fmt: {fmt} (expected markdown | html)")
+    fmt_lit: Literal["markdown", "html"] = fmt  # type: ignore[assignment]
+    eng = _engine()
+    try:
+        res = eng.audit_report(
+            sample,
+            fmt=fmt_lit,
+            include_yara=yara,
+            rule_name=rule_name,
+        )
+        if output is not None:
+            output.write_text(res.content, encoding="utf-8")
+        if as_json:
+            _emit(res.model_dump(), as_json=True)
+            return
+        if output is not None:
+            typer.echo(f"Wrote {res.format} report ({len(res.content)} chars) to {output}")
+        else:
+            typer.echo(res.content)
     finally:
         eng.close()
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 import uuid
 from pathlib import Path
@@ -41,8 +42,16 @@ from rikune.graph.export import ExportFormat
 from rikune.graph.export import export_annotations as build_annotation_export
 from rikune.graph.lifter import lift_cfg_to_pseudocode
 from rikune.graph.overlay import apply_overlay_to_decompile, apply_overlay_to_functions
-from rikune.graph.patch_diff import SemanticFunctionDiff, diff_function_cfgs
+from rikune.graph.patch_diff import (
+    SemanticFunctionDiff,
+    WholeBinaryPatchAudit,
+    audit_binary_patches,
+    diff_function_cfgs,
+)
+from rikune.graph.project_link import ProjectLinkReport, link_project_samples
 from rikune.graph.slicer import rank_functions, slice_call_graph
+from rikune.graph.taint_audit import StaticTaintAuditReport, audit_static_taint
+from rikune.graph.type_recovery import TypeRecoveryReport, recover_struct_types
 from rikune.static.app_bundle import AppBundleReport, inspect_app_bundle
 from rikune.static.axml import parse_apk_manifest, parse_axml_bytes
 from rikune.static.crypto_ops import CryptoTransformResult, crypto_transform
@@ -74,6 +83,12 @@ from rikune.static.pattern import (
     search_bytes_pattern,
 )
 from rikune.static.protocol import ProtocolInspectResult, inspect_protocol_file
+from rikune.static.report_yara import (
+    AuditReportResult,
+    GeneratedYaraRule,
+    build_audit_report,
+    generate_yara_rule,
+)
 from rikune.static.strings import extract_strings
 from rikune.static.unpacker import (
     UnpackResult,
@@ -95,6 +110,7 @@ from rikune.verify.symbolic import (
     solve_path,
 )
 from rikune.verify.trace import EmulationTraceResult, trace_function
+from rikune.verify.trace_slice import TraceSliceReport, TraceStep, analyze_and_slice_trace
 from rikune.verify.unicorn_emu import emulate_function
 
 _STDLIB_PREFIXES: tuple[str, ...] = (
@@ -1324,6 +1340,256 @@ class RikuneEngine:
         anns = self.store.list_annotations(sample.sha256)
         known = be.list_functions(path, sample.sha256)
         return deobfuscate_cfg(cfg_res, annotations=anns, known_functions=known)
+
+    def recover_types(
+        self,
+        sample_id_or_path: str,
+        targets: list[str] | None = None,
+        *,
+        backend: str = "auto",
+        base_name: str = "auto_struct",
+        limit: int = 12,
+    ) -> TypeRecoveryReport:
+        """Recover cross-function C struct layouts, field types, C headers & IDA snippets."""
+        sample = self.workspace.resolve(sample_id_or_path)
+        be = self.backends.get(backend)
+        path = self.workspace.sample_path(sample)
+        target_list = list(targets or [])
+        if not target_list:
+            fns = self.list_functions(
+                sample.sha256,
+                backend=backend,
+                exclude_stdlib=True,
+                limit=max(1, limit),
+            )
+            target_list = [hex(fn.address) for fn in fns if not fn.is_import and not fn.is_thunk]
+        cfgs: list[CfgResult] = []
+        fast_be = self.backends.get("fast")
+        for t in target_list[: max(1, limit)]:
+            resolved = self._resolve_symbol_target(sample.sha256, t)
+            c = be.cfg(path, sample.sha256, resolved)
+            if not c.blocks and be.name != "fast":
+                c = fast_be.cfg(path, sample.sha256, resolved)
+            if c.blocks:
+                cfgs.append(c)
+        return recover_struct_types(cfgs, base_name=base_name)
+
+    def audit_patch(
+        self,
+        sample_a: str,
+        sample_b: str,
+        *,
+        backend: str = "auto",
+        top_k: int = 15,
+        max_cfg_pairs: int = 30,
+    ) -> WholeBinaryPatchAudit:
+        """Run whole-binary semantic patch triage ranking modified functions by security-review relevance."""
+        rec_a = self.workspace.resolve(sample_a)
+        rec_b = self.workspace.resolve(sample_b)
+        diff_res = self.diff_binaries(rec_a.sha256, rec_b.sha256, backend=backend)
+        modified = [e for e in diff_res.entries if e.status == "modified"]
+        modified.sort(key=lambda e: e.similarity)
+        cfg_pairs: list[tuple[Any, CfgResult, CfgResult]] = []
+        be = self.backends.get(backend)
+        fast_be = self.backends.get("fast")
+        path_a = self.workspace.sample_path(rec_a)
+        path_b = self.workspace.sample_path(rec_b)
+        for entry in modified[: max(1, max_cfg_pairs)]:
+            t_a = hex(entry.addr_a) if entry.addr_a is not None else (entry.name_a or "")
+            t_b = hex(entry.addr_b) if entry.addr_b is not None else (entry.name_b or "")
+            if not t_a or not t_b:
+                continue
+            cfg_a = be.cfg(path_a, rec_a.sha256, t_a)
+            if not cfg_a.blocks and be.name != "fast":
+                cfg_a = fast_be.cfg(path_a, rec_a.sha256, t_a)
+            cfg_b = be.cfg(path_b, rec_b.sha256, t_b)
+            if not cfg_b.blocks and be.name != "fast":
+                cfg_b = fast_be.cfg(path_b, rec_b.sha256, t_b)
+            if cfg_a.blocks and cfg_b.blocks:
+                cfg_pairs.append((entry, cfg_a, cfg_b))
+        return audit_binary_patches(diff_res, cfg_pairs, top_k=top_k)
+
+    def link_project(
+        self,
+        samples: list[str],
+    ) -> ProjectLinkReport:
+        """Link cross-component references across multiple samples (APK DEX<->JNI .so, JS/ASAR<->WASM, native import<->export)."""
+        resolved_items: list[tuple[str, Path, BinaryMetadata | None]] = []
+        for s in samples:
+            rec = self.workspace.resolve(s)
+            path = self.workspace.sample_path(rec)
+            meta: BinaryMetadata | None = None
+            try:
+                meta = self.get_metadata(rec.sha256)
+            except Exception:  # noqa: BLE001
+                meta = None
+            resolved_items.append((rec.sha256, path, meta))
+        return link_project_samples(resolved_items)
+
+    def taint_audit(
+        self,
+        sample_id_or_path: str,
+        targets: list[str] | None = None,
+        *,
+        backend: str = "auto",
+        limit: int = 15,
+    ) -> StaticTaintAuditReport:
+        """Run defensive static source-to-sink data-flow & missing-validation audit with remediation advice."""
+        sample = self.workspace.resolve(sample_id_or_path)
+        be = self.backends.get(backend)
+        path = self.workspace.sample_path(sample)
+        target_list = list(targets or [])
+        if not target_list:
+            fns = self.list_functions(
+                sample.sha256,
+                backend=backend,
+                exclude_stdlib=True,
+                limit=max(1, limit),
+            )
+            target_list = [hex(fn.address) for fn in fns if not fn.is_import and not fn.is_thunk]
+        cfgs: list[CfgResult] = []
+        fast_be = self.backends.get("fast")
+        for t in target_list[: max(1, limit)]:
+            resolved = self._resolve_symbol_target(sample.sha256, t)
+            c = be.cfg(path, sample.sha256, resolved)
+            if not c.blocks and be.name != "fast":
+                c = fast_be.cfg(path, sample.sha256, resolved)
+            if c.blocks:
+                cfgs.append(c)
+        sym_map: dict[int, str] = {}
+        for fn in be.list_functions(path, sample.sha256):
+            if fn.address and fn.name:
+                sym_map[fn.address] = fn.name
+        return audit_static_taint(cfgs, symbol_map=sym_map or None)
+
+    def slice_trace(
+        self,
+        sample_id_or_path: str,
+        target: str,
+        *,
+        target_reg: str = "rax",
+        args: list[int] | None = None,
+        max_instructions: int = 4000,
+        max_sliced: int = 200,
+    ) -> TraceSliceReport:
+        """Emulate a target function in Unicorn, detect VM indirect-branch dispatchers, and backward-slice the trace to core semantic operations."""
+        from unicorn import UC_HOOK_CODE, UcError
+
+        from rikune.static.disasm import _capstone_engine
+        from rikune.verify.trace import _init_runtime_env
+        from rikune.verify.unicorn_emu import (
+            _create_uc,
+            _load_binary_segments,
+            _parse_binary_with_owner,
+            _setup_call_frame,
+        )
+
+        sample = self.workspace.resolve(sample_id_or_path)
+        path = self.workspace.sample_path(sample)
+        meta = self.get_metadata(sample.sha256)
+        arch = meta.arch or "x86_64"
+        resolved = self._resolve_symbol_target(sample.sha256, target)
+        start_addr = parse_address(resolved)
+        if start_addr is None:
+            be = self.backends.get("auto")
+            for fn in be.list_functions(path, sample.sha256):
+                if fn.name.lower() == target.lower() or target.lower() in fn.name.lower():
+                    start_addr = fn.address
+                    break
+        if start_addr is None:
+            raise KeyError(f"Cannot resolve trace_slice target '{target}' in sample {sample.sha256[:12]}")
+
+        cs = _capstone_engine(arch, bits=meta.bits or 64, endianness=meta.endianness or "little")
+        mu, is_64 = _create_uc(arch, endianness=meta.endianness or "little")
+        _lief_owner, parsed_bin = _parse_binary_with_owner(path, meta)
+        mapped = _load_binary_segments(mu, path, meta, parsed=parsed_bin, is_64=is_64)
+        cc = "win64" if (meta.file_format == "pe" and is_64) else ("cdecl" if not is_64 else "sysv")
+        img_base = meta.image_base or (0x0000_0001_4000_0000 if is_64 else 0x0040_0000)
+        stack_base, heap_base, sentinel, _stub = _init_runtime_env(
+            mu,
+            mapped,
+            arch=arch,
+            calling_convention=cc,
+            is_64=is_64,
+            image_base=img_base,
+            enable_stubs=True,
+            setup_peb=(meta.file_format == "pe"),
+        )
+        _setup_call_frame(
+            mu,
+            arch=arch,
+            calling_convention=cc,
+            stack_base=stack_base,
+            sentinel=sentinel,
+            args=args or [],
+            registers=None,
+            heap_cursor=heap_base,
+        )
+        steps: list[TraceStep] = []
+
+        def _on_code(uc: Any, address: int, size: int, _user: Any) -> None:
+            if address == sentinel or len(steps) >= max_instructions:
+                uc.emu_stop()
+                return
+            try:
+                raw_insn = bytes(uc.mem_read(address, min(max(size, 1), 16)))
+                decoded = next(cs.disasm(raw_insn, address, count=1), None)
+                if decoded is not None:
+                    steps.append(
+                        TraceStep(
+                            address=address,
+                            mnemonic=str(decoded.mnemonic),
+                            op_str=str(decoded.op_str),
+                        )
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+
+        mu.hook_add(UC_HOOK_CODE, _on_code)
+        with contextlib.suppress(UcError):
+            mu.emu_start(start_addr, sentinel, count=max_instructions)
+
+        eff_reg = target_reg
+        if arch in ("arm64", "aarch64") and target_reg == "rax":
+            eff_reg = "x0"
+        elif arch in ("x86", "i386") and target_reg == "rax":
+            eff_reg = "eax"
+        return analyze_and_slice_trace(
+            steps,
+            target_reg=eff_reg,
+            arch=arch,
+            max_sliced=max_sliced,
+        )
+
+    def audit_report(
+        self,
+        sample_id_or_path: str,
+        *,
+        fmt: Literal["markdown", "html"] = "markdown",
+        include_yara: bool = True,
+        rule_name: str | None = None,
+    ) -> AuditReportResult:
+        """Build an evidence-backed Markdown/HTML audit report and optional yara-x-validated defensive YARA rule."""
+        sample = self.workspace.resolve(sample_id_or_path)
+        path = self.workspace.sample_path(sample)
+        triage = self.static_triage(sample.sha256)
+        anns = self.store.list_annotations(sample.sha256)
+        lineage = self.sample_lineage(sample.sha256)
+        yara_rule: GeneratedYaraRule | None = None
+        if include_yara:
+            yara_rule = generate_yara_rule(
+                triage,
+                path,
+                annotations=anns,
+                rule_name=rule_name,
+            )
+        return build_audit_report(
+            triage,
+            annotations=anns,
+            lineage=lineage,
+            yara_rule=yara_rule,
+            fmt=fmt,
+        )
 
     # ------------------------------------------------------------------
     # Live Symbol Overlay (Annotations)
