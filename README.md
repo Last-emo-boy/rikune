@@ -2,16 +2,16 @@
 
 # ⚡ Rikune
 
-### Verified Reverse-Engineering Core Engine for AI Agents & Analysts
+### Cross-Platform, Verification-First Reverse-Engineering Engine (CLI · MCP · Bridges)
 
-*Stop guessing what binaries do — slice, decompile, micro-emulate, solve, and prove it.*
+*Analyze binaries, mobile apps, protocols, and obfuscated scripts — and prove findings deterministically.*
 
 <p>
+  <a href="https://pypi.org/project/rikune/">
+    <img src="https://img.shields.io/pypi/v/rikune?color=0ea5e9&label=PyPI" alt="PyPI" />
+  </a>
   <a href="https://github.com/Last-emo-boy/rikune/actions/workflows/ci.yml">
     <img src="https://github.com/Last-emo-boy/rikune/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" />
-  </a>
-  <a href="https://github.com/Last-emo-boy/rikune/releases/latest">
-    <img src="https://img.shields.io/github/v/release/Last-emo-boy/rikune?color=0ea5e9&label=release" alt="Latest Release" />
   </a>
   <a href="./pyproject.toml">
     <img src="https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-3776ab" alt="Python 3.11+" />
@@ -19,11 +19,8 @@
   <a href="./LICENSE">
     <img src="https://img.shields.io/badge/license-MIT-22c55e" alt="License MIT" />
   </a>
-  <a href="#mcp-tool-surface-36-real-primitives">
-    <img src="https://img.shields.io/badge/MCP%20Tools-36%20Real%20Primitives-8b5cf6" alt="36 MCP Tools" />
-  </a>
-  <a href="#verified-benchmark-suite-1010-passing">
-    <img src="https://img.shields.io/badge/Benchmarks-10%2F10%20Passing-10b981" alt="10/10 Benchmarks" />
+  <a href="#tool-surface-36-primitives">
+    <img src="https://img.shields.io/badge/MCP%20%26%20CLI-36%20Primitives-8b5cf6" alt="36 Primitives" />
   </a>
 </p>
 
@@ -31,7 +28,7 @@
   <strong>English</strong> · <a href="./README_zh.md">简体中文</a> ·
   <a href="./docs/ARCHITECTURE.md">Architecture</a> ·
   <a href="./SKILL.md">Agent Skill</a> ·
-  <a href="./bridges/README.md">IDA / Ghidra Bridges</a> ·
+  <a href="./bridges/README.md">IDE &amp; Frida Bridges</a> ·
   <a href="./CHANGELOG.md">Changelog</a>
 </p>
 
@@ -39,45 +36,42 @@
 
 ---
 
-> **v2.0+ is now `main`!** The legacy v1 TypeScript/Node monolith has been retired to the [`deprecated`](https://github.com/Last-emo-boy/rikune/tree/deprecated) branch (and frozen on tag [`v1-legacy`](https://github.com/Last-emo-boy/rikune/releases/tag/v1-legacy)).
+> **v2 is now `main`.** The legacy v1 TypeScript/Node platform has been archived on the [`deprecated`](https://github.com/Last-emo-boy/rikune/tree/deprecated) branch and [`v1-legacy`](https://github.com/Last-emo-boy/rikune/releases/tag/v1-legacy) tag.
 
-## Why Rikune v2?
+## What is Rikune?
 
-Single-tool MCP bridges (`ida-mcp`, Binary Ninja MCP, `GhidraMCP`, `r2mcp`) are remote controls for static GUI databases — leaving AI agents to **mentally guess** crypto, obfuscation, packers, and branch logic.
+**Rikune is NOT just a thin MCP wrapper around another tool.** It is a **self-contained, cross-platform reverse-engineering engine** that ships three ways to work from one binary:
 
-**Rikune v2** is a ground-up, native Python reverse-engineering engine built around a **deterministic verification loop**:
+| Mode | Best For | How You Use It |
+| :--- | :--- | :--- |
+| **🖥️ Standalone CLI** | Human analysts, scripts, pipelines | `rikune triage`, `rikune decompile --lift`, `rikune emulate`, `rikune managed`, `rikune js-deobf`, `rikune protocol` (`--json` everywhere) |
+| **🤖 MCP Server** | Claude Code, VS Code Copilot, Cursor | Run `rikune mcp --transport stdio` to expose **36 real executable primitives** + `tool_search` + Prompts + Resources |
+| **🔌 IDE & Runtime Bridges** | Working alongside IDA Pro, Ghidra, or Frida | Pull live decompilation from IDA/Ghidra GUI, verify in Unicorn/Z3, and push `[VERIFIED]` symbols/types/captures straight back |
 
-```mermaid
-flowchart LR
-    A[Binary / Script Intake<br/>SHA-256 Read-Only Vault] --> B[Static Triage & Forensics<br/>PE/ELF/Mach-O/WASM/.NET/APK<br/>Crypto · Go/Rust · Data Xrefs]
-    B --> C[Token-Aware Graph Slice<br/>Entry ↔ API/String/Crypto Anchors<br/>Cached Rizin · Ghidra · IDE Bridge]
-    C --> D[Verification Loop<br/>Unicorn Ring-3 PEB/BCrypt/Stubs<br/>SMC/OEP Unpack · Batch Decrypt<br/>API-Hash · Z3 / angr]
-    D --> E[Live Overlay & Lineage<br/>Verified Renames · Types · Values<br/>Derived Child Payloads]
-    E --> C
-    E --> F[Two-Way Export<br/>IDA · Ghidra · Rizin<br/>Markdown · JSON · Live GUI Sync]
-```
-
-### What Makes It Different
-
-| Pillar | What Rikune v2 Delivers |
-| :--- | :--- |
-| **🔬 Verification-First** | Map real PE/ELF/Mach-O segments into **Unicorn** with Win64 Ring-3 GDT (`CS=0x33`/`SS=0x2B`), TLS, `KUSER_SHARED_DATA`, synthetic `ntdll`/`kernel32`/`bcrypt` PE export tables (real SHA-256/HMAC + Win10 syscall prologues), non-invasive `hook_returns`/`hook_skips`, and automatic **SMC/OEP unpacking** with **auto-persisted IAT annotations**. |
-| **🧠 Token Economics** | Never dump 5,000 functions into an LLM context. Rank high-signal code, slice shortest **Entry → Sink** paths from string, direct-IAT API, or detected crypto-constant anchors (`AES`/`RC5`/`ChaCha20`/`SHA256`/`CRC32`/`SM4`/`TEA`), and auto-spill oversized outputs to paginated artifacts. |
-| **🔁 Live Overlay & Two-Way IDE Interop** | Verified renames, C prototypes/structs (`type`), and decoded strings automatically overlay onto every subsequent read — and can be exported safely to **IDA Python / Ghidra / Rizin / Markdown / JSON** or pushed directly back into live **IDA Pro / Ghidra GUI** sessions. |
-| **🌳 Non-Destructive Lineage** | Unpack UPX, dump dirty Unicorn sections (`--derive-image`), carve embedded PE/ELF/ZIP/Base85+Gzip payloads, or apply `nop`/`invert_branch` patches into immutable parent→child lineage trees. |
-| **🛡️ Native, Lean & Safe** | Runs natively on **macOS (Apple Silicon & Intel)**, **Linux**, and **Windows** via Python + `uv`. Built-in untrusted-binary **prompt-injection guard** in `ResponseGuard`. Optional Docker container for untrusted malware isolation. |
+Zero manual virtualenv, zero mandatory Docker, zero JDK/Node.js required for core capabilities — install via `uvx` / `pip` or grab a single-file binary from GitHub Releases.
 
 ---
 
-## v1 (`deprecated`) vs. v2 (`main`)
+## Core Architecture
 
-| Dimension | v1 (`deprecated` / `v1-legacy`) | v2 (`main`) |
-| :--- | :--- | :--- |
-| **Codebase & Architecture** | ~435k LOC TypeScript + 7.7k-line Python worker + 117 plugins | Clean, modular native Python (`uv`), zero IPC glue |
-| **Tool Surface** | ~355 tools (many `plan-only` stubs) + 4 meta-discovery proxies | **32 real executable primitives** + lightweight `tool_search` + 3 Prompts + 3 Resources |
-| **Persistence** | 24 SQLite tables + heartbeat lease locks | **5 clean SQLite tables** (incl. persistent `backend_cache`) + `.rzdb` cache |
-| **Platform Support** | Linux-kernel / `linux/amd64` Docker only | **Native macOS (arm64/x64), Linux, Windows** + optional Docker |
-| **Packaging** | Heavy multi-stage Node + Python + 21 Dockerfiles | **216 KB pure-Python wheel** + single `ghcr.io` core image |
+```mermaid
+flowchart LR
+    A[Read-Only Vault<br/>SHA-256 & Lineage] --> B[Static & Domain Analysis<br/>PE/ELF/Mach-O/WASM · C++ RTTI<br/>APK/DEX/.NET · JS · Protobuf/PCAP · Firmware]
+    B --> C[Navigation & Lifting<br/>Fast Native · Rizin · Ghidra · IDE Bridge<br/>Call-Graph Slicing · CFG Pseudocode Lifter]
+    C --> D[Deterministic Verification<br/>Unicorn x86/x64/ARM64/ARM32/MIPS32<br/>Win64 PEB · Linux Syscalls · SMC/OEP · Crypto · Z3]
+    D --> E[Live Overlay & Export<br/>Verified Renames · Types · Values<br/>IDA · Ghidra · Rizin · Markdown · JSON]
+    E --> C
+```
+
+### Key Capabilities
+
+- **🔬 Deterministic Verification Loop**: Map real PE / ELF / Mach-O segments into **Unicorn** (x86, x86_64, ARM64, ARM32, MIPS32 BE/LE) with Win64 Ring-3 PEB/TLS/`ntdll`/`kernel32`/`bcrypt` stubs, cross-arch Linux user-mode `syscall` hooks, non-invasive `hook_returns`/`hook_skips`, automatic **SMC/OEP unpacking** with **IAT recovery**, stack-aware **batch call-site decryption**, **API-hash resolution**, built-in FIPS/RFC **cipher transforms** (`AES`, `SM4`, `ChaCha20`, `RC4`, `XTEA`, `TEA`, `RC5`, `XOR`), and optional **Z3 / angr**.
+- **🧠 Token-Efficient Navigation & Zero-Dep Lifting**: Built-in zero-subprocess **`FastNativeBackend`** (`--backend fast`) indexes 50 MB+ Go (`.gopclntab`) and PE64 (`.pdata`) binaries in ~1–2s with `--exclude-stdlib` noise filtering; anchor-based call-graph slicing (`--string-anchor`, `--api-anchor`, `--crypto-anchors`); zero-Ghidra **CFG pseudocode lifter** (`decompile --lift`); and **C++ RTTI / vtable** recovery (Itanium + MSVC).
+- **📱 Mobile, Managed, Frontend & Protocol Coverage (All Pure Python)**:
+  - **Android & .NET (`rikune managed`)**: Binary `AndroidManifest.xml` (AXML) decoding, Dalvik DEX method disassembly, APK `lib/*.so` lineage extraction for Unicorn JNI emulation, and .NET CIL/MSIL method disassembly.
+  - **Frontend JS (`rikune js-deobf`)**: Safe offline deobfuscator (zero Node.js, zero `eval`) for hex/unicode escapes, constant folding, `obfuscator.io` string-array tables, and business API/header/key extraction.
+  - **Protocols & Firmware (`rikune protocol` / `rikune carve`)**: Schema-less Protobuf wire decoding, TLV framing, PCAP/PCAPNG packet inspection, and embedded `SquashFS` / `U-Boot uImage` / `FDT` / `CPIO` firmware inspection & carving.
+- **🔁 Live Overlay, Lineage & Safety**: Verified renames, C types, and decoded values overlay onto every subsequent read and export cleanly to **IDA / Ghidra / Rizin / Markdown / JSON** or live GUI bridges; non-destructive patching/carving/unpacking tracks immutable parent→child lineage; built-in prompt-injection guard protects agents reading untrusted binaries.
 
 ---
 
@@ -86,35 +80,32 @@ flowchart LR
 ### 1. Install (Zero-Venv, Out-of-the-Box)
 
 ```bash
-# Option A: Official PyPI via uvx / uv tool / pip (recommended, zero manual venv!)
+# Option A: Official PyPI (recommended — zero manual venv)
 uvx rikune status                 # Run immediately without installing
-uv tool install rikune            # Install globally via uv
-pip install rikune                # Or standard pip
+uv tool install rikune            # Global CLI + MCP install via uv
+pip install rikune                # Standard pip install
 
-# Optional: include Z3 symbolic constraint solving
+# Optional: include Z3 constraint solving
 uv tool install --with z3-solver rikune
 
-# Option B: Standalone single-file binary (zero Python / zero venv — download & run!)
-#   Linux x86_64 : https://github.com/Last-emo-boy/rikune/releases/download/v2.3.3/rikune-linux-x86_64
-#   macOS arm64  : https://github.com/Last-emo-boy/rikune/releases/download/v2.3.3/rikune-macos-arm64
-#   Windows x64  : https://github.com/Last-emo-boy/rikune/releases/download/v2.3.3/rikune-windows-x86_64.exe
-
-# Verify detected backends (fast built-in, rizin, ghidra, bridge), unpackers, and verification engines
-rikune status
+# Option B: Standalone single-file executable (zero Python required — download & run!)
+#   Linux x86_64 : https://github.com/Last-emo-boy/rikune/releases/latest/download/rikune-linux-x86_64
+#   macOS arm64  : https://github.com/Last-emo-boy/rikune/releases/latest/download/rikune-macos-arm64
+#   Windows x64  : https://github.com/Last-emo-boy/rikune/releases/latest/download/rikune-windows-x86_64.exe
 ```
 
 <details>
-<summary><strong>Option B: Docker (isolated analysis with Rizin 0.9.1 + UPX 5.3.1 pre-installed)</strong></summary>
+<summary><strong>Option C: Docker (isolated container with Rizin 0.9.1 + UPX 5.3.1 pre-installed)</strong></summary>
 
 ```bash
-docker pull ghcr.io/last-emo-boy/rikune:2.3.3
-docker run --rm ghcr.io/last-emo-boy/rikune:2.3.3 status
+docker pull ghcr.io/last-emo-boy/rikune:latest
+docker run --rm ghcr.io/last-emo-boy/rikune:latest status
 ```
 
 </details>
 
 <details>
-<summary><strong>Option C: From source (development)</strong></summary>
+<summary><strong>Option D: From source (development)</strong></summary>
 
 ```bash
 git clone https://github.com/Last-emo-boy/rikune.git
@@ -125,11 +116,11 @@ uv run rikune status
 
 </details>
 
-> **Recommended backend**: Install [`rizin`](https://rizin.re/) (`brew install rizin` on macOS) for fast `.rzdb`-cached function indexing and disassembly. For full decompilation, set `GHIDRA_HOME` or connect a live IDE session via [`bridges/`](./bridges/README.md).
+> **Optional external backends**: Rikune works out of the box with its built-in `fast` backend and Unicorn engine. Install [`rizin`](https://rizin.re/) (`brew install rizin`) for `.rzdb`-cached full call graphs, set `GHIDRA_HOME` for Ghidra headless C decompilation, or connect a live IDE/Frida session via [`bridges/`](./bridges/README.md).
 
 ---
 
-### 2. Connect to Your AI Agent (MCP)
+### 2. Use as an MCP Server (AI Agents)
 
 Add Rikune to **VS Code Copilot**, **Claude Code**, **Claude Desktop**, or **Cursor**:
 
@@ -137,68 +128,75 @@ Add Rikune to **VS Code Copilot**, **Claude Code**, **Claude Desktop**, or **Cur
 {
   "mcpServers": {
     "rikune": {
-      "command": "rikune",
-      "args": ["mcp", "--transport", "stdio"]
+      "command": "uvx",
+      "args": ["rikune", "mcp", "--transport", "stdio"]
     }
   }
 }
 ```
 
-For best results, copy [`SKILL.md`](./SKILL.md) into your agent's skills directory so it automatically drives the **triage → anchor-slice → decompile → emulate/solve → annotate → export** loop.
+*(If installed globally via `uv tool install rikune` or standalone binary, set `"command": "rikune"` and `"args": ["mcp", "--transport", "stdio"]`.)*
+
+Optionally load [`SKILL.md`](./SKILL.md) into your agent's skills directory to guide the **triage → slice → lift/decompile → verify → annotate → export** workflow.
 
 ---
 
-### 3. CLI Essentials
+### 3. CLI Cheatsheet
 
-Every CLI command supports `--json` for scripting and agent workflows:
+Every CLI command supports `--json` for scripting and automation:
 
 ```bash
-# Intake & compact static triage (PE/ELF/Mach-O/WASM/.NET/APK, crypto constants, Go/Rust)
-rikune open ./target.exe
-rikune triage ./target.exe --json
+# Static triage & forensics (PE/ELF/Mach-O/WASM/.NET/APK/Firmware, C++ RTTI, XOR-masked crypto)
+rikune triage ./target.bin --json
+rikune strings ./target.bin --section .rdata --exclude-exec -q "token"
+rikune mem ./target.bin 0x14001f000 64 -f u64
+rikune search-bytes ./target.bin "65 48 8b ?? 25 60 00 00 00"
+rikune data-xrefs ./target.bin 0x140067760 --range 0x100
+rikune carve ./firmware_or_dropper.bin --derive
 
-# High-signal forensics: section-filtered strings, VA memory reader, wildcard search, data-xrefs, carving
-rikune strings ./target.exe --section .rdata --exclude-exec -q "flag"
-rikune mem ./target.exe 0x14001f000 --length 64 --format u64   # hexdump|hex|u32|u64|i8|i16|i32|f32|f64|ascii|utf16
-rikune search-bytes ./target.exe "65 48 8b ?? 25 60 00 00 00"
-rikune data-xrefs ./target.exe 0x140067760 --range 0x100
-rikune carve ./dropper.py --derive
-
-# Code navigation: ranked functions (.pdata + WASM + Go/Rust), anchor slicing, smart RIP disasm, diff
-rikune functions ./target.exe
-rikune slice ./target.exe --api-anchor suspicious --crypto-anchors --json
-rikune decompile ./target.exe main
-rikune disasm ./target.exe 0x140001bb0 --count 40
+# Code navigation, CFG lifting & diffing (use --backend fast --exclude-stdlib for huge Go/PE binaries)
+rikune functions ./target.bin --backend fast --exclude-stdlib --regex -q "Auth|Check|Sign"
+rikune slice ./target.bin --api-anchor suspicious --crypto-anchors --json
+rikune xrefs ./target.bin sym.imp.execl
+rikune decompile ./target.bin 0x1ea48 --lift
+rikune disasm ./target.bin 0x140001bb0 -n 40
 rikune diff ./v1.bin ./v2.bin --json
 
-# Verification loop: auto-unpack to OEP + auto-persist IAT, batch decrypt, API hash, VM trace, Z3
-rikune emulate ./target.exe 0x1400bc000 --stop-on-smc --smc-cross-section --derive-image unpacked.exe --max-insns 20000000
-rikune emulate ./target.exe 0x140001f00 --pre-call 0x140002290 --hook-ret 0x140001bb0=0 --read-mem out:@rdx:64 --json
+# Verification loop: Unicorn emulation, SMC/OEP unpack, batch decrypt, API hash, ciphers, Z3
+rikune emulate ./target.exe 0x1400bc000 --stop-on-smc --smc-cross-section --derive-image unpacked.exe
+rikune emulate ./target.elf 0x2220 --arg buf:16 --arg 16 --read-mem key:@arg0:16 --json
 rikune trace ./target.exe 0x140001f00 --bp 0x140001f80 --regs all --json
-rikune batch-decrypt ./target.exe emit_encoded --json
+rikune batch-decrypt ./target.exe decrypt_str --json
 rikune api-hash ./target.exe --scan-fn 0x140509000 --json
+rikune crypto decrypt --alg aes-cbc --key <hex> --iv <hex> --data <hex> --json
 rikune solve-z3 -v x -b 32 -a "(= (bvxor x #x5a5a5a5a) #x13371337)" --json
+
+# Business, Mobile (APK/DEX/.NET), Frontend JS & Binary Wire Protocols
+rikune managed ./app.apk --action manifest --json
+rikune managed ./classes.dex --action disasm_method --target decrypt --json
+rikune managed ./app.apk --action extract_native --derive --json
+rikune js-deobf ./bundle.min.js --derive --json
+rikune protocol ./capture.pcapng --mode auto --json
 
 # Non-destructive patching, live annotations, lineage & two-way export
 rikune patch ./target.exe 0x140001234 --kind invert_branch --filename patched.exe
-rikune lineage ./target.exe
 rikune annotate ./target.exe 0x140002290 --kind rename --value init_vm_table --verified
 rikune export ./target.exe --format ida -o apply_symbols.py   # ida | ghidra | rizin | markdown | json
 ```
 
 ---
 
-## MCP Tool Surface (36 Real Primitives)
+## Tool Surface (36 Primitives)
 
-All 36 tools are real executable primitives (zero `plan-only` stubs, zero hidden proxy layers), accompanied by **3 native MCP Prompts** (`triage-binary`, `decrypt-and-verify`, `diff-security-patch`) and **3 read-only MCP Resources** (`rikune://status`, `rikune://samples`, `rikune://sample/{sha256}/report.md`).
+All 36 MCP tools are real executable primitives (zero stubs), accompanied by **3 MCP Prompts** (`triage-binary`, `decrypt-and-verify`, `diff-security-patch`) and **3 read-only MCP Resources** (`rikune://status`, `rikune://samples`, `rikune://sample/{sha256}/report.md`).
 
 <details>
-<summary><strong>Click to expand the full 36-tool matrix</strong></summary>
+<summary><strong>Expand full 36-tool matrix</strong></summary>
 
 | Group | Tools |
 | :--- | :--- |
 | **Workspace & Lineage (6)** | `engine_status`, `sample_open`, `sample_list`, `sample_derive`, `sample_lineage`, `unpack_sample` |
-| **Static, Business, Mobile, JS & Protocol (12)** | `static_triage`, `strings_search`, `memory_read`, `bytes_search`, `data_xrefs`, `carve_payloads`, `binary_patch`, `yara_scan`, `disassemble_bytes`, `managed_inspect`, `js_deobfuscate`, `protocol_inspect` |
+| **Static, Mobile, JS & Protocol (12)** | `static_triage`, `strings_search`, `memory_read`, `bytes_search`, `data_xrefs`, `carve_payloads`, `binary_patch`, `yara_scan`, `disassemble_bytes`, `managed_inspect`, `js_deobfuscate`, `protocol_inspect` |
 | **Code, Graph & Export (8)** | `functions_list`, `call_graph_slice`, `function_decompile`, `function_xrefs`, `function_cfg`, `binary_diff`, `annotate_symbol`, `export_annotations` |
 | **Verification & Crypto (7)** | `emulate_function`, `emulate_trace`, `emulate_batch_decrypt`, `resolve_api_hashes`, `solve_symbolic`, `solve_z3`, `crypto_transform` |
 | **Discovery & Async (3)** | `tool_search`, `job_manage`, `artifact_read` |
@@ -207,63 +205,21 @@ All 36 tools are real executable primitives (zero `plan-only` stubs, zero hidden
 
 ---
 
-## Live IDE Bridges (IDA Pro & Ghidra GUI)
+## Optional IDE & Runtime Bridges (IDA Pro · Ghidra · Frida)
 
-Combine commercial decompilers with Rikune's Unicorn/Z3 verification engine:
+All bridges live in [`bridges/`](./bridges/README.md) with zero mandatory dependency in Rikune core:
 
-1. Run [`bridges/ida_rikune_bridge.py`](./bridges/ida_rikune_bridge.py) inside IDA Pro or [`bridges/ghidra_rikune_bridge.py`](./bridges/ghidra_rikune_bridge.py) inside Ghidra.
-2. Point Rikune at the live session:
-   ```bash
-   export RIKUNE_BRIDGE_URL="http://127.0.0.1:18765"
-   ```
-3. Decompile via `--backend bridge`, verify decryption/hashes in Unicorn, and push `[VERIFIED]` renames, types, and decoded values straight back into your GUI with `rikune export <sample> --push-bridge`. See [`bridges/README.md`](./bridges/README.md).
+- **IDA Pro / Ghidra GUI**: Run `bridges/ida_rikune_bridge.py` or `bridges/ghidra_rikune_bridge.py`, set `RIKUNE_BRIDGE_URL="http://127.0.0.1:18765"`, read live decompilation via `--backend bridge`, and push `[VERIFIED]` annotations back with `rikune export <sample> --push-bridge`.
+- **Frida Runtime Bridge**: Use `bridges/frida_rikune_bridge.py` to capture live arguments, return values, and plaintext buffers and sync them into Rikune annotations.
 
 ---
 
-## Battle-Tested on Real CrackMes & Public 2026 RE Benchmarks
-
-Rikune v2 has been hardened end-to-end against **8 real-world `crackmes.one` challenges** and **4 public 2026 RE benchmarks**:
-
-- **Public Benchmarks (`AgentRE-Bench`, `CREBench`, `BinaryAudit`, `BIOPSY-Bench`)**:
-  - **CREBench (`constxor` + PRNG/fragmented keys)**: Auto-detects XOR-masked AES/SM4 S-boxes & inline ChaCha20 constants statically, extracts keys via Unicorn `@arg0` reads, and recovers byte-exact verified flags (`AES-128-CBC` & `SM4-CBC`).
-  - **BinaryAudit (400 KB stripped `dnsmasq`)**: `rikune xrefs` / `slice --api-anchor execl` pinpoints the exact obfuscated backdoor function (`0x2e0d0`, `dhcp_reply`) in <1s with **0 false positives** on the clean negative control.
-  - **AgentRE-Bench (V3.1 stripped PE32+)**: 100% encryption-key recovery across stripped Levels 15/16/18/19/22 (RC4, XOR, custom AES S-box, PEB/Hell's Gate/Reflective DLL/Code Cave).
-  - **BIOPSY-Bench (Router Firmware)**: Carves embedded `SquashFS`, CRC-verified `U-Boot uImage`, `FDT`, `CPIO`, and `XZ` partitions directly from 7–14 MB router images.
-- **Hard `crackmes.one` Corpus (8/8 Analyzed)**:
-  - **Nested Encrypted VMs & Crypto**: 159 KB MSVC PE64 double-nested VM + anomalous-curve Schnorr (`ouroboros.exe`), and **4.8 MB Aegis v1.44** (97 virtualized functions, 11 encrypted sections unpacked in 13s, verified across **97.6M Unicorn instructions**).
-  - **Custom PEB Crypters & Quantized Neural Nets**: 774 KB custom anti-debug PEB packer + 4,096-neuron QNN (`NNcrackme-t.exe`) — **1-command `--stop-on-smc --derive-image` auto-unpacked to OEP and auto-persisted 134 dynamic `imp_*` IAT annotations**.
-  - **5.25 MB Multi-Engine XYVM**: Sub-second `.rzdb`-cached workflow, 13/13 `.xyvm1` ROR13 + UTF-16LE DLL hashes resolved in `0.58s`, Ring-3 PEB/TLS/`bcrypt.dll` SHA-256 & HMAC verified natively from CLI.
-  - **Hybrid WebAssembly, JS & Python Droppers**: Pure-Python WASM 1.0 export parsing + Z3 MBA solving (`syferit-defender`, `syfer-drift`), and 1-command `carve --derive` unpacking a 5.33 MB Base85+Gzip obfuscated Python VM.
-
----
-
-## Verified Benchmark Suite (10/10 Passing)
-
-Measured locally on Apple Silicon (macOS ARM64, Python 3.12, Rizin 0.9, Unicorn 2.1.4 — **352 unit/E2E tests** + **10/10 benchmarks in ~2.0s**):
-
-| Case | Result | Time | Est. Tokens | Verified Outcome |
-| :--- | :---: | ---: | ---: | :--- |
-| `crackme_full_loop` | PASS | ~300 ms | ~2,906 | 3/3 hidden messages batch-decrypted + `validate_candidate` proven `1`/`0` + report |
-| `xor_batch_string_decrypt` | PASS | ~105 ms | ~310 | 3/3 encrypted IOCs recovered from call-sites + IDAPython export |
-| `stage2_emulate_to_derive_lineage` | PASS | ~115 ms | ~231 | 26-byte stage-2 ELF decrypted in Unicorn & registered in sample lineage |
-| `patch_binary_diff` | PASS | ~170 ms | ~205 | Byte-aware diff pinpointing added `validate_bounds` & modified functions |
-| `api_hash_static_and_unicorn` | PASS | ~100 ms | ~213 | Static ROR13 (`VirtualAlloc`/`LoadLibraryA`) + Unicorn dynamic custom hash (`GetProcAddress`) |
-| `crypto_anchor_aes_slice` | PASS | ~800 ms | ~1,744 | AES S-Box anchor slice `entry0 -> encrypt_block -> aes_sub_byte` (0 decoys) |
-| `win64_peb_dynamic_api_chain` | PASS | ~2 ms | ~349 | `gs:[0x60]` PEB + `LoadLibraryA -> GetProcAddress -> VirtualAlloc` → `"IREV"` |
-| `smc_self_decrypt_oep` | PASS | ~2 ms | ~180 | Self-decrypting x86_64 stub paused at OEP; stage-2 re-emulated to `0x1337` |
-| `indirect_trace_and_branch_patch` | PASS | ~6 ms | ~225 | Indirect function-table trace (3 targets) + branch-flip patch verified `0 -> 1` |
-| `pattern_data_xref_and_carve` | PASS | ~4 ms | ~145 | Wildcard byte search + static data-xref + embedded gzip carved into lineage |
-
----
-
-## Development & Contributing
+## Development
 
 ```bash
 uv run ruff check src tests benchmarks bridges
 uv run mypy src
 uv run pytest -v
-uv run python benchmarks/runner.py
-uv run python benchmarks/agent_eval.py --self-test
 ```
 
 See [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md), [`CHANGELOG.md`](./CHANGELOG.md), and [`SECURITY.md`](./SECURITY.md). Licensed under [MIT](./LICENSE).
