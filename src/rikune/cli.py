@@ -394,6 +394,11 @@ def decompile(
         "--lift",
         help="Lift CFG into structured C-like pseudocode when no C decompiler backend is active.",
     ),
+    deobf: bool = typer.Option(
+        False,
+        "--deobf",
+        help="Run native OLLVM CFF unflattening, opaque-predicate pruning, and MBA simplification before lifting.",
+    ),
     max_chars: int | None = typer.Option(None, "--max-chars", help="Optional output character cap."),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
@@ -406,6 +411,7 @@ def decompile(
             backend=backend,
             include_disasm=disasm_too,
             lift=lift,
+            deobf=deobf,
             max_chars=max_chars,
         )
         if as_json:
@@ -1108,6 +1114,102 @@ def diff_cmd(
             return
         res = eng.diff_binaries(sample_a, sample_b, backend=backend)
         _emit(res.model_dump(), as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command("win-inspect")
+def win_inspect_cmd(
+    sample: str = typer.Argument(..., help="Windows PE or shellcode file / sample SHA-256."),
+    resolve_hash: list[str] = typer.Option(
+        None, "--hash", help="Explicit 32-bit hex/int API hash(es) to resolve offline."
+    ),
+    derive_overlay: bool = typer.Option(
+        False, "--derive-overlay", help="Extract PE overlay into workspace as a derived child sample."
+    ),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Windows PE malware/evasion analyzer: API hashing (ROR13/DJB2/CRC32/FNV1a/SDBM), PEB/TEB/Heaven's Gate/NT syscalls & PE overlay/.rsrc."""
+    hashes = [_parse_int_opt(h, "--hash") for h in (resolve_hash or [])]
+    eng = _engine()
+    try:
+        res = eng.win_inspect(
+            sample,
+            resolve_hashes=hashes or None,
+            derive_overlay=derive_overlay,
+        )
+        _emit(res, as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command("macho-meta")
+def macho_meta_cmd(
+    sample: str = typer.Argument(..., help="macOS/iOS Mach-O or Universal Fat binary / sample SHA-256."),
+    arch: str | None = typer.Option(None, "--arch", "-a", help="Preferred Universal Fat slice (e.g. arm64, x86_64)."),
+    max_classes: int = typer.Option(200, "--max-classes"),
+    max_cfstrings: int = typer.Option(200, "--max-cfstrings"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Pure-Python macOS/iOS Mach-O Objective-C 2.0, Swift 5+, and LC_CODE_SIGNATURE Entitlements inspector."""
+    eng = _engine()
+    try:
+        res = eng.macho_inspect(
+            sample,
+            arch=arch,
+            max_classes=max_classes,
+            max_cfstrings=max_cfstrings,
+        )
+        _emit(res.model_dump(), as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command("bundle")
+def bundle_cmd(
+    sample: str = typer.Argument(..., help="PyInstaller, Electron ASAR, Hermes .hbc, Flutter libapp.so, or .pyc file."),
+    query: str | None = typer.Option(None, "--query", "-q", help="Filter entries by substring."),
+    derive: bool = typer.Option(False, "--derive", help="Extract matching entries as derived workspace child samples."),
+    max_entries: int = typer.Option(200, "--max-entries", "-n"),
+    max_extract: int = typer.Option(20, "--max-extract"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Zero-dep cross-platform app bundle & bytecode inspector/unpacker (PyInstaller, Electron ASAR, Hermes, Flutter, .pyc)."""
+    eng = _engine()
+    try:
+        res = eng.bundle_inspect(
+            sample,
+            query=query,
+            derive=derive,
+            max_entries=max_entries,
+            max_extract=max_extract,
+        )
+        _emit(res, as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command("deobf-cfg")
+def deobf_cfg_cmd(
+    sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    target: str = typer.Argument(..., help="Target function name or hex address."),
+    backend: str = typer.Option("auto", "--backend", "-b"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Deobfuscate native CFG (OLLVM control-flow unflattening, opaque predicate pruning & MBA simplification)."""
+    eng = _engine()
+    try:
+        res = eng.deobf_cfg(sample, target, backend=backend)
+        if as_json:
+            _emit(res.model_dump(), as_json=True)
+            return
+        typer.echo(
+            f"// {res.function_name} @ {hex(res.function_addr)} | "
+            f"blocks {res.original_block_count}->{res.deobfuscated_block_count} | "
+            f"cff={res.flattening_detected} opaque={len(res.opaque_predicates)} "
+            f"dead={len(res.removed_dead_blocks)} mba={res.mba_simplifications}\n"
+        )
+        typer.echo(res.lifted_pseudocode)
     finally:
         eng.close()
 

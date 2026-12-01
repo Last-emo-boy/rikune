@@ -36,12 +36,14 @@ from rikune.core.models import (
 )
 from rikune.core.store import SQLiteStore
 from rikune.core.workspace import SampleWorkspace
+from rikune.graph.deobf_cfg import DeobfCfgResult, deobfuscate_cfg
 from rikune.graph.export import ExportFormat
 from rikune.graph.export import export_annotations as build_annotation_export
 from rikune.graph.lifter import lift_cfg_to_pseudocode
 from rikune.graph.overlay import apply_overlay_to_decompile, apply_overlay_to_functions
 from rikune.graph.patch_diff import SemanticFunctionDiff, diff_function_cfgs
 from rikune.graph.slicer import rank_functions, slice_call_graph
+from rikune.static.app_bundle import AppBundleReport, inspect_app_bundle
 from rikune.static.axml import parse_apk_manifest, parse_axml_bytes
 from rikune.static.crypto_ops import CryptoTransformResult, crypto_transform
 from rikune.static.dex_disasm import (
@@ -60,6 +62,7 @@ from rikune.static.lang_symbols import (
     enrich_functions_with_lang_symbols,
     extract_language_metadata,
 )
+from rikune.static.macho_meta import MachOMetadataReport, inspect_macho_metadata
 from rikune.static.memory import MemoryFormat, MemoryReadResult, read_sample_memory
 from rikune.static.patcher import PatchOp, PatchResult, apply_binary_patches
 from rikune.static.pattern import (
@@ -79,6 +82,7 @@ from rikune.static.unpacker import (
     unpack_sample,
 )
 from rikune.static.wasm_disasm import disassemble_wasm_function, emulate_wasm_function
+from rikune.static.win_malware import WinMalwareReport, inspect_win_malware
 from rikune.static.yara_scanner import scan_yara
 from rikune.verify.api_hash import ApiHashReport, resolve_sample_api_hashes
 from rikune.verify.batch_decrypt import BatchDecryptResult, batch_decrypt_callsites
@@ -674,6 +678,7 @@ class RikuneEngine:
         backend: str = "auto",
         include_disasm: bool = False,
         lift: bool = False,
+        deobf: bool = False,
         max_chars: int | None = None,
     ) -> DecompileResult:
         sample = self.workspace.resolve(sample_id_or_path)
@@ -684,18 +689,32 @@ class RikuneEngine:
         anns = self.store.list_annotations(sample.sha256)
         known = be.list_functions(path, sample.sha256)
         overlaid = apply_overlay_to_decompile(res, anns, known_functions=known)
-        if lift and overlaid.output_kind == "disassembly_fallback":
+        if (lift or deobf) and overlaid.output_kind == "disassembly_fallback":
             cfg_res = be.cfg(path, sample.sha256, hex(overlaid.address))
             if not cfg_res.blocks and be.name != "fast":
                 fast_be = self.backends.get("fast")
                 cfg_res = fast_be.cfg(path, sample.sha256, hex(overlaid.address))
             if cfg_res.blocks:
-                lifted = lift_cfg_to_pseudocode(
-                    cfg_res,
-                    annotations=anns,
-                    known_functions=known,
-                    raw_disasm=overlaid.pseudocode,
-                )
+                if deobf:
+                    deobf_res = deobfuscate_cfg(
+                        cfg_res,
+                        annotations=anns,
+                        known_functions=known,
+                        raw_disasm=overlaid.pseudocode,
+                    )
+                    header = (
+                        f"// [DEOBF] blocks={deobf_res.original_block_count}->{deobf_res.deobfuscated_block_count} "
+                        f"cff={deobf_res.flattening_detected} opaque={len(deobf_res.opaque_predicates)} "
+                        f"dead={len(deobf_res.removed_dead_blocks)} mba={deobf_res.mba_simplifications}\n"
+                    )
+                    lifted = header + deobf_res.lifted_pseudocode
+                else:
+                    lifted = lift_cfg_to_pseudocode(
+                        cfg_res,
+                        annotations=anns,
+                        known_functions=known,
+                        raw_disasm=overlaid.pseudocode,
+                    )
                 overlaid = overlaid.model_copy(
                     update={
                         "pseudocode": lifted,
@@ -1185,6 +1204,126 @@ class RikuneEngine:
             printable_only=printable_only,
             rng_seed=rng_seed,
         )
+
+    def win_inspect(
+        self,
+        sample_id_or_path: str,
+        *,
+        resolve_hashes: list[int] | None = None,
+        derive_overlay: bool = False,
+    ) -> dict[str, Any]:
+        """Inspect Windows PE API hashing (ROR13/DJB2/CRC32/FNV1a/SDBM), PEB/TEB/Heaven's Gate/NT syscall evasion, and PE overlay/.rsrc payloads."""
+        sample = self.workspace.resolve(sample_id_or_path)
+        path = self.workspace.sample_path(sample)
+        meta = self.get_metadata(sample.sha256)
+        overlay_tmp: Path | None = None
+        if derive_overlay:
+            self.config.home.mkdir(parents=True, exist_ok=True)
+            overlay_tmp = self.config.home / f"_overlay_{sample.sha256[:12]}.bin"
+        report: WinMalwareReport = inspect_win_malware(
+            path,
+            metadata=meta,
+            resolve_hashes=resolve_hashes,
+            extract_overlay_to=overlay_tmp,
+        )
+        out: dict[str, Any] = report.model_dump()
+        if derive_overlay and overlay_tmp is not None and overlay_tmp.exists():
+            try:
+                ov_bytes = overlay_tmp.read_bytes()
+                if ov_bytes:
+                    child = self.derive_sample(
+                        sample.sha256,
+                        data=ov_bytes,
+                        filename=f"{Path(sample.filename).stem}.overlay.bin",
+                        derivation_note=f"PE overlay extracted ({report.overlay.magic_hint if report.overlay else 'data'})",
+                    )
+                    out["derived_overlay_sha256"] = child.sha256
+            finally:
+                overlay_tmp.unlink(missing_ok=True)
+        return out
+
+    def macho_inspect(
+        self,
+        sample_id_or_path: str,
+        *,
+        arch: str | None = None,
+        max_classes: int = 200,
+        max_cfstrings: int = 200,
+    ) -> MachOMetadataReport:
+        """Inspect macOS/iOS 64-bit Mach-O & Universal Fat binaries: Objective-C 2.0 classes/methods/IMPs/CFStrings, Swift 5+ types/demangling, and LC_CODE_SIGNATURE entitlements."""
+        sample = self.workspace.resolve(sample_id_or_path)
+        path = self.workspace.sample_path(sample)
+        return inspect_macho_metadata(
+            path,
+            arch=arch,
+            max_classes=max_classes,
+            max_cfstrings=max_cfstrings,
+        )
+
+    def bundle_inspect(
+        self,
+        sample_id_or_path: str,
+        *,
+        query: str | None = None,
+        derive: bool = False,
+        max_entries: int = 200,
+        max_extract: int = 20,
+    ) -> dict[str, Any]:
+        """Inspect or extract cross-platform app bundles & bytecode (PyInstaller MEI/.pyc, Electron ASAR, React Native Hermes .hbc, Flutter Dart AOT)."""
+        sample = self.workspace.resolve(sample_id_or_path)
+        path = self.workspace.sample_path(sample)
+        extract_dir: Path | None = None
+        if derive:
+            extract_dir = self.config.home / f"_bundle_{sample.sha256[:12]}"
+            extract_dir.mkdir(parents=True, exist_ok=True)
+        report: AppBundleReport = inspect_app_bundle(
+            path,
+            query=query,
+            extract_dir=extract_dir,
+            max_entries=max_entries,
+            max_extract=max_extract,
+        )
+        out: dict[str, Any] = report.model_dump()
+        derived_children: list[dict[str, Any]] = []
+        if derive and extract_dir is not None:
+            try:
+                for ef in report.extracted_files:
+                    ep = Path(ef.output_path)
+                    if ep.exists() and ep.is_file():
+                        child = self.derive_sample(
+                            sample.sha256,
+                            data=ep.read_bytes(),
+                            filename=Path(ef.entry_name).name or ep.name,
+                            derivation_note=f"Extracted from {report.bundle_type}: {ef.entry_name}",
+                        )
+                        derived_children.append(
+                            {"entry": ef.entry_name, "sha256": child.sha256, "size": ef.size}
+                        )
+            finally:
+                import shutil
+
+                shutil.rmtree(extract_dir, ignore_errors=True)
+            out["derived_samples"] = derived_children
+        return out
+
+    def deobf_cfg(
+        self,
+        sample_id_or_path: str,
+        target: str,
+        *,
+        backend: str = "auto",
+    ) -> DeobfCfgResult:
+        """Deobfuscate a native function's CFG (OLLVM control-flow unflattening, opaque predicate & dead-block pruning, MBA simplification)."""
+        sample = self.workspace.resolve(sample_id_or_path)
+        be = self.backends.get(backend)
+        path = self.workspace.sample_path(sample)
+        resolved = self._resolve_symbol_target(sample.sha256, target)
+        cfg_res = be.cfg(path, sample.sha256, resolved)
+        if not cfg_res.blocks and be.name != "fast":
+            cfg_res = self.backends.get("fast").cfg(path, sample.sha256, resolved)
+        anns = self.store.list_annotations(sample.sha256)
+        known = be.list_functions(path, sample.sha256)
+        return deobfuscate_cfg(cfg_res, annotations=anns, known_functions=known)
 
     # ------------------------------------------------------------------
     # Live Symbol Overlay (Annotations)

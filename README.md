@@ -19,8 +19,8 @@
   <a href="./LICENSE">
     <img src="https://img.shields.io/badge/license-MIT-22c55e" alt="License MIT" />
   </a>
-  <a href="#tool-surface-39-primitives">
-    <img src="https://img.shields.io/badge/MCP%20%26%20CLI-39%20Primitives-8b5cf6" alt="39 Primitives" />
+  <a href="#tool-surface-43-primitives">
+    <img src="https://img.shields.io/badge/MCP%20%26%20CLI-43%20Primitives-8b5cf6" alt="43 Primitives" />
   </a>
 </p>
 
@@ -45,7 +45,7 @@
 | Mode | Best For | How You Use It |
 | :--- | :--- | :--- |
 | **🖥️ Standalone CLI** | Human analysts, scripts, pipelines | `rikune triage`, `rikune decompile --lift`, `rikune emulate`, `rikune managed`, `rikune js-deobf`, `rikune protocol` (`--json` everywhere) |
-| **🤖 MCP Server** | Claude Code, VS Code Copilot, Cursor | Run `rikune mcp --transport stdio` to expose **39 real executable primitives** + `tool_search` + Prompts + Resources |
+| **🤖 MCP Server** | Claude Code, VS Code Copilot, Cursor | Run `rikune mcp --transport stdio` to expose **43 real executable primitives** + `tool_search` + Prompts + Resources |
 | **🔌 IDE & Runtime Bridges** | Working alongside IDA Pro, Ghidra, or Frida | Pull live decompilation from IDA/Ghidra GUI, verify in Unicorn/Z3, and push `[VERIFIED]` symbols/types/captures straight back |
 
 Zero manual virtualenv, zero mandatory Docker, zero JDK/Node.js required for core capabilities — install via `uvx` / `pip` or grab a single-file binary from GitHub Releases.
@@ -186,18 +186,18 @@ rikune export ./target.exe --format ida -o apply_symbols.py   # ida | ghidra | r
 
 ---
 
-## Tool Surface (39 Primitives)
+## Tool Surface (43 Primitives)
 
-All 39 MCP tools are real executable primitives (zero stubs), accompanied by **3 MCP Prompts** (`triage-binary`, `decrypt-and-verify`, `diff-security-patch`) and **3 read-only MCP Resources** (`rikune://status`, `rikune://samples`, `rikune://sample/{sha256}/report.md`).
+All 43 MCP tools are real executable primitives (zero stubs), accompanied by **3 MCP Prompts** (`triage-binary`, `decrypt-and-verify`, `diff-security-patch`) and **3 read-only MCP Resources** (`rikune://status`, `rikune://samples`, `rikune://sample/{sha256}/report.md`).
 
 <details>
-<summary><strong>Expand full 39-tool matrix</strong></summary>
+<summary><strong>Expand full 43-tool matrix</strong></summary>
 
 | Group | Tools |
 | :--- | :--- |
 | **Workspace & Lineage (6)** | `engine_status`, `sample_open`, `sample_list`, `sample_derive`, `sample_lineage`, `unpack_sample` |
-| **Static, Mobile, WASM, JS & Protocol (13)** | `static_triage`, `strings_search`, `memory_read`, `bytes_search`, `data_xrefs`, `carve_payloads`, `binary_patch`, `yara_scan`, `disassemble_bytes`, `managed_inspect`, `js_deobfuscate`, `protocol_inspect`, `wasm_inspect` |
-| **Code, Graph & Export (8)** | `functions_list`, `call_graph_slice`, `function_decompile`, `function_xrefs`, `function_cfg`, `binary_diff`, `annotate_symbol`, `export_annotations` |
+| **Static, Win/macOS, Bundles, Mobile, WASM, JS & Protocol (16)** | `static_triage`, `strings_search`, `memory_read`, `bytes_search`, `data_xrefs`, `carve_payloads`, `binary_patch`, `yara_scan`, `disassemble_bytes`, `win_inspect`, `macho_inspect`, `bundle_inspect`, `managed_inspect`, `js_deobfuscate`, `protocol_inspect`, `wasm_inspect` |
+| **Code, Graph, OLLVM Deobf & Export (9)** | `functions_list`, `call_graph_slice`, `function_decompile`, `function_xrefs`, `function_cfg`, `deobf_cfg`, `binary_diff`, `annotate_symbol`, `export_annotations` |
 | **Verification, JNI, Fuzzing & Crypto (9)** | `emulate_function`, `emulate_trace`, `emulate_batch_decrypt`, `emulate_jni`, `microfuzz_function`, `resolve_api_hashes`, `solve_symbolic`, `solve_z3`, `crypto_transform` |
 | **Discovery & Async (3)** | `tool_search`, `job_manage`, `artifact_read` |
 

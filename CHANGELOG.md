@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.5.0 — Cross-Platform Pro Suite: Windows Evasion/API-Hash, macOS/iOS Mach-O ObjC/Swift/Entitlements, App Bundles & Native OLLVM Deobfuscation
+
+Zero new external dependencies — pure Python + existing cross-platform wheels, expanding Rikune to **43 real executable MCP/CLI primitives** across Windows, Linux, and macOS:
+
+- **Windows Malware & PE Deep Analyzer (`static/win_malware.py`, CLI `rikune win-inspect`, MCP `win_inspect`, auto-surfaced in `static_triage`)**:
+  - Offline Win32/NT API-hash resolver & PE cluster scanner supporting **ROR13** (ASCII + Stephen Fewer / Cobalt Strike `dll+func` UTF-16LE formula), **DJB2**, **CRC32**, **FNV-1a**, and **SDBM** backed by the bundled 549-API dictionary.
+  - Capstone-verified evasion detection: x64/x86 **PEB/TEB walking** (`gs:[0x60]` / `fs:[0x30]`), **Heaven's Gate (`0x33` far jump / `retf`)**, and **direct/indirect NT syscalls** (Hell's/Halo's Gate / SysWhispers SSN extraction).
+  - PE Overlay & high-entropy `.rsrc` payload inspection with `--derive-overlay` extraction directly into the workspace lineage tree.
+- **macOS / iOS Mach-O Objective-C 2.0, Swift 5+ & Code-Signature Inspector (`static/macho_meta.py`, CLI `rikune macho-meta`, MCP `macho_inspect`, auto-surfaced in `static_triage`)**:
+  - Pure-Python 64-bit Mach-O & Universal Fat binary parser supporting modern **arm64e / dyld4 chained fixups**, PAC pointer unmasking, and **relative ObjC method lists (`0x80000000`)**.
+  - Recovers ObjC classes/superclasses/metaclasses, instance & class methods with IMP addresses, properties, ivars, UTF-8/UTF-16LE `__cfstring` literals, Swift 5+ `__swift5_types` / `__swift5_fieldmd` / `$s` symbol demangling, and `LC_CODE_SIGNATURE` CodeDirectory + XML Entitlements.
+  - Fixed macOS SIP-protected system binary ingestion in `core/workspace.py` (`shutil.copyfile` instead of `shutil.copy2` to avoid `chflags` `EPERM` on `/usr/bin/*` and `/System/Applications/*`).
+- **Cross-Platform App Bundle & Bytecode Unpacker (`static/app_bundle.py`, CLI `rikune bundle`, MCP `bundle_inspect`, auto-detected in `static_triage`)**:
+  - Supports **PyInstaller** (`MEI` v2.0/v2.1 CArchive TOC + zlib extraction + version-independent safe `.pyc` marshal string & `dis` inspection), **Electron ASAR** (Chrome Pickle manifest + path-traversal-safe `--derive` extraction), **React Native Hermes (`.hbc`)**, and **Flutter Dart AOT (`libapp.so`)** snapshots.
+- **Native OLLVM CFG Deobfuscator (`graph/deobf_cfg.py`, CLI `rikune deobf-cfg` & `decompile --deobf`, MCP `deobf_cfg` & `function_decompile(deobf=True)`)**:
+  - Cross-platform x86_64 & ARM64 OLLVM Control-Flow Flattening (CFF) dispatcher detection & edge reconstruction (`cmp`/`sub`/BST spines, `cmov`/`csel` conditional transitions), static opaque-predicate & dead-block pruning (including classic `(x*(x±1)) & 1 == 0`), and fixed-point MBA algebraic simplification on lifted pseudocode.
+
 ## 2.4.1 — Professional-Grade Stress Hardening
 
 Hardened static triage, crypto recognition, CFG lifting, and commercial JS protector handling based on professional-grade reverse-engineering samples:

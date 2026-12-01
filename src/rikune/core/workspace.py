@@ -69,7 +69,7 @@ class SampleWorkspace:
         bucket.mkdir(parents=True, exist_ok=True)
         dest = bucket / "sample.bin"
         if not dest.exists():
-            shutil.copy2(src, dest)
+            shutil.copyfile(src, dest)
             dest.chmod(0o444)
 
         with dest.open("rb") as fh:

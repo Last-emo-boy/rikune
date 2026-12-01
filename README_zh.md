@@ -19,8 +19,8 @@
   <a href="./LICENSE">
     <img src="https://img.shields.io/badge/license-MIT-22c55e" alt="License MIT" />
   </a>
-  <a href="#工具清单39-个可执行原语">
-    <img src="https://img.shields.io/badge/MCP%20%26%20CLI-39%20%E4%B8%AA%E5%8E%9F%E8%AF%AD-8b5cf6" alt="39 Primitives" />
+  <a href="#工具清单43-个可执行原语">
+    <img src="https://img.shields.io/badge/MCP%20%26%20CLI-43%20%E4%B8%AA%E5%8E%9F%E8%AF%AD-8b5cf6" alt="43 Primitives" />
   </a>
 </p>
 
@@ -45,7 +45,7 @@
 | 使用方式 | 适用场景 | 怎么用 |
 | :--- | :--- | :--- |
 | **🖥️ 独立 CLI 工具** | 逆向工程师日常分析、脚本自动化 | 直接敲 `rikune triage`、`rikune decompile --lift`、`rikune emulate`、`rikune managed`、`rikune js-deobf`、`rikune protocol`（全部支持 `--json`） |
-| **🤖 MCP Server** | 接入 Claude Code / VS Code Copilot / Cursor | 运行 `rikune mcp --transport stdio`，给 AI Agent 暴露 **39 个真实可执行逆向原语** + `tool_search` + Prompts + Resources |
+| **🤖 MCP Server** | 接入 Claude Code / VS Code Copilot / Cursor | 运行 `rikune mcp --transport stdio`，给 AI Agent 暴露 **43 个真实可执行逆向原语** + `tool_search` + Prompts + Resources |
 | **🔌 IDE & 运行时桥接** | 与活着的 IDA Pro / Ghidra / Frida 配合 | 从 IDA/Ghidra 读取实时反编译，在 Rikune 中完成仿真/求解实证后把 `[VERIFIED]` 符号、类型与动态捕获值一键写回 |
 
 核心功能全部纯 Python 原生实现——**无需手动配虚拟环境、无需强绑 Docker、无需安装 JDK / Node.js**，既可 `uvx` / `pip` 一键运行，也能直接下载单文件可执行程序双击即用。
@@ -186,18 +186,18 @@ rikune export ./target.exe --format ida -o apply_symbols.py   # ida | ghidra | r
 
 ---
 
-## 工具清单（39 个可执行原语）
+## 工具清单（43 个可执行原语）
 
-全部 39 个 MCP 工具均为真实可执行原语（零空壳），并配套 **3 个 MCP Prompts**（`triage-binary`、`decrypt-and-verify`、`diff-security-patch`）与 **3 个只读 MCP Resources**（`rikune://status`、`rikune://samples`、`rikune://sample/{sha256}/report.md`）。
+全部 43 个 MCP 工具均为真实可执行原语（零空壳），并配套 **3 个 MCP Prompts**（`triage-binary`、`decrypt-and-verify`、`diff-security-patch`）与 **3 个只读 MCP Resources**（`rikune://status`、`rikune://samples`、`rikune://sample/{sha256}/report.md`）。
 
 <details>
-<summary><strong>点击展开完整 39 个原语矩阵</strong></summary>
+<summary><strong>点击展开完整 43 个原语矩阵</strong></summary>
 
 | 分组 | 工具 |
 | :--- | :--- |
 | **工作区与血缘 (6)** | `engine_status`, `sample_open`, `sample_list`, `sample_derive`, `sample_lineage`, `unpack_sample` |
-| **静态、移动、WASM、JS 与协议 (13)** | `static_triage`, `strings_search`, `memory_read`, `bytes_search`, `data_xrefs`, `carve_payloads`, `binary_patch`, `yara_scan`, `disassemble_bytes`, `managed_inspect`, `js_deobfuscate`, `protocol_inspect`, `wasm_inspect` |
-| **代码、图与导出 (8)** | `functions_list`, `call_graph_slice`, `function_decompile`, `function_xrefs`, `function_cfg`, `binary_diff`, `annotate_symbol`, `export_annotations` |
+| **静态、Win/macOS、打包体、移动、WASM、JS 与协议 (16)** | `static_triage`, `strings_search`, `memory_read`, `bytes_search`, `data_xrefs`, `carve_payloads`, `binary_patch`, `yara_scan`, `disassemble_bytes`, `win_inspect`, `macho_inspect`, `bundle_inspect`, `managed_inspect`, `js_deobfuscate`, `protocol_inspect`, `wasm_inspect` |
+| **代码、图、OLLVM 去混淆与导出 (9)** | `functions_list`, `call_graph_slice`, `function_decompile`, `function_xrefs`, `function_cfg`, `deobf_cfg`, `binary_diff`, `annotate_symbol`, `export_annotations` |
 | **实证、JNI、微模糊与密码学 (9)** | `emulate_function`, `emulate_trace`, `emulate_batch_decrypt`, `emulate_jni`, `microfuzz_function`, `resolve_api_hashes`, `solve_symbolic`, `solve_z3`, `crypto_transform` |
 | **发现与异步 (3)** | `tool_search`, `job_manage`, `artifact_read` |
 

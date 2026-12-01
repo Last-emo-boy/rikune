@@ -79,12 +79,16 @@ async def test_mcp_server_tool_surface_and_calls(
         "crypto_transform",
         "emulate_jni",
         "microfuzz_function",
+        "win_inspect",
+        "macho_inspect",
+        "bundle_inspect",
+        "deobf_cfg",
         "job_manage",
         "artifact_read",
         "tool_search",
     }
     assert expected == tool_names
-    assert len(tool_names) == 39
+    assert len(tool_names) == 43
 
     # Invoke tool_search + sample_open + memory_read + static_triage + resolve_api_hashes
     search_res = await server.call_tool("tool_search", {"query": "hexdump u64 table"})

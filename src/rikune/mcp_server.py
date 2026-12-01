@@ -70,6 +70,10 @@ _TOOL_CATALOG: tuple[dict[str, Any], ...] = (
     {"name": "crypto_transform", "category": "verify", "tags": ["crypto", "decrypt", "encrypt", "aes", "sm4", "chacha20", "rc4", "xtea", "tea", "rc5", "xor"], "summary": "Run verified pure-Python standard cipher encrypt/decrypt (AES, SM4, ChaCha20, RC4, XTEA, TEA, RC5, XOR)."},
     {"name": "emulate_jni", "category": "verify", "tags": ["android", "jni", "so", "arm64", "jnienv", "registernatives", "mobile", "unicorn"], "summary": "Scan Android JNI exports or offline-emulate JNI native methods and JNI_OnLoad (RegisterNatives) with synthetic JNIEnv*/JavaVM* stubs."},
     {"name": "microfuzz_function", "category": "verify", "tags": ["fuzz", "microfuzz", "coverage", "crash", "poc", "unicorn", "vulnerability"], "summary": "Coverage-guided Unicorn function micro-fuzzer that automatically finds target branch hits, return-value matches, and crash PoCs."},
+    {"name": "win_inspect", "category": "static", "tags": ["windows", "pe", "api-hash", "ror13", "djb2", "peb", "heavens-gate", "syscall", "overlay", "rsrc"], "summary": "Inspect Windows PE API hashing (ROR13/DJB2/CRC32/FNV1a/SDBM), PEB/TEB/Heaven's Gate/NT syscall evasion, and PE overlay/.rsrc payloads."},
+    {"name": "macho_inspect", "category": "static", "tags": ["macos", "ios", "macho", "objc", "swift", "entitlements", "codesign", "cfstring"], "summary": "Pure-Python macOS/iOS Mach-O Objective-C 2.0 classes/methods/IMPs/CFStrings, Swift 5+ types/demangling, and LC_CODE_SIGNATURE entitlements inspector."},
+    {"name": "bundle_inspect", "category": "static", "tags": ["pyinstaller", "asar", "electron", "hermes", "flutter", "dart", "pyc", "bundle", "unpack"], "summary": "Inspect or extract cross-platform app bundles & bytecode (PyInstaller MEI/.pyc, Electron ASAR, React Native Hermes .hbc, Flutter Dart AOT)."},
+    {"name": "deobf_cfg", "category": "graph", "tags": ["ollvm", "cff", "deobfuscate", "unflatten", "opaque-predicate", "mba", "cfg"], "summary": "Deobfuscate native x86_64/ARM64 function CFGs: OLLVM control-flow unflattening, opaque-predicate/dead-block pruning, and MBA simplification."},
     {"name": "job_manage", "category": "jobs", "tags": ["async", "job", "ghidra", "index"], "summary": "Start or poll background jobs such as headless Ghidra indexing."},
     {"name": "artifact_read", "category": "jobs", "tags": ["artifact", "pagination", "truncated"], "summary": "Read persisted or truncated tool outputs in paginated slices."},
     {"name": "tool_search", "category": "jobs", "tags": ["search", "discover", "help", "intent"], "summary": "Find Rikune tools by natural-language intent, tag, or category."},
@@ -412,9 +416,10 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
         backend: str = "auto",
         include_disasm: bool = False,
         lift: bool = False,
+        deobf: bool = False,
         max_chars: int | None = None,
     ) -> dict[str, Any]:
-        """Decompile a function by name or hex address, automatically applying live renames, comments, and verified decoded values. Pass lift=True for structured C-like CFG pseudocode when no external C decompiler is installed."""
+        """Decompile a function by name or hex address, automatically applying live renames, comments, and verified decoded values. Pass lift=True for structured C-like CFG pseudocode, or deobf=True to also run OLLVM unflattening, opaque-predicate pruning, and MBA simplification."""
         resolved = eng.workspace.resolve(sample)
         res = eng.decompile(
             resolved.sha256,
@@ -422,6 +427,7 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
             backend=backend,
             include_disasm=include_disasm,
             lift=lift,
+            deobf=deobf,
             max_chars=max_chars,
         )
         return eng.guard.bound_payload(
@@ -977,6 +983,89 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
             sample_sha256=resolved.sha256,
             kind="microfuzz",
             title=f"Micro-fuzz {target}",
+        )
+
+    @server.tool(name="win_inspect", annotations=MUTATING)
+    def win_inspect_tool(
+        sample: str,
+        resolve_hashes: list[str] | None = None,
+        derive_overlay: bool = False,
+    ) -> dict[str, Any]:
+        """Inspect Windows PE API hashing (ROR13/DJB2/CRC32/FNV1a/SDBM), PEB/TEB/Heaven's Gate/direct&indirect NT syscalls, and PE overlay/.rsrc payloads."""
+        resolved = eng.workspace.resolve(sample)
+        parsed = [_parse_int_addr(h) for h in resolve_hashes] if resolve_hashes else None
+        res = eng.win_inspect(
+            resolved.sha256,
+            resolve_hashes=parsed,
+            derive_overlay=derive_overlay,
+        )
+        return eng.guard.bound_payload(
+            res,
+            sample_sha256=resolved.sha256,
+            kind="win_inspect",
+            title="Windows PE malware & evasion inspection",
+        )
+
+    @server.tool(name="macho_inspect", annotations=READ_ONLY)
+    def macho_inspect_tool(
+        sample: str,
+        arch: str | None = None,
+        max_classes: int = 200,
+        max_cfstrings: int = 200,
+    ) -> dict[str, Any]:
+        """Pure-Python macOS/iOS 64-bit Mach-O & Fat inspector: Objective-C 2.0 classes/methods/IMPs/CFStrings, Swift 5+ types/demangling, and LC_CODE_SIGNATURE entitlements."""
+        resolved = eng.workspace.resolve(sample)
+        res = eng.macho_inspect(
+            resolved.sha256,
+            arch=arch,
+            max_classes=max_classes,
+            max_cfstrings=max_cfstrings,
+        )
+        return eng.guard.bound_payload(
+            res.model_dump(),
+            sample_sha256=resolved.sha256,
+            kind="macho_inspect",
+            title="Mach-O ObjC/Swift/Entitlements inspection",
+        )
+
+    @server.tool(name="bundle_inspect", annotations=MUTATING)
+    def bundle_inspect_tool(
+        sample: str,
+        query: str | None = None,
+        derive: bool = False,
+        max_entries: int = 200,
+        max_extract: int = 20,
+    ) -> dict[str, Any]:
+        """Inspect or extract cross-platform app bundles & bytecode (PyInstaller MEI/.pyc, Electron ASAR, React Native Hermes .hbc, Flutter Dart AOT)."""
+        resolved = eng.workspace.resolve(sample)
+        res = eng.bundle_inspect(
+            resolved.sha256,
+            query=query,
+            derive=derive,
+            max_entries=max_entries,
+            max_extract=max_extract,
+        )
+        return eng.guard.bound_payload(
+            res,
+            sample_sha256=resolved.sha256,
+            kind="bundle_inspect",
+            title="App bundle & bytecode inspection",
+        )
+
+    @server.tool(name="deobf_cfg", annotations=READ_ONLY)
+    def deobf_cfg_tool(
+        sample: str,
+        target: str,
+        backend: str = "auto",
+    ) -> dict[str, Any]:
+        """Deobfuscate native x86_64/ARM64 function CFGs: OLLVM control-flow unflattening, opaque-predicate/dead-block pruning, and MBA simplification."""
+        resolved = eng.workspace.resolve(sample)
+        res = eng.deobf_cfg(resolved.sha256, target, backend=backend)
+        return eng.guard.bound_payload(
+            res.model_dump(),
+            sample_sha256=resolved.sha256,
+            kind="deobf_cfg",
+            title=f"CFG deobfuscation for {target}",
         )
 
     # ------------------------------------------------------------------

@@ -12,13 +12,16 @@ from rikune.core.models import (
     SampleRecord,
     StaticTriageReport,
 )
+from rikune.static.app_bundle import detect_app_bundle
 from rikune.static.crypto_scan import CryptoConstantHit, scan_crypto_bytes
 from rikune.static.disasm import _capstone_engine
 from rikune.static.firmware import inspect_firmware_bytes
 from rikune.static.lang_symbols import extract_language_metadata
+from rikune.static.macho_meta import inspect_macho_metadata
 from rikune.static.managed import inspect_managed_binary
 from rikune.static.rtti import extract_cpp_rtti
 from rikune.static.strings import extract_strings
+from rikune.static.win_malware import inspect_win_malware
 
 IMPORT_CATEGORIES: dict[str, tuple[str, ...]] = {
     "process_injection": (
@@ -522,6 +525,130 @@ def build_static_triage(
                     evidence={"classes": dex.get("classes", [])[:12]},
                 )
             )
+
+    if metadata.file_format == "pe":
+        win_rep = inspect_win_malware(path, metadata=metadata)
+        if win_rep.api_hashes or win_rep.evasion_hits or win_rep.overlay or win_rep.suspicious_resources:
+            metadata.extra["win_malware"] = {
+                "api_hash_count": len(win_rep.api_hashes),
+                "api_hashes": [h.model_dump() for h in win_rep.api_hashes[:24]],
+                "evasion_hits": [e.model_dump() for e in win_rep.evasion_hits[:16]],
+                "overlay": win_rep.overlay.model_dump() if win_rep.overlay else None,
+                "suspicious_resources": [r.model_dump() for r in win_rep.suspicious_resources[:12]],
+            }
+            if win_rep.api_hashes:
+                apis = list(dict.fromkeys(h.api_name for h in win_rep.api_hashes))[:8]
+                algos = list(dict.fromkeys(h.algorithm for h in win_rep.api_hashes))
+                findings.append(
+                    HeuristicFinding(
+                        kind="win_api_hashing",
+                        severity="high",
+                        summary=(
+                            f"Detected {len(win_rep.api_hashes)} Win32 API hash constant(s) "
+                            f"({', '.join(algos)}): {', '.join(apis)}."
+                        ),
+                        evidence={"algorithms": algos, "apis": apis},
+                    )
+                )
+            if win_rep.evasion_hits:
+                ev_kinds = list(dict.fromkeys(e.kind for e in win_rep.evasion_hits))
+                has_high = any(
+                    e.kind in ("heavens_gate", "direct_nt_syscall", "indirect_nt_syscall")
+                    for e in win_rep.evasion_hits
+                )
+                findings.append(
+                    HeuristicFinding(
+                        kind="win_evasion",
+                        severity="high" if has_high else "medium",
+                        summary=(
+                            f"Detected {len(win_rep.evasion_hits)} Windows evasion/loader technique(s): "
+                            f"{', '.join(ev_kinds)}."
+                        ),
+                        evidence={"hits": [e.model_dump() for e in win_rep.evasion_hits[:8]]},
+                    )
+                )
+            if win_rep.overlay and (win_rep.overlay.entropy >= 6.8 or win_rep.overlay.magic_hint != "ascii_or_data"):
+                findings.append(
+                    HeuristicFinding(
+                        kind="pe_overlay",
+                        severity="medium" if win_rep.overlay.entropy >= 7.0 else "info",
+                        summary=(
+                            f"PE has {win_rep.overlay.size}-byte overlay at {hex(win_rep.overlay.offset)} "
+                            f"(entropy={win_rep.overlay.entropy:.2f}, type={win_rep.overlay.magic_hint}); "
+                            "use win_inspect to extract."
+                        ),
+                        evidence=win_rep.overlay.model_dump(),
+                    )
+                )
+
+    if metadata.file_format == "macho":
+        macho_rep = inspect_macho_metadata(path, max_classes=64, max_cfstrings=64)
+        if macho_rep.is_macho and (
+            macho_rep.objc_classes
+            or macho_rep.swift_types
+            or macho_rep.objc_cfstrings
+            or (macho_rep.code_signature and macho_rep.code_signature.signed)
+        ):
+            sig = macho_rep.code_signature
+            metadata.extra["macho_meta"] = {
+                "selected_arch": macho_rep.selected_arch,
+                "available_arches": macho_rep.available_arches,
+                "min_os": macho_rep.min_os,
+                "objc_class_count": len(macho_rep.objc_classes),
+                "objc_classes": [c.name for c in macho_rep.objc_classes[:24]],
+                "swift_type_count": len(macho_rep.swift_types),
+                "swift_types": [t.name for t in macho_rep.swift_types[:24]],
+                "cfstring_count": len(macho_rep.objc_cfstrings),
+                "signed": sig.signed if sig else False,
+                "identifier": sig.identifier if sig else None,
+                "team_id": sig.team_id if sig else None,
+                "hardened_runtime": sig.hardened_runtime if sig else False,
+                "notable_entitlements": sig.notable_entitlements if sig else [],
+            }
+            if macho_rep.objc_classes or macho_rep.swift_types:
+                findings.append(
+                    HeuristicFinding(
+                        kind="macho_objc_swift_meta",
+                        severity="info",
+                        summary=(
+                            f"Recovered Mach-O runtime metadata: {len(macho_rep.objc_classes)} ObjC class(es), "
+                            f"{len(macho_rep.swift_types)} Swift type(s), {len(macho_rep.objc_cfstrings)} CFString(s); "
+                            "use macho_inspect for methods & IMP addresses."
+                        ),
+                        evidence={
+                            "objc_classes": [c.name for c in macho_rep.objc_classes[:12]],
+                            "swift_types": [t.name for t in macho_rep.swift_types[:12]],
+                        },
+                    )
+                )
+            if sig and sig.notable_entitlements:
+                findings.append(
+                    HeuristicFinding(
+                        kind="macho_notable_entitlements",
+                        severity="medium",
+                        summary=(
+                            f"Mach-O code signature declares {len(sig.notable_entitlements)} notable entitlement(s): "
+                            f"{', '.join(sig.notable_entitlements[:6])}."
+                        ),
+                        evidence={
+                            "identifier": sig.identifier,
+                            "team_id": sig.team_id,
+                            "entitlements": sig.notable_entitlements[:12],
+                        },
+                    )
+                )
+
+    bundle_kind = detect_app_bundle(path)
+    if bundle_kind:
+        metadata.extra["app_bundle"] = {"bundle_type": bundle_kind}
+        findings.append(
+            HeuristicFinding(
+                kind="app_bundle_detected",
+                severity="info",
+                summary=f"Detected {bundle_kind} application bundle/bytecode; use bundle_inspect to list or extract entries.",
+                evidence={"bundle_type": bundle_kind},
+            )
+        )
 
     if metadata.file_format == "raw" and len(raw) >= 64:
         fw_info = inspect_firmware_bytes(raw)
