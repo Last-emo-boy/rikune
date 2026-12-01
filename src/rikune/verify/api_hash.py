@@ -660,12 +660,17 @@ def resolve_custom_hash_with_unicorn(
     target_hashes: list[int],
     candidate_names: list[str] | None = None,
     max_instructions: int = 4000,
+    bits: int | None = None,
 ) -> list[ApiHashMatch]:
-    """Dynamically resolve custom API hashes by emulating the binary's hash function in Unicorn."""
+    """Dynamically resolve 32-bit or 64-bit custom API hashes by emulating the binary's hash function."""
     if not target_hashes:
         return []
 
-    ordered_targets = list(dict.fromkeys(h & 0xFFFFFFFF for h in target_hashes))
+    use_64 = bits == 64 or (bits is None and any(h > 0xFFFFFFFF for h in target_hashes))
+    mask = 0xFFFFFFFFFFFFFFFF if use_64 else 0xFFFFFFFF
+    hex_width = 16 if use_64 else 8
+
+    ordered_targets = list(dict.fromkeys(h & mask for h in target_hashes))
     target_set = set(ordered_targets)
     names = (
         list(dict.fromkeys(candidate_names))
@@ -699,7 +704,7 @@ def resolve_custom_hash_with_unicorn(
         consecutive_zero_insn_errors = 0
         if res.return_value is None:
             continue
-        hv = res.return_value & 0xFFFFFFFF
+        hv = res.return_value & mask
         if hv in target_set:
             if name not in hits_by_hash[hv]:
                 hits_by_hash[hv].append(name)
@@ -713,7 +718,7 @@ def resolve_custom_hash_with_unicorn(
             matches.append(
                 ApiHashMatch(
                     hash_value=hv,
-                    hash_hex=f"0x{hv:08x}",
+                    hash_hex=f"0x{hv:0{hex_width}x}",
                     api_name=api_name,
                     algorithm=algo_label,
                     address=None,
@@ -740,20 +745,25 @@ def resolve_sample_api_hashes(
     algorithms: list[str] | None = None,
     extra_names: list[str] | None = None,
     seed: int | None = None,
+    bits: int | None = None,
     max_instructions: int = 4000,
     store: SQLiteStore | None = None,
     persist_annotations: bool = True,
 ) -> ApiHashReport:
-    """Resolve API hashes statically and/or dynamically via Unicorn, persisting verified annotations."""
+    """Resolve API hashes statically (32-bit) and/or dynamically via Unicorn (32-bit or 64-bit)."""
     selected_algos = _validate_algorithms(algorithms)
     algorithms_checked = list(selected_algos)
+
+    raw_hashes = list(hashes or ())
+    use_64 = bits == 64 or (bits is None and any(h > 0xFFFFFFFF for h in raw_hashes))
+    hash_mask = 0xFFFFFFFFFFFFFFFF if use_64 else 0xFFFFFFFF
 
     ordered_hashes: list[int] = []
     seen_hashes: set[int] = set()
     hash_to_addrs: dict[int, list[int]] = {}
 
-    for h in hashes or ():
-        hv = h & 0xFFFFFFFF
+    for h in raw_hashes:
+        hv = h & hash_mask
         if hv not in seen_hashes:
             seen_hashes.add(hv)
             ordered_hashes.append(hv)
@@ -776,9 +786,10 @@ def resolve_sample_api_hashes(
     all_matches: list[ApiHashMatch] = []
     statically_resolved: set[int] = set()
 
-    if ordered_hashes and selected_algos:
+    static_query_hashes = [h for h in ordered_hashes if h <= 0xFFFFFFFF]
+    if static_query_hashes and selected_algos:
         static_hits = lookup_api_hashes(
-            ordered_hashes,
+            static_query_hashes,
             algorithms=selected_algos,
             extra_names=extra_names,
             seed=seed,
@@ -808,6 +819,7 @@ def resolve_sample_api_hashes(
                 target_hashes=unresolved,
                 candidate_names=candidates,
                 max_instructions=max_instructions,
+                bits=64 if use_64 else 32,
             )
             for hit in dynamic_hits:
                 dyn_addrs = hash_to_addrs.get(hit.hash_value)

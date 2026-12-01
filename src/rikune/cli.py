@@ -413,6 +413,11 @@ def emulate(
     stop_on_smc: bool = typer.Option(
         False, "--stop-on-smc", help="Pause automatically when PC enters freshly written code (OEP)."
     ),
+    smc_cross_section: bool = typer.Option(
+        False,
+        "--smc-cross-section",
+        help="With --stop-on-smc, ignore intra-section self-decryption until PC enters another section.",
+    ),
     annotate: bool = typer.Option(False, "--annotate", help="Record verified result as a live annotation."),
     derive_as: str | None = typer.Option(
         None, "--derive-as", help="Capture emulation output buffer as a derived child sample filename."
@@ -490,6 +495,7 @@ def emulate(
             max_instructions=max_instructions,
             enable_stubs=not no_stubs,
             stop_on_smc=stop_on_smc,
+            smc_cross_section=smc_cross_section,
             record_decoded_as_annotation=annotate,
             derive_filename=derive_as,
             derive_dirty_image_filename=derive_image,
@@ -669,7 +675,11 @@ def trace(
     sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
     target: str = typer.Argument(..., help="Function name or hex address."),
     bp: list[str] = typer.Option(None, "--bp", help="Breakpoint address(es) to snapshot."),
+    regs: list[str] = typer.Option(None, "--regs", help="Registers to watch at breakpoints (or 'all')."),
     pre_call: list[str] = typer.Option(None, "--pre-call", help="Initializer function(s) to run first."),
+    write_mem: list[str] = typer.Option(None, "--write-mem", help="Seed memory before run as ADDR:HEX."),
+    hook_ret: list[str] = typer.Option(None, "--hook-ret", help="Non-invasive override ADDR=RETVAL."),
+    hook_skip: list[str] = typer.Option(None, "--hook-skip", help="Non-invasive skip FROM_ADDR=TO_ADDR."),
     arg: list[str] = typer.Option(None, "--arg", "-a"),
     end_addr: str | None = typer.Option(None, "--end-addr"),
     max_instructions: int = typer.Option(50000, "--max-insns"),
@@ -679,22 +689,41 @@ def trace(
     """Trace Unicorn breakpoints and dynamic indirect calls/VM dispatch targets."""
     eng = _engine()
     try:
-        bps = []
-        for b in bp or []:
-            val = parse_address(b)
-            if val is None:
-                raise typer.BadParameter(f"Invalid breakpoint address: {b}")
-            bps.append(val)
+        bps = [_parse_int_opt(b, "--bp") for b in (bp or [])]
         end_int = parse_address(end_addr) if end_addr is not None else None
         parsed_args = [_parse_arg_value(a) for a in (arg or [])]
         pre_call_specs = [{"target": pc} for pc in (pre_call or [])]
+        wmem_map = _parse_write_mem(write_mem)
+
+        hret_map: dict[int, int] = {}
+        for item in hook_ret or []:
+            if "=" not in item:
+                raise typer.BadParameter(f"Invalid --hook-ret '{item}'; expected ADDR=VAL")
+            a_s, v_s = item.split("=", 1)
+            hret_map[_parse_int_opt(a_s, "--hook-ret")] = _parse_int_opt(v_s, "--hook-ret value")
+
+        hskip_map: dict[int, int] = {}
+        for item in hook_skip or []:
+            if "=" not in item:
+                raise typer.BadParameter(f"Invalid --hook-skip '{item}'; expected FROM=TO")
+            a_s, b_s = item.split("=", 1)
+            hskip_map[_parse_int_opt(a_s, "--hook-skip")] = _parse_int_opt(b_s, "--hook-skip target")
+
+        watch_list: list[str] | None = None
+        if regs:
+            watch_list = [r.strip() for item in regs for r in item.split(",") if r.strip()]
+
         res = eng.trace_emulation(
             sample,
             target,
             end_address=end_int,
             args=parsed_args or None,
+            write_memory=wmem_map,
             pre_calls=pre_call_specs or None,
+            hook_returns=hret_map or None,
+            hook_skips=hskip_map or None,
             breakpoints=bps or None,
+            watch_regs=watch_list,
             max_instructions=max_instructions,
             max_events=max_events,
         )

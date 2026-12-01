@@ -183,7 +183,10 @@ def test_trace_bytes_default_watch_regs_per_arch() -> None:
     res_x64 = trace_bytes(x64, arch="x86_64", breakpoints=[0x100007], trace_indirect_branches=False)
     assert res_x64.ok is True
     assert len(res_x64.events) == 1
-    assert set(res_x64.events[0].registers) == {"rax", "rbx", "rcx", "rdx", "rsi", "rdi", "r8", "r9"}
+    assert set(res_x64.events[0].registers) == {
+        "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
+        "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+    }
     assert res_x64.events[0].registers["rax"] == 0x11
 
     # x86: mov eax, 0x22; ret
@@ -191,7 +194,7 @@ def test_trace_bytes_default_watch_regs_per_arch() -> None:
     res_x86 = trace_bytes(x86, arch="x86", breakpoints=[0x100005], trace_indirect_branches=False)
     assert res_x86.ok is True
     assert len(res_x86.events) == 1
-    assert set(res_x86.events[0].registers) == {"eax", "ebx", "ecx", "edx"}
+    assert set(res_x86.events[0].registers) == {"eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp"}
     assert res_x86.events[0].registers["eax"] == 0x22
 
     # arm64: mov x8, #0x33; mov x0, x8; ret
@@ -199,7 +202,7 @@ def test_trace_bytes_default_watch_regs_per_arch() -> None:
     res_arm64 = trace_bytes(arm64, arch="arm64", breakpoints=[0x100008], trace_indirect_branches=False)
     assert res_arm64.ok is True
     assert len(res_arm64.events) == 1
-    assert set(res_arm64.events[0].registers) == {"x0", "x1", "x2", "x3", "x8", "lr"}
+    assert set(res_arm64.events[0].registers) == {"x0", "x1", "x2", "x3", "x8", "sp", "lr"}
     assert res_arm64.events[0].registers["x8"] == 0x33
     assert res_arm64.events[0].registers["x0"] == 0x33
 

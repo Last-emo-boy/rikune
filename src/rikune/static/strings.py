@@ -55,13 +55,24 @@ def extract_strings(
             return f"{text[:max_string_length]}... [truncated {len(text) - max_string_length} chars]"
         return text
 
+    def _matches_section(sec: SectionInfo | None) -> bool:
+        if section_filter is None:
+            return True
+        if sec is None:
+            return False
+        sec_lower = sec.name.lower()
+        if sec_lower == section_filter:
+            return True
+        # Allow matching Mach-O short section suffix (e.g., "__cstring" matches "__TEXT.__cstring").
+        return "." in sec_lower and sec_lower.rsplit(".", 1)[-1] == section_filter
+
     def _build_hit(
         file_offset: int,
         encoding: Literal["ascii", "utf-16le"],
         val: str,
     ) -> StringHit | None:
         sec = _section_for_offset(file_offset, sections) if sections else None
-        if section_filter is not None and (sec is None or section_filter not in sec.name.lower()):
+        if not _matches_section(sec):
             return None
         if exclude_executable and sec is not None and "x" in sec.permissions.lower():
             return None

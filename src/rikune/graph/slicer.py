@@ -19,8 +19,9 @@ from rikune.core.models import (
 from rikune.graph.overlay import apply_overlay_to_decompile, apply_overlay_to_functions
 from rikune.static.crypto_scan import scan_crypto_constants
 from rikune.static.disasm import disassemble_bytes, vaddr_to_file_offset
-from rikune.static.formats import parse_binary_metadata
+from rikune.static.formats import extract_pe64_pdata, parse_binary_metadata
 from rikune.static.heuristics import IMPORT_CATEGORIES
+from rikune.static.pattern import find_data_xrefs
 from rikune.static.strings import extract_strings
 
 HIGH_VALUE_NAME_HINTS = (
@@ -650,13 +651,72 @@ def _resolve_functions_referencing_targets(
                 if _insn_references_any_range(arch, packed, target_ranges) and _add_fn(fn):
                     return found
 
+    # 2.5 Fast whole-section Capstone data-xref fallback + PE64 .pdata enclosing function recovery
+    # (catches string/table refs inside functions whose prologues were hooked/missed by Rizin).
+    if (
+        len(found) < max_results
+        and target_ranges
+        and meta is not None
+        and meta.sections
+        and resolver.sample_path.is_file()
+        and meta.arch.lower() in ("x86_64", "amd64", "x64", "x86", "i386", "ia32", "arm64", "aarch64")
+    ):
+        pdata_ranges: list[tuple[int, int, str]] = []
+        if meta.file_format == "pe":
+            for pe_fn in meta.extra.get("pdata_functions") or extract_pe64_pdata(resolver.sample_path, meta):
+                pa = int(pe_fn.get("address", 0))
+                ps = int(pe_fn.get("size", 0))
+                if pa and ps > 0:
+                    pdata_ranges.append((pa, pa + ps, str(pe_fn.get("name", f"pdata_{pa:x}"))))
+        for lo, hi in target_ranges[:8]:
+            try:
+                dx_hits = find_data_xrefs(
+                    resolver.sample_path,
+                    lo,
+                    metadata=meta,
+                    range_size=max(1, hi - lo),
+                    limit=16,
+                )
+            except Exception:  # noqa: BLE001
+                continue
+            for dx in dx_hits:
+                fn = _containing_function(dx.insn_address, resolver.functions, resolver.by_addr)
+                if fn is None and pdata_ranges:
+                    for p_start, p_end, p_name in pdata_ranges:
+                        if p_start <= dx.insn_address < p_end:
+                            fn = FunctionInfo(
+                                address=p_start,
+                                name=p_name,
+                                size=p_end - p_start,
+                                tags=["pdata", "data_xref"],
+                            )
+                            resolver.by_addr.setdefault(p_start, fn)
+                            break
+                if fn is None:
+                    fn = FunctionInfo(
+                        address=dx.insn_address,
+                        name=f"code_{dx.insn_address:x}",
+                        size=16,
+                        tags=["data_xref"],
+                    )
+                    resolver.by_addr.setdefault(dx.insn_address, fn)
+                if _add_fn(fn):
+                    return found
+
     # 3. Bounded disassembly / decompilation text fallback only when xrefs & Capstone found nothing.
+    # Avoid invoking slow per-function Rizin subprocesses on large native binaries already scanned by Capstone.
+    is_large_native = (
+        meta is not None
+        and meta.arch.lower() in ("x86_64", "amd64", "x64", "x86", "i386", "ia32", "arm64", "aarch64")
+        and resolver.sample_path.is_file()
+        and resolver.sample_path.stat().st_size > 512 * 1024
+    )
     needles = text_needles or []
     addr_patterns = [
         re.compile(rf"(?<![0-9a-fA-F])0x{a:x}(?![0-9a-fA-F])", re.IGNORECASE)
         for a in target_addrs[:16]
     ]
-    if allow_text_fallback and not found and (needles or addr_patterns):
+    if allow_text_fallback and not found and not is_large_native and (needles or addr_patterns):
         non_imports = [f for f in resolver.functions if not _is_import_candidate(f)]
         bounded = non_imports[: max(1, max_candidates_to_inspect)]
         for fn in bounded:

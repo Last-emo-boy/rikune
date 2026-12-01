@@ -12,7 +12,7 @@
 2. **Token 经济学调用图导航**：不再盲倒上千个函数；按信号打分，从字符串、敏感 API 或检测到的密码学常量（AES / ChaCha20 / SHA256 / CRC32 / SM4 / TEA）反向锚定，只切片出最短 `Entry -> Sink` 子图与精简伪代码。
 3. **活符号/类型回注与商业 IDE 双向共生**：已验证的重命名、C 函数原型/结构体、注释与解码值自动叠加到后续反编译中；支持防注入导出至 IDA Python / Ghidra / Rizin / Markdown，也可通过 [`bridges/`](./bridges/README.md) 伴生脚本直接与活着的 IDA Pro / Ghidra GUI 双向实时同步。
 4. **样本派生血缘**：支持真实 `upx -d` 脱壳或直接捕获 Unicorn 仿真内存 / OEP 载荷注册为父子派生子样本（`sample_lineage`）。
-5. **轻盈原生、内置安全护栏**：纯 Python + `uv`，原生运行在 macOS（Apple Silicon / Intel）、Linux 与 Windows；所有工具均为真实可执行原语（当前 **27 个正交 MCP 工具** + 轻量 `tool_search` + 3 个原生 Prompts + 3 个只读 Resources，零空壳插件），内置不可信二进制 Prompt Injection 检测护栏。
+5. **轻盈原生、内置安全护栏**：纯 Python + `uv`，原生运行在 macOS（Apple Silicon / Intel）、Linux 与 Windows；所有工具均为真实可执行原语（当前 **32 个正交 MCP 工具** + 轻量 `tool_search` + 3 个原生 Prompts + 3 个只读 Resources，零空壳插件），内置不可信二进制 Prompt Injection 检测护栏。
 
 ## 快速开始
 
@@ -70,7 +70,7 @@ uv run rikune mcp --transport stdio
 
 AI Agent 推荐配合加载 [`SKILL.md`](./SKILL.md) 驱动「静态分诊 → 锚点切片 → 反编译 → 微仿真/求解实证 → 活注解回注 → 导出」工作流。
 
-## 实测 Benchmark（8/8 通过）
+## 实测 Benchmark（10/10 通过）
 
 在 Apple Silicon（macOS ARM64、Python 3.12、Rizin 0.9、Unicorn 2.1.4）实测：
 
@@ -83,7 +83,9 @@ AI Agent 推荐配合加载 [`SKILL.md`](./SKILL.md) 驱动「静态分诊 → �
 | `api_hash_static_and_unicorn` | PASS | ~73 ms | ~213 | 静态 ROR13（`VirtualAlloc`/`LoadLibraryA`）+ Unicorn 动态反查自定义哈希（`GetProcAddress`） |
 | `crypto_anchor_aes_slice` | PASS | ~828 ms | ~1,682 | AES S-Box 常量锚点直达 `entry0 -> encrypt_block -> aes_sub_byte`（0 诱饵） |
 | `win64_peb_dynamic_api_chain` | PASS | ~1.2 ms | ~321 | `gs:[0x60]` PEB + `LoadLibraryA -> GetProcAddress -> VirtualAlloc` → 写入 `"IREV"` |
-| `smc_self_decrypt_oep` | PASS | ~1.5 ms | ~180 | 自解密 x86_64 Shellcode 自动 OEP 停机并复跑二阶段载荷得 `0x1337` |
+| `smc_self_decrypt_oep` | PASS | ~1.2 ms | ~180 | 自解密 x86_64 Shellcode 自动 OEP 停机并复跑二阶段载荷得 `0x1337` |
+| `indirect_trace_and_branch_patch` | PASS | ~5.1 ms | ~225 | 间接函数表动态追踪（3 目标）+ 非破坏性分支翻转补丁验证 `0 -> 1` |
+| `pattern_data_xref_and_carve` | PASS | ~3.7 ms | ~145 | 通配符字节搜索 + 静态 Data Xref + 内嵌 gzip 雕刻派生入血缘树 |
 
 ## 可选 Docker 隔离运行
 

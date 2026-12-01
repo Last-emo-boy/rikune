@@ -997,6 +997,7 @@ def emulate_function(
     enable_stubs: bool = True,
     setup_peb: bool = True,
     stop_on_smc: bool = False,
+    smc_cross_section: bool = False,
     pre_calls: list[dict[str, Any]] | None = None,
     hook_returns: dict[int, int] | None = None,
     hook_skips: dict[int, int] | None = None,
@@ -1098,12 +1099,27 @@ def emulate_function(
 
     _attach_stub_write_tracker(stub_engine, _record_non_stack_write)
 
+    start_section_bounds: tuple[int, int] | None = None
+    if smc_cross_section and metadata.sections:
+        for sec in metadata.sections:
+            sec_end = sec.virtual_address + max(sec.virtual_size, sec.raw_size)
+            if sec.virtual_address <= start_address < sec_end:
+                start_section_bounds = (sec.virtual_address, sec_end)
+                break
+
     def _on_code(emu: Uc, address: int, size: int, _user: Any) -> None:
         nonlocal total_insn_count, phase_insn_count, stop_reason, smc_oep_entry
         if smc_oep_entry is not None:
             return
         addr = int(address)
-        if not in_pre_call and smc_tracker is not None:
+        if (
+            not in_pre_call
+            and smc_tracker is not None
+            and (
+                start_section_bounds is None
+                or not (start_section_bounds[0] <= addr < start_section_bounds[1])
+            )
+        ):
             span = smc_tracker.find_containing(addr, int(size))
             if span is not None:
                 stop_reason = "smc_oep_reached"

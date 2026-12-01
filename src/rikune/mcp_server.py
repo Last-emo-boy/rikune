@@ -510,6 +510,7 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
         calling_convention: str | None = None,
         enable_stubs: bool = True,
         stop_on_smc: bool = False,
+        smc_cross_section: bool = False,
         record_annotation: bool = True,
         derive_filename: str | None = None,
         derive_memory_label: str | None = None,
@@ -558,6 +559,7 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
             calling_convention=calling_convention,
             enable_stubs=enable_stubs,
             stop_on_smc=stop_on_smc,
+            smc_cross_section=smc_cross_section,
             record_decoded_as_annotation=record_annotation,
             derive_filename=derive_filename,
             derive_memory_label=derive_memory_label,
@@ -655,9 +657,10 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
         algorithms: list[str] | None = None,
         extra_names: list[str] | None = None,
         seed: int | None = None,
+        bits: int | None = None,
         persist_annotations: bool = True,
     ) -> dict[str, Any]:
-        """Resolve 32-bit API hashes (ROR13/ROR7/DJB2/SDBM/FNV1a/CRC32) or dynamically emulate a custom binary hash function in Unicorn, persisting [VERIFIED] API names."""
+        """Resolve 32-bit or 64-bit API hashes (ROR13/ROR7/DJB2/SDBM/FNV1a/CRC32/UTF-16LE DLLs) or dynamically emulate a custom binary hash function in Unicorn, persisting [VERIFIED] API names."""
         resolved = eng.workspace.resolve(sample)
         parsed_hashes = [_parse_int_addr(h) for h in hashes] if hashes else None
         report = eng.resolve_api_hashes(
@@ -668,6 +671,7 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
             algorithms=algorithms,
             extra_names=extra_names,
             seed=seed,
+            bits=bits,
             persist_annotations=persist_annotations,
         )
         return eng.guard.bound_payload(

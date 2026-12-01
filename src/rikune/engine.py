@@ -610,6 +610,7 @@ class RikuneEngine:
         algorithms: list[str] | None = None,
         extra_names: list[str] | None = None,
         seed: int | None = None,
+        bits: int | None = None,
         persist_annotations: bool = True,
     ) -> ApiHashReport:
         sample = self.workspace.resolve(sample_id_or_path)
@@ -652,6 +653,7 @@ class RikuneEngine:
             algorithms=algorithms,
             extra_names=extra_names,
             seed=seed,
+            bits=bits,
             store=self.store if persist_annotations else None,
             persist_annotations=persist_annotations,
         )
@@ -749,6 +751,7 @@ class RikuneEngine:
         calling_convention: str | None = None,
         enable_stubs: bool = True,
         stop_on_smc: bool = False,
+        smc_cross_section: bool = False,
         record_decoded_as_annotation: bool = False,
         derive_filename: str | None = None,
         derive_memory_label: str | None = None,
@@ -824,6 +827,7 @@ class RikuneEngine:
             calling_convention=calling_convention,
             enable_stubs=enable_stubs,
             stop_on_smc=stop_on_smc,
+            smc_cross_section=smc_cross_section,
             dump_dirty_sections=bool(derive_dirty_image_filename),
             set_oep=set_oep,
         )

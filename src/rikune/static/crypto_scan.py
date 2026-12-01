@@ -510,6 +510,18 @@ def _has_tea_context(
     )
 
 
+_RC5_P32_LE = struct.pack("<I", 0xB7E15163)
+_RC5_P32_BE = struct.pack(">I", 0xB7E15163)
+
+
+def _is_rc5_pair(data: bytes, offset: int, signature: str) -> bool:
+    """Detect RC5-32 magic pair (P32=0xb7e15163 near Q32=0x9e3779b9) within 256 bytes."""
+    p32 = _RC5_P32_LE if signature.endswith("_le") else _RC5_P32_BE
+    lo = max(0, offset - 256)
+    hi = min(len(data), offset + 260)
+    return data.find(p32, lo, hi) != -1
+
+
 def _scan_tea_xtea(
     data: bytes,
     metadata: BinaryMetadata | None,
@@ -529,6 +541,22 @@ def _scan_tea_xtea(
                 continue
 
             va, sec_name, sec = _resolve_location(idx, metadata)
+            if signature in ("tea_delta_le", "tea_delta_be") and _is_rc5_pair(data, idx, signature):
+                rc5_sig = "rc5_p32_q32_le" if signature.endswith("_le") else "rc5_p32_q32_be"
+                rc5_key = (rc5_sig, sec_name)
+                if rc5_key not in hits_by_key:
+                    hits_by_key[rc5_key] = CryptoConstantHit(
+                        algorithm="rc5",
+                        signature=rc5_sig,
+                        category="symmetric_cipher",
+                        file_offset=idx,
+                        virtual_address=va,
+                        section=sec_name,
+                        confidence="high",
+                        byte_length=4,
+                    )
+                    sig_count += 1
+                continue
             if has_sections:
                 if not _is_code_or_data_section(sec):
                     continue

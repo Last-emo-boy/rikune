@@ -82,6 +82,7 @@ KERNEL32_EXPORTS: tuple[str, ...] = tuple(
             "GetModuleHandleW",
             "VirtualAlloc",
             "VirtualProtect",
+            "VirtualQuery",
             "VirtualFree",
             "GetCurrentProcess",
             "GetCurrentThread",
@@ -742,6 +743,48 @@ def _stub_virtual_protect(eng: StubEngine, _uc: Uc) -> int:
     return 1
 
 
+def _stub_virtual_query(eng: StubEngine, _uc: Uc) -> int:
+    lp_addr = eng.read_arg(0)
+    lp_buf = eng.read_arg(1)
+    dw_len = eng.read_arg(2)
+    base_addr = lp_addr & ~(PAGE_SIZE - 1)
+    alloc_base = (
+        eng.peb_layout.image_base
+        if eng.peb_layout is not None and base_addr >= eng.peb_layout.image_base
+        else base_addr
+    )
+    mem_type = 0x1000000  # MEM_IMAGE
+    if eng.is_64:
+        mbi = struct.pack(
+            "<QQIIQIIII",
+            base_addr,
+            alloc_base,
+            0x40,  # AllocationProtect = PAGE_EXECUTE_READWRITE
+            0,  # __alignment1
+            0x10000,  # RegionSize
+            0x1000,  # State = MEM_COMMIT
+            0x40,  # Protect = PAGE_EXECUTE_READWRITE
+            mem_type,  # Type = MEM_IMAGE
+            0,  # __alignment2
+        )
+    else:
+        mbi = struct.pack(
+            "<IIIIIII",
+            base_addr & 0xFFFFFFFF,
+            alloc_base & 0xFFFFFFFF,
+            0x40,
+            0x10000,
+            0x1000,
+            0x40,
+            mem_type,
+        )
+    if lp_buf != 0 and dw_len >= len(mbi):
+        with contextlib.suppress(UcError):
+            eng.write_mem(lp_buf, mbi)
+        return len(mbi)
+    return 0
+
+
 def _stub_is_debugger_present(_eng: StubEngine, _uc: Uc) -> int:
     return 0
 
@@ -866,17 +909,31 @@ def _stub_get_system_time_as_file_time(eng: StubEngine, _uc: Uc) -> int:
     return 0
 
 
+STATUS_PORT_NOT_SET = 0xC0000353
+
+
 def _stub_nt_query_information_process(eng: StubEngine, _uc: Uc) -> int:
+    info_class = eng.read_arg(1) & 0xFFFFFFFF
     info_ptr = eng.read_arg(2)
     info_len = min(eng.read_arg(3), 0x10000)
     ret_len_ptr = eng.read_arg(4)
+
+    # Anti-debug ProcessInformationClass semantics:
+    # - 0x07 (ProcessDebugPort): 0 means no debugger attached, STATUS_SUCCESS.
+    # - 0x1e (ProcessDebugObjectHandle): 0 + STATUS_PORT_NOT_SET (0xC0000353).
+    # - 0x1f (ProcessDebugFlags): 1 means NoDebugInherit==FALSE (NOT debugged!), STATUS_SUCCESS.
+    status = STATUS_SUCCESS
     if info_ptr != 0 and info_len > 0:
         with contextlib.suppress(UcError):
             eng.write_mem(info_ptr, b"\x00" * info_len)
+            if info_class == 0x1F and info_len >= 4:
+                eng.write_mem(info_ptr, struct.pack("<I", 1))
+    if info_class == 0x1E:
+        status = STATUS_PORT_NOT_SET
     if ret_len_ptr != 0:
         with contextlib.suppress(UcError):
             eng.write_mem(ret_len_ptr, struct.pack("<I", info_len))
-    return 0
+    return status
 
 
 def _stub_create_thread(_eng: StubEngine, _uc: Uc) -> int:
@@ -1076,6 +1133,7 @@ WINAPI_STUBS: dict[str, StubHandler] = {
     "lstrlenW": _stub_lstrlen_w,
     "VirtualAlloc": _stub_virtual_alloc,
     "VirtualProtect": _stub_virtual_protect,
+    "VirtualQuery": _stub_virtual_query,
     "VirtualFree": _stub_return_one,
     "IsDebuggerPresent": _stub_is_debugger_present,
     "CheckRemoteDebuggerPresent": _stub_check_remote_debugger_present,

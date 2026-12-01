@@ -69,12 +69,12 @@ uv run rikune mcp --transport stdio
 }
 ```
 
-MCP exposes **27 real executable tools** (zero fake/plan-only stubs, zero hidden proxy layers), plus **3 native MCP Prompts** and **3 read-only MCP Resources**:
+MCP exposes **32 real executable tools** (zero fake/plan-only stubs, zero hidden proxy layers), plus **3 native MCP Prompts** and **3 read-only MCP Resources**:
 - **Workspace & Unpack**: `engine_status` (incl. Rizin decompiler capability), `sample_open`, `sample_list`, `sample_derive`, `sample_lineage`, `unpack_sample`
-- **Static**: `static_triage` (incl. PE64 `.pdata`, crypto constants & Go/Rust metadata), `strings_search` (VA/section/`exclude_executable`), `memory_read` (`hexdump`/`hex`/`u32`/`u64`/`ascii`/`utf16`), `yara_scan`, `disassemble_bytes` (RIP/ADRP VA + symbol/string inline comments)
-- **Code, Graph & Export**: `functions_list`, `call_graph_slice` (seed/string/direct-IAT API/crypto anchors), `function_decompile` (explicit `output_kind`), `function_xrefs`, `function_cfg`, `binary_diff`, `annotate_symbol` (`rename`/`comment`/`decoded_value`/`tag`/`type`), `export_annotations` (IDA/Ghidra/Rizin/Markdown + optional live IDE bridge push)
-- **Verification**: `emulate_function` (Unicorn + anti-debug/WinAPI/libc stubs + default IAT fallback + synthetic PEB/TEB + `pre_calls` chaining + `stop_on_smc` OEP capture + derive), `emulate_batch_decrypt`, `resolve_api_hashes`, `solve_symbolic`, `solve_z3`
-- **Discovery, Async & Pagination**: `tool_search` (advisory intent lookup), `job_manage`, `artifact_read` (with built-in untrusted-binary prompt-injection guard)
+- **Static & Forensics**: `static_triage` (compact PE64 `.pdata`/TLS, RC5/AES/ChaCha20/SHA256 crypto constants, Go/Rust & .NET/APK/DEX metadata), `strings_search` (VA/exact-section/`exclude_executable`/length-capped), `memory_read` (`hexdump`/`hex`/`u32`/`u64`/`i8`/`i16`/`i32`/`f32`/`f64`/`ascii`/`utf16`), `bytes_search` (wildcard hex), `data_xrefs`, `carve_payloads`, `binary_patch` (non-destructive `bytes`/`nop`/`invert_branch`), `yara_scan`, `disassemble_bytes` (auto-sized RIP/ADRP annotated + `.byte` resync)
+- **Code, Graph & Export**: `functions_list` (merges backend + `.pdata` + WASM exports + Go/Rust demangling), `call_graph_slice` (seed/string/direct-IAT API/crypto anchors with `data_xrefs` fallback), `function_decompile` (explicit `output_kind` + Capstone fallback + `.rzdb` cache), `function_xrefs`, `function_cfg`, `binary_diff` (byte-aware), `annotate_symbol` (`rename`/`comment`/`decoded_value`/`tag`/`type`), `export_annotations` (IDA/Ghidra/Rizin/Markdown/JSON + live IDE bridge push)
+- **Verification**: `emulate_function` (Unicorn Ring-3 Win64 GDT, TLS, `KUSER_SHARED_DATA`, synthetic `ntdll`/`kernel32`/`bcrypt` PE exports, anti-debug & CRT stubs, `pre_calls`, `hook_returns`/`hook_skips`, `@reg` reads, `stop_on_smc`/`smc_cross_section`, `--derive-image` auto-IAT persistence), `emulate_trace` (breakpoints + indirect-branch/VM-dispatch/`computed_ret`), `emulate_batch_decrypt`, `resolve_api_hashes` (32/64-bit + UTF-16LE DLLs + Unicorn dynamic), `solve_symbolic`, `solve_z3`
+- **Discovery, Async & Pagination**: `tool_search` (advisory intent lookup), `job_manage`, `artifact_read` (built-in untrusted-binary prompt-injection guard)
 - **MCP Prompts**: `triage-binary`, `decrypt-and-verify`, `diff-security-patch`
 - **MCP Resources**: `rikune://status`, `rikune://samples`, `rikune://sample/{sha256}/report.md`
 
@@ -84,20 +84,22 @@ Run [`bridges/ida_rikune_bridge.py`](./bridges/ida_rikune_bridge.py) in IDA Pro 
 
 For AI agents, load [`SKILL.md`](./SKILL.md) to guide the triage -> slice -> decompile -> verify -> annotate -> export loop.
 
-## Verified Benchmark Suite (8/8 Passing)
+## Verified Benchmark Suite (10/10 Passing)
 
 Measured locally on Apple Silicon (macOS ARM64, Python 3.12, Rizin 0.9, Unicorn 2.1.4):
 
 | Case | Result | Time | Est. Tokens | Verified Outcome |
 | :--- | :---: | ---: | ---: | :--- |
-| `crackme_full_loop` | PASS | ~288 ms | ~2,859 | 3/3 hidden messages batch-decrypted + `validate_candidate` proven `1`/`0` + report |
-| `xor_batch_string_decrypt` | PASS | ~67 ms | ~310 | 3/3 encrypted IOCs recovered from call-sites + IDAPython export |
-| `stage2_emulate_to_derive_lineage` | PASS | ~64 ms | ~231 | 26-byte stage-2 ELF decrypted in Unicorn & registered in sample lineage |
-| `patch_binary_diff` | PASS | ~133 ms | ~205 | Pinpointed added `validate_bounds` & modified `process_packet` |
-| `api_hash_static_and_unicorn` | PASS | ~73 ms | ~213 | Static ROR13 (`VirtualAlloc`/`LoadLibraryA`) + Unicorn dynamic custom hash (`GetProcAddress`) |
-| `crypto_anchor_aes_slice` | PASS | ~828 ms | ~1,682 | AES S-Box anchor slice `entry0 -> encrypt_block -> aes_sub_byte` (0 decoys) |
-| `win64_peb_dynamic_api_chain` | PASS | ~1.2 ms | ~321 | `gs:[0x60]` PEB + `LoadLibraryA -> GetProcAddress -> VirtualAlloc` -> `"IREV"` |
-| `smc_self_decrypt_oep` | PASS | ~1.5 ms | ~180 | Self-decrypting x86_64 stub paused at OEP; stage-2 re-emulated to `0x1337` |
+| `crackme_full_loop` | PASS | ~280 ms | ~2,906 | 3/3 hidden messages batch-decrypted + `validate_candidate` proven `1`/`0` + report |
+| `xor_batch_string_decrypt` | PASS | ~85 ms | ~310 | 3/3 encrypted IOCs recovered from call-sites + IDAPython export |
+| `stage2_emulate_to_derive_lineage` | PASS | ~78 ms | ~231 | 26-byte stage-2 ELF decrypted in Unicorn & registered in sample lineage |
+| `patch_binary_diff` | PASS | ~162 ms | ~205 | Byte-aware diff pinpointing added `validate_bounds` & modified functions |
+| `api_hash_static_and_unicorn` | PASS | ~65 ms | ~213 | Static ROR13 (`VirtualAlloc`/`LoadLibraryA`) + Unicorn dynamic custom hash (`GetProcAddress`) |
+| `crypto_anchor_aes_slice` | PASS | ~653 ms | ~1,744 | AES S-Box anchor slice `entry0 -> encrypt_block -> aes_sub_byte` (0 decoys) |
+| `win64_peb_dynamic_api_chain` | PASS | ~1.5 ms | ~349 | `gs:[0x60]` PEB + `LoadLibraryA -> GetProcAddress -> VirtualAlloc` -> `"IREV"` |
+| `smc_self_decrypt_oep` | PASS | ~1.2 ms | ~180 | Self-decrypting x86_64 stub paused at OEP; stage-2 re-emulated to `0x1337` |
+| `indirect_trace_and_branch_patch` | PASS | ~5.1 ms | ~225 | Indirect function-table trace (3 targets) + branch-flip patch verified `0 -> 1` |
+| `pattern_data_xref_and_carve` | PASS | ~3.7 ms | ~145 | Wildcard byte search + static data-xref + embedded gzip carved into lineage |
 
 ## Docker (Optional Multi-Arch Isolation)
 

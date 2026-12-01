@@ -20,6 +20,7 @@ from capstone.x86 import X86_OP_IMM
 from pydantic import BaseModel, Field
 from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_INVALID, Uc, UcError
 from unicorn import arm64_const as _arm64_const
+from unicorn import x86_const as _x86_const
 
 from rikune.core.models import BinaryMetadata
 from rikune.verify.peb import setup_windows_peb
@@ -54,9 +55,26 @@ from rikune.verify.unicorn_emu import (
 _MAX_WATCH_MEM_LEN = 4096
 
 _DEFAULT_WATCH_REGS: dict[str, tuple[str, ...]] = {
-    "x64": ("rax", "rbx", "rcx", "rdx", "rsi", "rdi", "r8", "r9"),
-    "x86": ("eax", "ebx", "ecx", "edx"),
-    "arm64": ("x0", "x1", "x2", "x3", "x8", "lr"),
+    "x64": ("rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"),
+    "x86": ("eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp"),
+    "arm64": ("x0", "x1", "x2", "x3", "x8", "sp", "lr"),
+}
+
+_TRACE_X64_REG_MAP: dict[str, int] = {
+    **X64_REG_MAP,
+    "r10": int(_x86_const.UC_X86_REG_R10),
+    "r11": int(_x86_const.UC_X86_REG_R11),
+    "r12": int(_x86_const.UC_X86_REG_R12),
+    "r13": int(_x86_const.UC_X86_REG_R13),
+    "r14": int(_x86_const.UC_X86_REG_R14),
+    "r15": int(_x86_const.UC_X86_REG_R15),
+    "rflags": int(_x86_const.UC_X86_REG_EFLAGS),
+    "eflags": int(_x86_const.UC_X86_REG_EFLAGS),
+}
+
+_TRACE_X86_REG_MAP: dict[str, int] = {
+    **X86_REG_MAP,
+    "eflags": int(_x86_const.UC_X86_REG_EFLAGS),
 }
 
 _TRACE_ARM64_REG_MAP: dict[str, int] = {
@@ -112,12 +130,20 @@ def _arch_family(arch: str) -> str:
 
 def _trace_reg_map(arch: str) -> dict[str, int]:
     family = _arch_family(arch)
-    return X64_REG_MAP if family == "x64" else X86_REG_MAP if family == "x86" else _TRACE_ARM64_REG_MAP
+    return (
+        _TRACE_X64_REG_MAP
+        if family == "x64"
+        else _TRACE_X86_REG_MAP
+        if family == "x86"
+        else _TRACE_ARM64_REG_MAP
+    )
 
 
 def _resolve_watch_regs(arch: str, watch_regs: list[str] | None) -> list[tuple[str, int]]:
     family = _arch_family(arch)
     reg_map = _trace_reg_map(arch)
+    if watch_regs is not None and any(n.lower() == "all" for n in watch_regs):
+        return list(reg_map.items())
     names = watch_regs if watch_regs is not None else list(_DEFAULT_WATCH_REGS[family])
     return [(k, reg_map[k]) for n in names if (k := n.lower()) in reg_map]
 

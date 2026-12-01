@@ -69,6 +69,9 @@ def _detect_compiler_hints(raw_bytes: bytes, section_names: list[str]) -> list[s
         (b"rustc/", "rust"),
         (b".rustc", "rust"),
         (b"GCC: (", "gcc"),
+        (b"Mingw-w64", "mingw-w64"),
+        (b"__getmainargs", "mingw-w64"),
+        (b"__setusermatherr", "mingw-w64"),
         (b"Apple clang version", "clang"),
         (b"clang version", "clang"),
         (b"Rich", "msvc"),
@@ -86,6 +89,8 @@ def _detect_compiler_hints(raw_bytes: bytes, section_names: list[str]) -> list[s
         hints.append("upx")
     if ".gopclntab" in lower_secs and "go" not in hints:
         hints.append("go")
+    if ".crt" in lower_secs and "mingw-w64" not in hints:
+        hints.append("mingw-w64")
     return hints
 
 
