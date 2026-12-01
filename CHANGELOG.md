@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.4.0 — Lifter v2, Semantic CFG Patch Diff, Offline Android JNI, JS Unflattening, WASM Interpreter & Unicorn Micro-Fuzzer
+
+Zero new external dependencies — pure Python + existing cross-platform wheels:
+
+- **Lifter v2 & Semantic CFG Patch Diff (`graph/lifter.py`, `graph/patch_diff.py`, CLI `rikune diff --semantic`, MCP `binary_diff(semantic_target=...)`)**:
+  - Upgraded zero-dep CFG pseudocode lifter with intra/cross-block register & expression tracking (`arg1..arg4`, `local_XX`), struct field clustering (`arg1->field_0x58`), inferred call arguments, and dominator-based natural loop back-edge recovery.
+  - Added semantic CFG patch diffing detecting added/removed bounds checks, changed/replaced call targets, changed constants, and concise security hints (CVE fix vs. auth bypass/backdoor).
+- **Offline Android `JNIEnv*` / `JavaVM*` Emulator (`verify/jni.py`, CLI `rikune jni`, MCP `emulate_jni`)**:
+  - Synthetic 64-bit ARM64 & x86_64 `JNIEnv*` (235-slot `JNINativeInterface`) and `JavaVM*` (`GetEnv` slot 6) vtables in Unicorn, with automatic Python `str`/`bytes` ↔ `jstring`/`jbyteArray` marshaling, offline `JNI_OnLoad` `RegisterNatives` capture, and `Java_*` static JNI export decoding.
+- **JS Control-Flow Unflattening & Pure-Python WebAssembly 1.0 Disassembler + Interpreter (`static/js_deobf.py`, `static/wasm_disasm.py`, CLI `rikune wasm`, MCP `wasm_inspect`)**:
+  - Added lexical-safe object literal proxy folding and `switch-while` control-flow unflattening to `js_deobfuscate`.
+  - Added zero-dep WebAssembly 1.0 WAT disassembler and bounded offline stack-machine interpreter supporting active data segments, linear memory seeding/reading, structured control flow (`block`/`loop`/`if`/`br`/`br_if`/`call`), and `i32`/`i64` arithmetic/bitwise ops.
+- **Unicorn Coverage-Guided Function Micro-Fuzzer (`verify/microfuzz.py`, CLI `rikune fuzz`, MCP `microfuzz_function`)**:
+  - Added `UC_HOOK_BLOCK` basic-block coverage-guided micro-fuzzing with fast context restore, auto-extracted code dictionary, target PC / target return-value early stop, and deduplicated crash PoC discovery.
+
 ## 2.3.3 — Official PyPI OIDC Trusted Publishing Release
 
 - **PyPI Publish CI (`.github/workflows/release.yml`)**: Strip `dist/SHA256SUMS.txt` before `pypa/gh-action-pypi-publish` so `rikune` publishes cleanly to official PyPI (`uvx rikune` / `uv tool install rikune` / `pip install rikune`).

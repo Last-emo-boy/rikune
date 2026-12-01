@@ -957,16 +957,155 @@ def unpack(
         eng.close()
 
 
+@app.command("wasm")
+def wasm_cmd(
+    sample: str = typer.Argument(..., help="WebAssembly (.wasm) file or sample SHA-256."),
+    target: str = typer.Argument(..., help="Export name or function index."),
+    action: str = typer.Option("disasm", "--action", "-a", help="disasm | emulate"),
+    arg: list[str] = typer.Option(None, "--arg", help="Integer argument(s) for WASM emulation."),
+    write_mem: list[str] = typer.Option(None, "--write-mem", help="Seed linear memory as OFFSET:HEX."),
+    read_mem: list[str] = typer.Option(None, "--read-mem", help="Read linear memory as LABEL:OFFSET:LEN."),
+    max_insns: int = typer.Option(512, "--max-insns"),
+    max_steps: int = typer.Option(100000, "--max-steps"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Zero-dep WebAssembly 1.0 disassembly and offline stack-machine emulation."""
+    if action not in ("disasm", "emulate"):
+        raise typer.BadParameter(f"Unsupported --action: {action} (expected disasm | emulate)")
+    act: Literal["disasm", "emulate"] = action  # type: ignore[assignment]
+    parsed_args = [_parse_int_opt(a, "--arg") for a in (arg or [])]
+    wmem: dict[int, bytes] | None = None
+    if write_mem:
+        wmem = {}
+        for item in write_mem:
+            if ":" not in item:
+                raise typer.BadParameter(f"Invalid --write-mem '{item}'; expected OFFSET:HEX")
+            o_s, h_s = item.split(":", 1)
+            wmem[_parse_int_opt(o_s, "--write-mem")] = bytes.fromhex(h_s.replace(" ", ""))
+    rmem: dict[str, tuple[int, int]] | None = None
+    if read_mem:
+        rmem = {}
+        for item in read_mem:
+            parts = item.split(":")
+            if len(parts) != 3:
+                raise typer.BadParameter(f"Invalid --read-mem '{item}'; expected LABEL:OFFSET:LEN")
+            rmem[parts[0]] = (_parse_int_opt(parts[1], "--read-mem"), _parse_int_opt(parts[2], "--read-mem"))
+    eng = _engine()
+    try:
+        res = eng.wasm_inspect(
+            sample,
+            target,
+            action=act,
+            args=parsed_args or None,
+            write_memory=wmem,
+            read_memory=rmem,
+            max_instructions=max_insns,
+            max_steps=max_steps,
+        )
+        _emit(res, as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command("jni")
+def jni_cmd(
+    sample: str = typer.Argument(..., help="Android ELF .so library path or sample SHA-256."),
+    target: str | None = typer.Argument(None, help="JNI export name or hex address (optional for scan_exports/jni_onload)."),
+    mode: str = typer.Option("jni_method", "--mode", "-m", help="jni_method | jni_onload | scan_exports"),
+    arg: list[str] = typer.Option(None, "--arg", "-a", help="Java arg (str, hex:... for jbyteArray, or int)."),
+    max_insns: int = typer.Option(50000, "--max-insns"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Offline Android JNIEnv*/JavaVM* Unicorn emulator & RegisterNatives/Java_* mapper."""
+    if mode not in ("jni_method", "jni_onload", "scan_exports"):
+        raise typer.BadParameter(f"Unsupported --mode: {mode}")
+    m_lit: Literal["jni_method", "jni_onload", "scan_exports"] = mode  # type: ignore[assignment]
+    parsed_args: list[Any] = []
+    for item in arg or []:
+        if item.startswith("hex:"):
+            parsed_args.append(bytes.fromhex(item[4:].replace(" ", "")))
+        elif item.startswith("str:"):
+            parsed_args.append(item[4:])
+        else:
+            parsed = parse_address(item)
+            parsed_args.append(parsed if parsed is not None else item)
+    eng = _engine()
+    try:
+        res = eng.emulate_jni(
+            sample,
+            target,
+            java_args=parsed_args or None,
+            mode=m_lit,
+            max_instructions=max_insns,
+        )
+        _emit(res, as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command("fuzz")
+def fuzz_cmd(
+    sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
+    target: str = typer.Argument(..., help="Target function name or hex address."),
+    iters: int = typer.Option(400, "--iters", "-n", help="Maximum fuzzing iterations."),
+    max_insns: int = typer.Option(4000, "--max-insns", help="Instruction cap per execution."),
+    target_addr: str | None = typer.Option(None, "--target-addr", help="Stop early when PC reaches this address."),
+    target_ret: str | None = typer.Option(None, "--target-ret", help="Stop early when return value matches."),
+    seed: list[str] = typer.Option(None, "--seed", help="Seed input (string or hex:...)."),
+    dict_tok: list[str] = typer.Option(None, "--dict", help="Dictionary token (string or hex:...)."),
+    printable: bool = typer.Option(False, "--printable", help="Restrict mutations to printable ASCII."),
+    no_len_arg: bool = typer.Option(False, "--no-len-arg", help="Do not pass input length as second arg."),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Coverage-guided Unicorn function micro-fuzzer (finds branch hits, target returns & crashes)."""
+
+    def _to_bytes(val: str) -> bytes:
+        if val.startswith("hex:"):
+            return bytes.fromhex(val[4:].replace(" ", ""))
+        return val.encode("utf-8")
+
+    eng = _engine()
+    try:
+        res = eng.microfuzz(
+            sample,
+            target,
+            max_iterations=iters,
+            max_instructions=max_insns,
+            pass_length_arg=not no_len_arg,
+            seed_inputs=[_to_bytes(s) for s in seed] if seed else None,
+            dictionary=[_to_bytes(d) for d in dict_tok] if dict_tok else None,
+            target_address=_parse_int_opt(target_addr, "--target-addr") if target_addr else None,
+            target_return_value=_parse_int_opt(target_ret, "--target-ret") if target_ret else None,
+            printable_only=printable,
+        )
+        _emit(res.model_dump(), as_json=as_json)
+    finally:
+        eng.close()
+
+
 @app.command("diff")
 def diff_cmd(
     sample_a: str = typer.Argument(..., help="Baseline sample SHA-256, prefix, or path."),
     sample_b: str = typer.Argument(..., help="Target sample SHA-256, prefix, or path."),
     backend: str = typer.Option("auto", "--backend", "-b"),
+    semantic: str | None = typer.Option(
+        None,
+        "--semantic",
+        "-s",
+        help="Optional function name/address for semantic CFG patch diff (added checks, changed calls).",
+    ),
+    target_b: str | None = typer.Option(None, "--target-b", help="Optional target address in sample_b for --semantic."),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
-    """Byte-aware function diff across two binaries."""
+    """Byte-aware function diff (or --semantic CFG patch diff) across two binaries."""
     eng = _engine()
     try:
+        if semantic:
+            sem = eng.diff_function_semantic(
+                sample_a, sample_b, semantic, target_b=target_b, backend=backend
+            )
+            _emit(sem.model_dump(), as_json=as_json)
+            return
         res = eng.diff_binaries(sample_a, sample_b, backend=backend)
         _emit(res.model_dump(), as_json=as_json)
     finally:

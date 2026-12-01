@@ -40,6 +40,7 @@ from rikune.graph.export import ExportFormat
 from rikune.graph.export import export_annotations as build_annotation_export
 from rikune.graph.lifter import lift_cfg_to_pseudocode
 from rikune.graph.overlay import apply_overlay_to_decompile, apply_overlay_to_functions
+from rikune.graph.patch_diff import SemanticFunctionDiff, diff_function_cfgs
 from rikune.graph.slicer import rank_functions, slice_call_graph
 from rikune.static.axml import parse_apk_manifest, parse_axml_bytes
 from rikune.static.crypto_ops import CryptoTransformResult, crypto_transform
@@ -77,9 +78,12 @@ from rikune.static.unpacker import (
     is_upx_available,
     unpack_sample,
 )
+from rikune.static.wasm_disasm import disassemble_wasm_function, emulate_wasm_function
 from rikune.static.yara_scanner import scan_yara
 from rikune.verify.api_hash import ApiHashReport, resolve_sample_api_hashes
 from rikune.verify.batch_decrypt import BatchDecryptResult, batch_decrypt_callsites
+from rikune.verify.jni import JniEmulationResult, emulate_jni_function, scan_jni_exports
+from rikune.verify.microfuzz import MicroFuzzResult, microfuzz_function
 from rikune.verify.symbolic import (
     cross_verify_solution,
     is_symbolic_available,
@@ -1025,6 +1029,156 @@ class RikuneEngine:
         sample = self.workspace.resolve(sample_id_or_path)
         path = self.workspace.sample_path(sample)
         return inspect_protocol_file(path, mode=mode, max_items=max_items)
+
+    def diff_function_semantic(
+        self,
+        sample_a: str,
+        sample_b: str,
+        target_a: str,
+        *,
+        target_b: str | None = None,
+        backend: str = "auto",
+    ) -> SemanticFunctionDiff:
+        """Compute semantic CFG patch diff (added checks, changed calls, security hints) for a function pair."""
+        rec_a = self.workspace.resolve(sample_a)
+        rec_b = self.workspace.resolve(sample_b)
+        cfg_a = self.cfg(rec_a.sha256, target_a, backend=backend)
+        cfg_b = self.cfg(rec_b.sha256, target_b or target_a, backend=backend)
+        anns_a = self.store.list_annotations(rec_a.sha256)
+        anns_b = self.store.list_annotations(rec_b.sha256)
+        return diff_function_cfgs(cfg_a, cfg_b, annotations_a=anns_a, annotations_b=anns_b)
+
+    def wasm_inspect(
+        self,
+        sample_id_or_path: str,
+        target: str | int,
+        *,
+        action: Literal["disasm", "emulate"] = "disasm",
+        args: list[int] | None = None,
+        write_memory: dict[int, bytes] | None = None,
+        read_memory: dict[str, tuple[int, int]] | None = None,
+        max_instructions: int = 512,
+        max_steps: int = 100_000,
+    ) -> dict[str, Any]:
+        """Disassemble or offline-emulate a WebAssembly 1.0 function without Node/Wasmtime."""
+        sample = self.workspace.resolve(sample_id_or_path)
+        raw = self.workspace.sample_path(sample).read_bytes()
+        if action == "disasm":
+            res = disassemble_wasm_function(raw, target, max_instructions=max_instructions)
+            return {"kind": "wasm_disasm", **res.model_dump()}
+        if action == "emulate":
+            emu = emulate_wasm_function(
+                raw,
+                target,
+                args=args,
+                write_memory=write_memory,
+                read_memory=read_memory,
+                max_steps=max_steps,
+            )
+            return {"kind": "wasm_emulate", **emu.model_dump()}
+        raise ValueError(f"Unsupported wasm_inspect action: {action!r}")
+
+    def emulate_jni(
+        self,
+        sample_id_or_path: str,
+        target: str | None = None,
+        *,
+        java_args: list[Any] | None = None,
+        mode: Literal["jni_method", "jni_onload", "scan_exports"] = "jni_method",
+        max_instructions: int = 50000,
+    ) -> dict[str, Any]:
+        """Scan Android JNI exports or offline-emulate a JNI native method / JNI_OnLoad with synthetic JNIEnv*."""
+        sample = self.workspace.resolve(sample_id_or_path)
+        path = self.workspace.sample_path(sample)
+        meta = self.get_metadata(sample.sha256)
+        if mode == "scan_exports":
+            return {"kind": "jni_exports", **scan_jni_exports(path, metadata=meta)}
+
+        target_str = target or ("JNI_OnLoad" if mode == "jni_onload" else None)
+        if not target_str:
+            raise ValueError("target function name or hex address is required for JNI emulation.")
+        addr = parse_address(target_str)
+        if addr is None:
+            resolved_sym = self._resolve_symbol_target(sample.sha256, target_str)
+            addr = parse_address(resolved_sym)
+        if addr is None:
+            exports_info = scan_jni_exports(path, metadata=meta)
+            if target_str == "JNI_OnLoad" and exports_info.get("jni_onload"):
+                addr = int(exports_info["jni_onload"])
+            else:
+                for exp in exports_info.get("exports", []):
+                    if target_str.lower() in str(exp.get("symbol", "")).lower():
+                        addr = int(exp["address"])
+                        break
+        if addr is None:
+            be = self.backends.get("auto")
+            for fn in be.list_functions(path, sample.sha256):
+                if target_str.lower() in fn.name.lower():
+                    addr = fn.address
+                    break
+        if addr is None:
+            raise KeyError(f"Cannot resolve JNI target '{target_str}' in sample {sample.sha256[:12]}")
+
+        res: JniEmulationResult = emulate_jni_function(
+            path,
+            arch=meta.arch or "arm64",
+            start_address=addr,
+            java_args=java_args,
+            mode=mode,
+            max_instructions=max_instructions,
+        )
+        return {"kind": f"jni_{mode}", **res.model_dump()}
+
+    def microfuzz(
+        self,
+        sample_id_or_path: str,
+        target: str,
+        *,
+        max_iterations: int = 400,
+        max_instructions: int = 4000,
+        input_arg_index: int = 0,
+        pass_length_arg: bool = True,
+        min_len: int = 1,
+        max_len: int = 64,
+        seed_inputs: list[bytes] | None = None,
+        dictionary: list[bytes] | None = None,
+        target_address: int | None = None,
+        target_return_value: int | None = None,
+        printable_only: bool = False,
+        rng_seed: int = 1337,
+    ) -> MicroFuzzResult:
+        """Run coverage-guided Unicorn micro-fuzzing on a single target function."""
+        sample = self.workspace.resolve(sample_id_or_path)
+        path = self.workspace.sample_path(sample)
+        meta = self.get_metadata(sample.sha256)
+        resolved = self._resolve_symbol_target(sample.sha256, target)
+        addr = parse_address(resolved)
+        if addr is None:
+            be = self.backends.get("auto")
+            for fn in be.list_functions(path, sample.sha256):
+                if fn.name.lower() == target.lower() or target.lower() in fn.name.lower():
+                    addr = fn.address
+                    break
+        if addr is None:
+            raise KeyError(f"Cannot resolve microfuzz target '{target}' in sample {sample.sha256[:12]}")
+        return microfuzz_function(
+            path,
+            metadata=meta,
+            arch=meta.arch or "x86_64",
+            start_address=addr,
+            max_iterations=max_iterations,
+            max_instructions=max_instructions,
+            input_arg_index=input_arg_index,
+            pass_length_arg=pass_length_arg,
+            min_len=min_len,
+            max_len=max_len,
+            seed_inputs=seed_inputs,
+            dictionary=dictionary,
+            target_address=target_address,
+            target_return_value=target_return_value,
+            printable_only=printable_only,
+            rng_seed=rng_seed,
+        )
 
     # ------------------------------------------------------------------
     # Live Symbol Overlay (Annotations)

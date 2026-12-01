@@ -1917,6 +1917,58 @@ def _can_fold_concat_after(segments: list[_Segment], idx: int) -> bool:
     return True
 
 
+_GROUPING_PAREN_PREV_TOKENS = frozenset(
+    {"=", "+", "(", "[", ",", ":", "?", ";", "{", "return", "=>", "&&", "||", "??"}
+)
+
+
+def _unwrap_grouped_string_literals(code: str) -> tuple[str, bool]:
+    """Unwrap pure grouping parens around a single string literal like `("abc")` -> `"abc"`."""
+    segments = _scan_js_segments(code)
+    out: list[str] = []
+    changed = False
+    i = 0
+    n = len(segments)
+    while i < n:
+        if (
+            i + 2 < n
+            and segments[i].kind == "code"
+            and segments[i + 1].kind == "string"
+            and segments[i + 2].kind == "code"
+        ):
+            left = segments[i].text
+            str_seg = segments[i + 1].text
+            right = segments[i + 2].text
+            l_stripped = left.rstrip()
+            r_stripped = right.lstrip()
+            if (
+                l_stripped.endswith("(")
+                and r_stripped.startswith(")")
+                and len(str_seg) >= 2
+                and str_seg[-1] == str_seg[0]
+                and _decode_js_string_value(str_seg) != "use strict"
+            ):
+                before_paren = l_stripped[:-1]
+                prev_ctx = before_paren if before_paren.strip() else (out[-1] if out else "")
+                prev_tok, _ = _last_code_token(prev_ctx)
+                if prev_tok is None or prev_tok in _GROUPING_PAREN_PREV_TOKENS:
+                    out.append(before_paren + str_seg)
+                    ws_len = len(right) - len(r_stripped)
+                    remainder = right[ws_len + 1 :]
+                    segments[i + 2] = _Segment(
+                        "code",
+                        segments[i + 2].start + ws_len + 1,
+                        segments[i + 2].end,
+                        remainder,
+                    )
+                    changed = True
+                    i += 2
+                    continue
+        out.append(segments[i].text)
+        i += 1
+    return "".join(out), changed
+
+
 def _pass_fold_string_concat(code: str) -> tuple[str, bool]:
     """Iteratively fold `"a" + "b"` -> `"ab"` up to `_MAX_FOLD_PASSES` passes."""
     any_folded = False
@@ -1968,11 +2020,1024 @@ def _pass_fold_string_concat(code: str) -> tuple[str, bool]:
             out.append(seg.text)
             i += 1
 
-        if not pass_changed:
+        next_code = "".join(out)
+        if pass_changed:
+            unwrapped, did_unwrap = _unwrap_grouped_string_literals(next_code)
+            current = unwrapped if did_unwrap else next_code
+        else:
             break
-        current = "".join(out)
 
     return current, any_folded
+
+
+# ---------------------------------------------------------------------------
+# Pass 4b: Object Literal Proxy Folding (obfuscator.io helper objects)
+# ---------------------------------------------------------------------------
+
+_PROXY_BINOP_RE = re.compile(
+    r"^([A-Za-z_$][\w$]*)\s*"
+    r"(===|!==|>>>|\*\*|<<|>>|<=|>=|==|!=|&&|\|\||\bin\b|\binstanceof\b|[+\-*/%^&|<>])"
+    r"\s*([A-Za-z_$][\w$]*)$"
+)
+_PROXY_UNOP_RE = re.compile(r"^(typeof\s+|void\s+|[!~+-])\s*([A-Za-z_$][\w$]*)$")
+_PROXY_FN_RE = re.compile(
+    r"^function(?:\s+[A-Za-z_$][\w$]*)?\s*\(([^)]*)\)\s*\{\s*return\s+(.+?)\s*;?\s*\}$",
+    re.DOTALL,
+)
+_PROXY_ARROW_BLOCK_RE = re.compile(
+    r"^(?:\(([^)]*)\)|([A-Za-z_$][\w$]*))\s*=>\s*\{\s*return\s+(.+?)\s*;?\s*\}$",
+    re.DOTALL,
+)
+_PROXY_ARROW_EXPR_RE = re.compile(
+    r"^(?:\(([^)]*)\)|([A-Za-z_$][\w$]*))\s*=>\s*(.+)$",
+    re.DOTALL,
+)
+_PROXY_CALL_RE = re.compile(r"^([A-Za-z_$][\w$]*)\s*\(([^()]*)\)$")
+
+
+@dataclass(slots=True)
+class _ProxyEntry:
+    kind: str  # "string" | "binop" | "unop" | "call"
+    value: str  # raw string literal for "string", operator for "binop"/"unop", "" for "call"
+    param_count: int = 0
+    arg_order: tuple[int, ...] = ()
+
+
+@dataclass(slots=True)
+class _ProxyObjDef:
+    name: str
+    entries: dict[str, _ProxyEntry]
+    decl_start: int
+    decl_end: int
+    scope_end: int
+    all_foldable: bool
+    is_standalone_decl: bool
+
+
+def _strip_outer_parens(expr: str) -> str:
+    s = expr.strip()
+    while s.startswith("(") and s.endswith(")"):
+        depth = 0
+        matched_whole = True
+        for idx, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx < len(s) - 1:
+                    matched_whole = False
+                    break
+        if matched_whole and depth == 0:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+
+def _classify_proxy_value(
+    code: str,
+    segments: list[_Segment],
+    val_start: int,
+    val_end: int,
+) -> _ProxyEntry | None:
+    """Classify an object literal property value as string literal or simple op/call wrapper."""
+    # Check if value consists solely of one closed JS string literal (+ whitespace/comments)
+    str_segs: list[_Segment] = []
+    has_other_code = False
+    for seg in segments:
+        if seg.end <= val_start:
+            continue
+        if seg.start >= val_end:
+            break
+        if seg.kind == "comment":
+            continue
+        if seg.kind == "string" and seg.start >= val_start and seg.end <= val_end:
+            str_segs.append(seg)
+            continue
+        s = max(val_start, seg.start)
+        e = min(val_end, seg.end)
+        if seg.kind == "code" and not code[s:e].strip():
+            continue
+        has_other_code = True
+        break
+
+    if not has_other_code and len(str_segs) == 1:
+        lit = str_segs[0].text
+        if len(lit) >= 2 and lit[0] in ("'", '"') and lit[-1] == lit[0]:
+            return _ProxyEntry(kind="string", value=lit)
+
+    raw_val = code[val_start:val_end].strip()
+    if not raw_val:
+        return None
+
+    # Parse simple function / arrow wrapper
+    params_raw: str | None = None
+    ret_expr: str | None = None
+
+    m_fn = _PROXY_FN_RE.match(raw_val)
+    if m_fn:
+        params_raw, ret_expr = m_fn.group(1), m_fn.group(2)
+    else:
+        m_ab = _PROXY_ARROW_BLOCK_RE.match(raw_val)
+        if m_ab:
+            params_raw = m_ab.group(1) if m_ab.group(1) is not None else (m_ab.group(2) or "")
+            ret_expr = m_ab.group(3)
+        else:
+            m_ae = _PROXY_ARROW_EXPR_RE.match(raw_val)
+            if m_ae and not m_ae.group(3).lstrip().startswith("{"):
+                params_raw = m_ae.group(1) if m_ae.group(1) is not None else (m_ae.group(2) or "")
+                ret_expr = m_ae.group(3)
+
+    if params_raw is None or ret_expr is None:
+        return None
+
+    params = [p.strip() for p in params_raw.split(",") if p.strip()]
+    if not params or not all(_VALID_JS_IDENT_RE.fullmatch(p) for p in params):
+        return None
+    if len(set(params)) != len(params):
+        return None
+
+    expr = _strip_outer_parens(ret_expr)
+
+    # 1. Call wrapper: function(f, a, b) { return f(a, b); }
+    m_call = _PROXY_CALL_RE.match(expr)
+    if m_call and m_call.group(1) == params[0]:
+        args_inner = m_call.group(2).strip()
+        call_args = [a.strip() for a in args_inner.split(",") if a.strip()] if args_inner else []
+        if all(a in params[1:] for a in call_args) and len(call_args) == len(params) - 1:
+            order = tuple(params.index(a) for a in call_args)
+            return _ProxyEntry(kind="call", value="", param_count=len(params), arg_order=order)
+
+    # 2. Binary operator wrapper: function(a, b) { return a + b; }
+    if len(params) == 2:
+        m_bin = _PROXY_BINOP_RE.match(expr)
+        if m_bin:
+            lhs, op, rhs = m_bin.group(1), m_bin.group(2), m_bin.group(3)
+            if lhs in params and rhs in params:
+                return _ProxyEntry(
+                    kind="binop",
+                    value=op,
+                    param_count=2,
+                    arg_order=(params.index(lhs), params.index(rhs)),
+                )
+
+    # 3. Unary operator wrapper: function(a) { return !a; }
+    if len(params) == 1:
+        m_un = _PROXY_UNOP_RE.match(expr)
+        if m_un and m_un.group(2) == params[0]:
+            return _ProxyEntry(
+                kind="unop",
+                value=m_un.group(1).strip(),
+                param_count=1,
+                arg_order=(0,),
+            )
+
+    return None
+
+
+def _parse_proxy_object_literal(
+    code: str,
+    segments: list[_Segment],
+    open_brace: int,
+    close_brace: int,
+) -> tuple[dict[str, _ProxyEntry], bool]:
+    """Parse key-value pairs of an object literal `{ ... }` into foldable `_ProxyEntry` items."""
+    # Split [open_brace + 1, close_brace) on top-level commas respecting lexical segments
+    prop_spans: list[tuple[int, int]] = []
+    depth = 0
+    chunk_start = open_brace + 1
+
+    for seg in segments:
+        if seg.end <= open_brace + 1:
+            continue
+        if seg.start >= close_brace:
+            break
+        if seg.kind != "code":
+            continue
+        s_off = max(0, (open_brace + 1) - seg.start)
+        e_off = min(len(seg.text), close_brace - seg.start)
+        txt = seg.text
+        for k in range(s_off, e_off):
+            ch = txt[k]
+            if ch in ("{", "[", "("):
+                depth += 1
+            elif ch in ("}", "]", ")"):
+                depth = max(0, depth - 1)
+            elif ch == "," and depth == 0:
+                abs_pos = seg.start + k
+                prop_spans.append((chunk_start, abs_pos))
+                chunk_start = abs_pos + 1
+    prop_spans.append((chunk_start, close_brace))
+
+    entries: dict[str, _ProxyEntry] = {}
+    all_foldable = True
+
+    for p_start, p_end in prop_spans:
+        raw_chunk = code[p_start:p_end]
+        if not raw_chunk.strip():
+            continue
+
+        # Find property key and first top-level ':' inside [p_start, p_end)
+        key_name: str | None = None
+        colon_pos: int | None = None
+        key_done = False
+
+        for seg in segments:
+            if seg.end <= p_start:
+                continue
+            if seg.start >= p_end:
+                break
+            if seg.kind == "comment":
+                continue
+            if not key_done:
+                if seg.kind == "string" and seg.start >= p_start and seg.end <= p_end:
+                    key_name = _decode_js_string_value(seg.text)
+                    key_done = True
+                    continue
+                if seg.kind == "code":
+                    s_off = max(0, p_start - seg.start)
+                    e_off = min(len(seg.text), p_end - seg.start)
+                    sub = seg.text[s_off:e_off]
+                    ws_lead = len(sub) - len(sub.lstrip())
+                    rest = sub[ws_lead:]
+                    if not rest:
+                        continue
+                    id_m = re.match(r"([A-Za-z_$][\w$]*)\s*:", rest)
+                    if id_m:
+                        key_name = id_m.group(1)
+                        colon_pos = seg.start + s_off + ws_lead + id_m.end() - 1
+                        key_done = True
+                        break
+                    all_foldable = False
+                    break
+                all_foldable = False
+                break
+            else:
+                if seg.kind == "code":
+                    s_off = max(0, p_start - seg.start)
+                    e_off = min(len(seg.text), p_end - seg.start)
+                    sub = seg.text[s_off:e_off]
+                    ws_lead = len(sub) - len(sub.lstrip())
+                    if sub[ws_lead:].startswith(":"):
+                        colon_pos = seg.start + s_off + ws_lead
+                        break
+                    if sub.strip():
+                        all_foldable = False
+                        break
+
+        if key_name is None or colon_pos is None:
+            all_foldable = False
+            continue
+
+        entry = _classify_proxy_value(code, segments, colon_pos + 1, p_end)
+        if entry is None:
+            all_foldable = False
+        else:
+            entries[key_name] = entry
+
+    return entries, all_foldable
+
+
+def _find_decl_scope_end(
+    code: str,
+    segments: list[_Segment],
+    decl_pos: int,
+    decl_kind: str,
+) -> int:
+    """Find the end offset of the enclosing lexical scope for a variable declaration."""
+    # Track open `{` positions up to decl_pos, noting whether each `{` opens a function body
+    brace_stack: list[tuple[int, bool]] = []
+    prev_tok: str | None = None
+    paren_stack: list[bool] = []
+
+    for seg in segments:
+        if seg.start >= decl_pos:
+            break
+        if seg.kind != "code":
+            prev_tok = "LIT"
+            continue
+        limit = min(len(seg.text), decl_pos - seg.start)
+        txt = seg.text[:limit]
+        k = 0
+        while k < limit:
+            ch = txt[k]
+            if ch.isspace():
+                k += 1
+                continue
+            if ch.isalpha() or ch in ("_", "$"):
+                j = k + 1
+                while j < limit and (txt[j].isalnum() or txt[j] in ("_", "$")):
+                    j += 1
+                prev_tok = txt[k:j]
+                k = j
+                continue
+            if ch == "=" and k + 1 < limit and txt[k + 1] == ">":
+                prev_tok = "=>"
+                k += 2
+                continue
+            if ch == "(":
+                paren_stack.append(prev_tok == "function")
+                prev_tok = "("
+                k += 1
+                continue
+            if ch == ")":
+                was_fn = paren_stack.pop() if paren_stack else False
+                prev_tok = "FN_PAREN_CLOSE" if was_fn else ")"
+                k += 1
+                continue
+            if ch == "{":
+                is_fn = prev_tok in ("FN_PAREN_CLOSE", "=>")
+                brace_stack.append((seg.start + k, is_fn))
+                prev_tok = "{"
+                k += 1
+                continue
+            if ch == "}":
+                if brace_stack:
+                    brace_stack.pop()
+                prev_tok = "}"
+                k += 1
+                continue
+            prev_tok = ch
+            k += 1
+
+    if decl_kind == "var":
+        for open_b, is_fn in reversed(brace_stack):
+            if is_fn:
+                close_b = _find_matching_delimiter(segments, open_b, "{", "}")
+                return close_b if close_b is not None else len(code)
+        return len(code)
+
+    if brace_stack:
+        open_b, _ = brace_stack[-1]
+        close_b = _find_matching_delimiter(segments, open_b, "{", "}")
+        return close_b if close_b is not None else len(code)
+    return len(code)
+
+
+def _discover_proxy_objects(
+    code: str,
+    segments: list[_Segment],
+) -> list[_ProxyObjDef]:
+    """Discover local proxy objects (`const _0xabc = { 'k1': '...', 'k2': fn };`)."""
+    masked = _extract_code_only(code, segments, 0, len(code))
+    decl_re = re.compile(
+        r"(?:\b(const|let|var)\s+|,\s*)([A-Za-z_$][\w$]*)\s*=\s*\{"
+    )
+    proxies: list[_ProxyObjDef] = []
+
+    for m in decl_re.finditer(masked):
+        decl_kind = m.group(1) or "var"
+        obj_name = m.group(2)
+        open_brace = m.end() - 1
+        close_brace = _find_matching_delimiter(segments, open_brace, "{", "}")
+        if close_brace is None:
+            continue
+
+        entries, all_foldable = _parse_proxy_object_literal(code, segments, open_brace, close_brace)
+        if not entries:
+            continue
+
+        decl_end = close_brace + 1
+        while decl_end < len(code) and code[decl_end] in (" ", "\t"):
+            decl_end += 1
+        has_semi = decl_end < len(code) and code[decl_end] == ";"
+        if has_semi:
+            decl_end += 1
+        is_standalone = bool(m.group(1)) and (
+            has_semi or (decl_end < len(code) and code[decl_end] in ("\n", "\r"))
+        )
+        # Do not mark exported declarations as standalone removable
+        prefix = masked[max(0, m.start() - 16) : m.start()].rstrip()
+        if prefix.endswith("export") or prefix.endswith("default"):
+            is_standalone = False
+
+        scope_end = _find_decl_scope_end(code, segments, m.start(), decl_kind)
+
+        # Cap scope_end if redeclared later in the same scope
+        esc = re.escape(obj_name)
+        redecl = re.search(rf"\b(?:const|let|var)\s+{esc}\b", masked[decl_end:scope_end])
+        if redecl:
+            scope_end = decl_end + redecl.start()
+
+        scope_masked = masked[decl_end:scope_end]
+        # Skip if the object variable itself is reassigned
+        if re.search(rf"(?<![.\w$]){esc}\s*=(?!=)", scope_masked):
+            continue
+
+        # Remove any specific property that is mutated or deleted in scope
+        mutated_keys: set[str] = set()
+        for pm in re.finditer(
+            rf"(?<![.\w$]){esc}\s*\.\s*([A-Za-z_$][\w$]*)\s*(?:=(?!=)|[+\-*/%&|^]=|\+\+|--)",
+            scope_masked,
+        ):
+            mutated_keys.add(pm.group(1))
+        for dm in re.finditer(
+            rf"\bdelete\s+{esc}\s*\.\s*([A-Za-z_$][\w$]*)\b",
+            scope_masked,
+        ):
+            mutated_keys.add(dm.group(1))
+
+        # Bracket property mutations: obj['k'] = ... or delete obj['k']
+        scope_raw = code[decl_end:scope_end]
+        for bm in re.finditer(
+            rf"""(?<![.\w$]){esc}\s*\[\s*(['"])([^'"]+)\1\s*\]\s*(?:=(?!=)|[+\-*/%&|^]=|\+\+|--)""",
+            scope_raw,
+        ):
+            mutated_keys.add(bm.group(2))
+        for dbm in re.finditer(
+            rf"""\bdelete\s+{esc}\s*\[\s*(['"])([^'"]+)\1\s*\]""",
+            scope_raw,
+        ):
+            mutated_keys.add(dbm.group(2))
+
+        for mk in mutated_keys:
+            entries.pop(mk, None)
+        if not entries:
+            continue
+
+        proxies.append(
+            _ProxyObjDef(
+                name=obj_name,
+                entries=entries,
+                decl_start=m.start(),
+                decl_end=decl_end,
+                scope_end=scope_end,
+                all_foldable=all_foldable and not mutated_keys,
+                is_standalone_decl=is_standalone,
+            )
+        )
+
+    return proxies
+
+
+def _pass_fold_object_proxies(code: str) -> tuple[str, bool]:
+    """Pass 4b: Inline obfuscator.io proxy object string & binary/call wrapper properties."""
+    any_folded = False
+    folded_obj_names: set[str] = set()
+    current = code
+
+    for _ in range(_MAX_FOLD_PASSES):
+        segments = _scan_js_segments(current)
+        proxies = _discover_proxy_objects(current, segments)
+        if not proxies:
+            break
+
+        masked = _extract_code_only(current, segments, 0, len(current))
+        # Build lookup of active names (including simple aliases `const _a = _obj;`)
+        # Each entry: (name, proxy_def, active_start, active_end)
+        active_bindings: list[tuple[str, _ProxyObjDef, int, int]] = []
+        for pdef in proxies:
+            active_bindings.append((pdef.name, pdef, pdef.decl_end, pdef.scope_end))
+            esc = re.escape(pdef.name)
+            for am in re.finditer(
+                rf"(?:\b(?:const|let|var)\s+|,\s*)([A-Za-z_$][\w$]*)\s*=\s*{esc}\s*(?=[;,)\n])",
+                masked[pdef.decl_end : pdef.scope_end],
+            ):
+                alias = am.group(1)
+                if alias != pdef.name:
+                    a_start = pdef.decl_end + am.end()
+                    if not re.search(
+                        rf"(?<![.\w$]){re.escape(alias)}\s*=(?!=)",
+                        masked[a_start : pdef.scope_end],
+                    ):
+                        active_bindings.append((alias, pdef, a_start, pdef.scope_end))
+
+        # Sort longest name first; collect non-overlapping replacements: (start, end, repl, owner_name)
+        replacements: list[tuple[int, int, str, str]] = []
+        decl_spans = [(p.decl_start, p.decl_end) for p in proxies]
+
+        # Build fast index of segments by start offset
+        seg_count = len(segments)
+        for seg_idx, seg in enumerate(segments):
+            if seg.kind != "code":
+                continue
+            for bind_name, pdef, act_start, act_end in active_bindings:
+                if seg.end <= act_start or seg.start >= act_end:
+                    continue
+                if bind_name not in seg.text:
+                    continue
+                esc_b = re.escape(bind_name)
+                for m in re.finditer(rf"(?<![.\w$]){esc_b}(?![\w$])", seg.text):
+                    abs_start = seg.start + m.start()
+                    if abs_start < act_start or abs_start >= act_end:
+                        continue
+                    if _is_in_spans(abs_start, decl_spans):
+                        continue
+                    # Skip `const alias = ...` LHS or `function name(`
+                    pre = current[max(0, abs_start - 16) : abs_start]
+                    if re.search(r"\b(?:const|let|var|function)\s+$", pre):
+                        continue
+                    if pre.rstrip().endswith("."):
+                        continue
+
+                    after_name = seg.start + m.end()
+                    prop_name: str | None = None
+                    access_end: int | None = None
+
+                    # Case 1: Dot access `obj.prop`
+                    rem_in_seg = seg.text[m.end() :]
+                    dot_m = re.match(r"\s*\.\s*([A-Za-z_$][\w$]*)", rem_in_seg)
+                    if dot_m:
+                        prop_name = dot_m.group(1)
+                        access_end = after_name + dot_m.end()
+                    else:
+                        # Case 2: Bracket access `obj['prop']` or `obj["prop"]`
+                        br_m = re.match(r"\s*\[$", rem_in_seg.rstrip())
+                        # Check if next segments are string + `]`
+                        if (
+                            br_m is not None
+                            and seg_idx + 2 < seg_count
+                            and segments[seg_idx + 1].kind == "string"
+                            and segments[seg_idx + 2].kind == "code"
+                        ):
+                            str_seg = segments[seg_idx + 1]
+                            after_seg = segments[seg_idx + 2]
+                            after_stripped = after_seg.text.lstrip()
+                            if (
+                                after_stripped.startswith("]")
+                                and len(str_seg.text) >= 2
+                                and str_seg.text[-1] == str_seg.text[0]
+                            ):
+                                prop_name = _decode_js_string_value(str_seg.text)
+                                ws_skip = len(after_seg.text) - len(after_stripped)
+                                access_end = after_seg.start + ws_skip + 1
+
+                    if prop_name is None or access_end is None:
+                        continue
+                    entry = pdef.entries.get(prop_name)
+                    if entry is None:
+                        continue
+
+                    # Guard against assignment LHS
+                    after_acc = current[access_end : min(len(current), access_end + 8)].lstrip()
+                    if after_acc.startswith(("++", "--")) or (
+                        after_acc.startswith("=") and not after_acc.startswith("==")
+                    ):
+                        continue
+
+                    if entry.kind == "string":
+                        replacements.append((abs_start, access_end, entry.value, pdef.name))
+                        continue
+
+                    # Wrapper function call: must be followed by `(...)`
+                    ws_after = 0
+                    while access_end + ws_after < len(current) and current[
+                        access_end + ws_after
+                    ].isspace():
+                        ws_after += 1
+                    open_p = access_end + ws_after
+                    if open_p >= len(current) or current[open_p] != "(":
+                        continue
+                    close_p = _find_matching_delimiter(segments, open_p, "(", ")")
+                    if close_p is None:
+                        continue
+                    args_text = current[open_p + 1 : close_p]
+                    args = (
+                        []
+                        if not args_text.strip()
+                        else _split_top_level_args(args_text)
+                    )
+                    if len(args) != entry.param_count:
+                        continue
+
+                    if entry.kind == "binop":
+                        lhs = args[entry.arg_order[0]].strip()
+                        rhs = args[entry.arg_order[1]].strip()
+                        repl = f"({lhs} {entry.value} {rhs})"
+                    elif entry.kind == "unop":
+                        operand = args[entry.arg_order[0]].strip()
+                        sp = " " if entry.value in ("typeof", "void") else ""
+                        repl = f"({entry.value}{sp}{operand})"
+                    else:  # "call"
+                        callee = args[0].strip()
+                        call_args = ", ".join(args[idx].strip() for idx in entry.arg_order)
+                        repl = f"{callee}({call_args})"
+
+                    replacements.append((abs_start, close_p + 1, repl, pdef.name))
+
+        if not replacements:
+            break
+
+        # Prefer innermost replacements first or outer non-overlapping; outer non-overlapping
+        # with multiple passes cleanly unfolds arbitrary nesting without index conflicts.
+        replacements.sort(key=lambda r: (r[0], -(r[1] - r[0])))
+        filtered: list[tuple[int, int, str, str]] = []
+        last_end = -1
+        for rep in replacements:
+            if rep[0] >= last_end:
+                filtered.append(rep)
+                last_end = rep[1]
+
+        out: list[str] = []
+        cursor = 0
+        for start, end, repl, owner in filtered:
+            out.append(current[cursor:start])
+            out.append(repl)
+            cursor = end
+            folded_obj_names.add(owner)
+        out.append(current[cursor:])
+        current = "".join(out)
+        any_folded = True
+
+    if not any_folded:
+        return code, False
+
+    # Clean up dead standalone proxy object declarations that have zero remaining references
+    segments = _scan_js_segments(current)
+    proxies = _discover_proxy_objects(current, segments)
+    masked = _extract_code_only(current, segments, 0, len(current))
+    dead_spans: list[tuple[int, int]] = []
+    for pdef in proxies:
+        if (
+            pdef.name in folded_obj_names
+            and pdef.all_foldable
+            and pdef.is_standalone_decl
+        ):
+            esc = re.escape(pdef.name)
+            outside_before = masked[: pdef.decl_start]
+            outside_after = masked[pdef.decl_end : pdef.scope_end]
+            has_ref = bool(
+                re.search(rf"(?<![.\w$]){esc}(?![\w$])", outside_after)
+                or re.search(rf"(?<![.\w$]){esc}(?![\w$])", outside_before)
+            )
+            if not has_ref:
+                dead_spans.append((pdef.decl_start, pdef.decl_end))
+
+    if dead_spans:
+        dead_spans.sort()
+        out = []
+        cursor = 0
+        for s, e in dead_spans:
+            if s >= cursor:
+                out.append(current[cursor:s])
+                cursor = e
+        out.append(current[cursor:])
+        current = "".join(out)
+
+    return current, True
+
+
+# ---------------------------------------------------------------------------
+# Pass 4c: Control-Flow Unflattening (obfuscator.io switch-while dispatcher)
+# ---------------------------------------------------------------------------
+
+_CFF_WHILE_RE = re.compile(
+    r"\b(?:while\s*\(\s*(?:true|!\s*!\s*\[\s*\]|!\s*0|1)\s*\)|for\s*\(\s*;\s*;\s*\))\s*\{"
+)
+_CFF_SWITCH_EXPR_RE = re.compile(
+    r"^\s*([A-Za-z_$][\w$]*)\s*\[\s*([A-Za-z_$][\w$]*)\s*\+\+\s*\]\s*$"
+)
+_CFF_SPLIT_ORDER_RE = re.compile(
+    r"""^\s*(['"])((?:\\.|(?!\1).)*)\1\s*(?:\.\s*split|\[\s*['"]split['"]\s*\])\s*\(\s*(['"])((?:\\.|(?!\3).)*)\3\s*\)\s*$"""
+)
+
+
+def _parse_cff_order_init(code: str, init_expr: str) -> list[str] | None:
+    """Parse `'2|0|1|3'.split('|')` or `['2', '0', '1', '3']` into a list of case labels."""
+    m = _CFF_SPLIT_ORDER_RE.match(init_expr)
+    if m:
+        seq_str = _decode_js_string_value(m.group(1) + m.group(2) + m.group(1))
+        sep_str = _decode_js_string_value(m.group(3) + m.group(4) + m.group(3))
+        if not sep_str:
+            return None
+        parts = seq_str.split(sep_str)
+        return parts if parts else None
+
+    stripped = init_expr.strip()
+    if stripped.startswith("[") and stripped.endswith("]"):
+        segs = _scan_js_segments(stripped)
+        parsed = _parse_string_array_at(stripped, segs, 0)
+        if parsed is not None:
+            return parsed[0]
+    return None
+
+
+def _find_cff_preamble(
+    code: str,
+    while_start: int,
+    ord_var: str,
+    idx_var: str,
+) -> tuple[int, list[str]] | None:
+    """Locate the immediately preceding order + index declarations for a CFF while-switch loop."""
+    win_start = max(0, while_start - 1024)
+    window = code[win_start:while_start]
+    esc_ord = re.escape(ord_var)
+    esc_idx = re.escape(idx_var)
+
+    # Pattern 1: Combined declaration: `const _ord = '2|0|1'.split('|'), _idx = 0;`
+    comb_a = re.search(
+        rf"\b(?:const|let|var)\s+{esc_ord}\s*=\s*([^;]+?)\s*,\s*{esc_idx}\s*=\s*0\s*;\s*$",
+        window,
+    )
+    if comb_a:
+        order = _parse_cff_order_init(code, comb_a.group(1))
+        if order:
+            return win_start + comb_a.start(), order
+
+    comb_b = re.search(
+        rf"\b(?:const|let|var)\s+{esc_idx}\s*=\s*0\s*,\s*{esc_ord}\s*=\s*([^;]+?)\s*;\s*$",
+        window,
+    )
+    if comb_b:
+        order = _parse_cff_order_init(code, comb_b.group(1))
+        if order:
+            return win_start + comb_b.start(), order
+
+    # Pattern 2: Two separate statements: `const _ord = ...; let _idx = 0;` (either order)
+    sep_a = re.search(
+        rf"\b(?:const|let|var)\s+{esc_ord}\s*=\s*([^;]+?)\s*;\s*(?:const|let|var)\s+{esc_idx}\s*=\s*0\s*;\s*$",
+        window,
+    )
+    if sep_a:
+        order = _parse_cff_order_init(code, sep_a.group(1))
+        if order:
+            return win_start + sep_a.start(), order
+
+    sep_b = re.search(
+        rf"\b(?:const|let|var)\s+{esc_idx}\s*=\s*0\s*;\s*(?:const|let|var)\s+{esc_ord}\s*=\s*([^;]+?)\s*;\s*$",
+        window,
+    )
+    if sep_b:
+        order = _parse_cff_order_init(code, sep_b.group(1))
+        if order:
+            return win_start + sep_b.start(), order
+
+    return None
+
+
+def _parse_switch_cases(
+    code: str,
+    segments: list[_Segment],
+    switch_open: int,
+    switch_close: int,
+) -> dict[str, str] | None:
+    """Parse top-level `case 'N': ...` blocks inside a switch `{ ... }` using balanced scanning."""
+    # Find all top-level (depth 0) case/default headers inside (switch_open, switch_close)
+    headers: list[tuple[int, int, str | None]] = []  # (header_start, body_start, label_or_None)
+    brace_d = 0
+    paren_d = 0
+    bracket_d = 0
+    seg_count = len(segments)
+
+    for seg_idx, seg in enumerate(segments):
+        if seg.end <= switch_open + 1:
+            continue
+        if seg.start >= switch_close:
+            break
+        if seg.kind != "code":
+            continue
+        s_off = max(0, (switch_open + 1) - seg.start)
+        e_off = min(len(seg.text), switch_close - seg.start)
+        txt = seg.text
+        k = s_off
+        while k < e_off:
+            ch = txt[k]
+            if ch == "{":
+                brace_d += 1
+                k += 1
+                continue
+            if ch == "}":
+                brace_d = max(0, brace_d - 1)
+                k += 1
+                continue
+            if ch == "(":
+                paren_d += 1
+                k += 1
+                continue
+            if ch == ")":
+                paren_d = max(0, paren_d - 1)
+                k += 1
+                continue
+            if ch == "[":
+                bracket_d += 1
+                k += 1
+                continue
+            if ch == "]":
+                bracket_d = max(0, bracket_d - 1)
+                k += 1
+                continue
+
+            if brace_d == 0 and paren_d == 0 and bracket_d == 0 and (ch.isalpha() or ch in ("_", "$")):
+                j = k + 1
+                while j < e_off and (txt[j].isalnum() or txt[j] in ("_", "$")):
+                    j += 1
+                word = txt[k:j]
+                abs_word_start = seg.start + k
+                if word == "default":
+                    rest = txt[j:e_off]
+                    dm = re.match(r"\s*:", rest)
+                    if dm:
+                        headers.append((abs_word_start, seg.start + j + dm.end(), None))
+                        k = j + dm.end()
+                        continue
+                elif word == "case":
+                    rest = txt[j:e_off]
+                    # Numeric case label: `case 0:`
+                    nm = re.match(r"\s*([+-]?\d+)\s*:", rest)
+                    if nm:
+                        headers.append((abs_word_start, seg.start + j + nm.end(), nm.group(1)))
+                        k = j + nm.end()
+                        continue
+                    # String case label in next segment: `case '0':`
+                    if (
+                        not rest.strip()
+                        and seg_idx + 2 < seg_count
+                        and segments[seg_idx + 1].kind == "string"
+                        and segments[seg_idx + 2].kind == "code"
+                    ):
+                        str_seg = segments[seg_idx + 1]
+                        after_seg = segments[seg_idx + 2]
+                        cm = re.match(r"\s*:", after_seg.text)
+                        if cm and len(str_seg.text) >= 2 and str_seg.text[-1] == str_seg.text[0]:
+                            label = _decode_js_string_value(str_seg.text)
+                            headers.append((abs_word_start, after_seg.start + cm.end(), label))
+                            k = e_off
+                            continue
+                k = j
+                continue
+            k += 1
+
+    if not headers:
+        return None
+
+    cases: dict[str, str] = {}
+    for idx, (_h_start, b_start, case_label) in enumerate(headers):
+        if case_label is None:
+            continue
+        b_end = headers[idx + 1][0] if idx + 1 < len(headers) else switch_close
+        cases[case_label] = code[b_start:b_end]
+    return cases
+
+
+def _clean_cff_case_body(
+    body: str,
+    ord_var: str,
+    idx_var: str,
+) -> tuple[str, bool] | None:
+    """Validate and strip trailing top-level `continue;`/`break;` from a CFF case body.
+
+    Returns `(cleaned_body, breaks_loop)` or `None` if unsafe to unflatten.
+    """
+    segs = _scan_js_segments(body)
+    masked = _extract_code_only(body, segs, 0, len(body))
+
+    # Bail out if dispatcher state variables are modified inside a case
+    if re.search(rf"(?<![.\w$])(?:{re.escape(ord_var)}|{re.escape(idx_var)})\b", masked):
+        return None
+
+    # Locate trailing `continue;` or `break;` at depth 0
+    trimmed_end = len(body)
+    while trimmed_end > 0 and body[trimmed_end - 1].isspace():
+        trimmed_end -= 1
+
+    breaks_loop = False
+    tail_m = re.search(r"\b(continue|break)\s*;?\s*$", masked[:trimmed_end])
+    if tail_m:
+        kw = tail_m.group(1)
+        kw_pos = tail_m.start()
+        # Verify keyword is at brace/paren/bracket depth 0 and preceded by statement boundary
+        prefix_masked = masked[:kw_pos]
+        b_d = prefix_masked.count("{") - prefix_masked.count("}")
+        p_d = prefix_masked.count("(") - prefix_masked.count(")")
+        k_d = prefix_masked.count("[") - prefix_masked.count("]")
+        pre_tok, _ = _last_code_token(prefix_masked)
+        if b_d == 0 and p_d == 0 and k_d == 0 and (pre_tok is None or pre_tok in (";", "}")):
+            trimmed_end = kw_pos
+            if kw == "break":
+                breaks_loop = True
+
+    cleaned = body[:trimmed_end].strip()
+    if cleaned:
+        # Ensure no remaining top-level `continue` (outside nested braces) exists
+        c_segs = _scan_js_segments(cleaned)
+        c_masked = _extract_code_only(cleaned, c_segs, 0, len(cleaned))
+        depth = 0
+        pos = 0
+        n = len(c_masked)
+        while pos < n:
+            ch = c_masked[pos]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth = max(0, depth - 1)
+            elif depth == 0 and (ch.isalpha() or ch in ("_", "$")):
+                j = pos + 1
+                while j < n and (c_masked[j].isalnum() or c_masked[j] in ("_", "$")):
+                    j += 1
+                if c_masked[pos:j] == "continue":
+                    return None
+                pos = j
+                continue
+            pos += 1
+
+    return cleaned, breaks_loop
+
+
+def _pass_unflatten_control_flow(code: str) -> tuple[str, bool]:
+    """Pass 4c: Reconstruct linear code from obfuscator.io switch-while CFF dispatchers."""
+    any_unflattened = False
+    current = code
+
+    for _ in range(_MAX_FOLD_PASSES):
+        segments = _scan_js_segments(current)
+        masked = _extract_code_only(current, segments, 0, len(current))
+        replacements: list[tuple[int, int, str]] = []
+
+        for wm in _CFF_WHILE_RE.finditer(masked):
+            while_start = wm.start()
+            while_open = wm.end() - 1
+            while_close = _find_matching_delimiter(segments, while_open, "{", "}")
+            if while_close is None:
+                continue
+
+            # Expect `switch (<ord>[<idx>++]) { ... } break;` inside while body
+            body_masked = masked[while_open + 1 : while_close]
+            sw_m = re.match(r"\s*switch\s*\(", body_masked)
+            if not sw_m:
+                continue
+            sw_paren_open = while_open + 1 + sw_m.end() - 1
+            sw_paren_close = _find_matching_delimiter(segments, sw_paren_open, "(", ")")
+            if sw_paren_close is None:
+                continue
+
+            sw_expr = masked[sw_paren_open + 1 : sw_paren_close]
+            expr_m = _CFF_SWITCH_EXPR_RE.match(sw_expr)
+            if not expr_m:
+                continue
+            ord_var, idx_var = expr_m.group(1), expr_m.group(2)
+
+            # Find switch `{ ... }`
+            after_paren = masked[sw_paren_close + 1 : while_close]
+            ob_m = re.match(r"\s*\{", after_paren)
+            if not ob_m:
+                continue
+            switch_open = sw_paren_close + 1 + ob_m.end() - 1
+            switch_close = _find_matching_delimiter(segments, switch_open, "{", "}")
+            if switch_close is None or switch_close >= while_close:
+                continue
+
+            # Expect `break;` after switch closing brace before while closing brace
+            post_switch = masked[switch_close + 1 : while_close].strip()
+            if not re.fullmatch(r"break\s*;?", post_switch):
+                continue
+
+            preamble = _find_cff_preamble(current, while_start, ord_var, idx_var)
+            if preamble is None:
+                continue
+            decl_start, order = preamble
+
+            cases = _parse_switch_cases(current, segments, switch_open, switch_close)
+            if not cases or not all(lbl in cases for lbl in order):
+                continue
+
+            reconstructed_parts: list[str] = []
+            safe = True
+            for lbl in order:
+                cleaned_res = _clean_cff_case_body(cases[lbl], ord_var, idx_var)
+                if cleaned_res is None:
+                    safe = False
+                    break
+                cleaned_body, breaks_loop = cleaned_res
+                if cleaned_body:
+                    reconstructed_parts.append(cleaned_body)
+                if breaks_loop:
+                    break
+            if not safe:
+                continue
+
+            # Check if ord_var / idx_var are used after the while loop; keep declarations if so
+            after_while = masked[while_close + 1 :]
+            replace_start = decl_start
+            if re.search(
+                rf"(?<![.\w$])(?:{re.escape(ord_var)}|{re.escape(idx_var)})\b",
+                after_while,
+            ):
+                replace_start = while_start
+
+            replacements.append((replace_start, while_close + 1, "\n".join(reconstructed_parts)))
+
+        if not replacements:
+            break
+
+        replacements.sort(key=lambda r: (r[0], -(r[1] - r[0])))
+        filtered: list[tuple[int, int, str]] = []
+        last_end = -1
+        for rep in replacements:
+            if rep[0] >= last_end:
+                filtered.append(rep)
+                last_end = rep[1]
+
+        out: list[str] = []
+        cursor = 0
+        for s, e, repl in filtered:
+            out.append(current[cursor:s])
+            out.append(repl)
+            cursor = e
+        out.append(current[cursor:])
+        current = "".join(out)
+        any_unflattened = True
+
+    return current, any_unflattened
 
 
 # ---------------------------------------------------------------------------
@@ -2424,23 +3489,40 @@ def deobfuscate_js_text(
     text, arrays_resolved, strings_inlined, arr_transforms = _pass_resolve_string_arrays(text)
     transforms.extend(arr_transforms)
 
-    # Pass 4: Constant string concatenation folding (up to 5 passes)
+    # Pass 4: Object literal proxy folding (obfuscator.io helper objects)
+    text, changed = _pass_fold_object_proxies(text)
+    if changed:
+        transforms.append("object_proxy_fold")
+
+    # Pass 5: Constant string concatenation folding (up to 5 passes)
     text, changed = _pass_fold_string_concat(text)
     if changed:
         transforms.append("constant_string_folding")
 
-    # Pass 5: Bracket-to-dot property normalization
+    # Pass 6: Control-flow unflattening (switch-while dispatcher reconstruction)
+    text, cff_changed = _pass_unflatten_control_flow(text)
+    if cff_changed:
+        transforms.append("control_flow_unflatten")
+        # Re-run proxy + string folding in case unflattening reordered a proxy decl before its uses
+        text, p_changed = _pass_fold_object_proxies(text)
+        if p_changed and "object_proxy_fold" not in transforms:
+            transforms.append("object_proxy_fold")
+        text, s_changed = _pass_fold_string_concat(text)
+        if s_changed and "constant_string_folding" not in transforms:
+            transforms.append("constant_string_folding")
+
+    # Pass 7: Bracket-to-dot property normalization
     text, changed = _pass_bracket_to_dot(text)
     if changed:
         transforms.append("bracket_to_dot_normalization")
 
-    # Pass 6: Lexical-safe beautifier
+    # Pass 8: Lexical-safe beautifier
     if beautify:
         text, changed = _pass_beautify_js(text)
         if changed:
             transforms.append("beautify")
 
-    # Pass 7: Business signal extraction (run before truncation so no tail signals are lost)
+    # Pass 9: Business signal extraction (run before truncation so no tail signals are lost)
     signals = _extract_business_signals(text)
 
     if max_output_chars < 0:

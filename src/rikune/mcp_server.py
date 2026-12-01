@@ -52,6 +52,7 @@ _TOOL_CATALOG: tuple[dict[str, Any], ...] = (
     {"name": "managed_inspect", "category": "static", "tags": ["android", "apk", "dex", "axml", "manifest", "dalvik", "dotnet", "il", "cil", "mobile"], "summary": "Zero-dep Android APK/AXML/DEX & .NET CIL inspection: decode manifests, list/disassemble Dalvik & CIL methods, and derive APK native .so libraries."},
     {"name": "js_deobfuscate", "category": "static", "tags": ["javascript", "js", "deobfuscate", "obfuscator", "web", "miniprogram", "frontend"], "summary": "Safe offline pure-Python JavaScript deobfuscator (zero Node/eval): string-array resolution, unescaping, constant folding, beautification, and API/key signal extraction."},
     {"name": "protocol_inspect", "category": "static", "tags": ["protocol", "protobuf", "tlv", "pcap", "pcapng", "network", "wire"], "summary": "Zero-dep binary protocol & capture inspector: schema-less Protobuf decoding, TLV/length-prefixed framing detection, and PCAP/PCAPNG packet extraction."},
+    {"name": "wasm_inspect", "category": "static", "tags": ["wasm", "webassembly", "wat", "disasm", "emulate", "interpreter", "frontend"], "summary": "Zero-dep WebAssembly 1.0 WAT disassembly and offline stack-machine emulation (linear memory seeding/reading, loop/call execution)."},
     {"name": "functions_list", "category": "graph", "tags": ["functions", "rank", "pdata", "demangle", "gopclntab"], "summary": "List ranked functions merging backend + PE64 .pdata functions, Go/Rust demangling, and live renames."},
     {"name": "call_graph_slice", "category": "graph", "tags": ["slice", "callgraph", "anchor", "suspicious", "crypto", "iat"], "summary": "Extract a token-budgeted Entry->Sink call-graph slice from seed, string, API/IAT, or crypto anchors."},
     {"name": "function_decompile", "category": "graph", "tags": ["decompile", "pseudocode", "rizin", "ghidra", "bridge"], "summary": "Decompile a function with live symbol/type/decoded-value overlay and explicit output_kind."},
@@ -67,6 +68,8 @@ _TOOL_CATALOG: tuple[dict[str, Any], ...] = (
     {"name": "solve_symbolic", "category": "verify", "tags": ["angr", "symbolic", "path", "crackme"], "summary": "Solve execution paths with angr and cross-verify candidate inputs in Unicorn."},
     {"name": "solve_z3", "category": "verify", "tags": ["z3", "smt", "constraints", "keygen", "bitvector"], "summary": "Solve bitvector SMT-LIB2 constraints directly via Z3."},
     {"name": "crypto_transform", "category": "verify", "tags": ["crypto", "decrypt", "encrypt", "aes", "sm4", "chacha20", "rc4", "xtea", "tea", "rc5", "xor"], "summary": "Run verified pure-Python standard cipher encrypt/decrypt (AES, SM4, ChaCha20, RC4, XTEA, TEA, RC5, XOR)."},
+    {"name": "emulate_jni", "category": "verify", "tags": ["android", "jni", "so", "arm64", "jnienv", "registernatives", "mobile", "unicorn"], "summary": "Scan Android JNI exports or offline-emulate JNI native methods and JNI_OnLoad (RegisterNatives) with synthetic JNIEnv*/JavaVM* stubs."},
+    {"name": "microfuzz_function", "category": "verify", "tags": ["fuzz", "microfuzz", "coverage", "crash", "poc", "unicorn", "vulnerability"], "summary": "Coverage-guided Unicorn function micro-fuzzer that automatically finds target branch hits, return-value matches, and crash PoCs."},
     {"name": "job_manage", "category": "jobs", "tags": ["async", "job", "ghidra", "index"], "summary": "Start or poll background jobs such as headless Ghidra indexing."},
     {"name": "artifact_read", "category": "jobs", "tags": ["artifact", "pagination", "truncated"], "summary": "Read persisted or truncated tool outputs in paginated slices."},
     {"name": "tool_search", "category": "jobs", "tags": ["search", "discover", "help", "intent"], "summary": "Find Rikune tools by natural-language intent, tag, or category."},
@@ -453,8 +456,29 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
         )
 
     @server.tool(name="binary_diff", annotations=READ_ONLY)
-    def binary_diff(sample_a: str, sample_b: str, backend: str = "auto") -> dict[str, Any]:
-        """Compare functions across two binaries to pinpoint added, removed, and modified code."""
+    def binary_diff(
+        sample_a: str,
+        sample_b: str,
+        backend: str = "auto",
+        semantic_target: str | None = None,
+        semantic_target_b: str | None = None,
+    ) -> dict[str, Any]:
+        """Compare functions across two binaries to pinpoint added, removed, and modified code. Pass semantic_target for CFG-level semantic patch diff (added checks, changed calls, security hints)."""
+        if semantic_target:
+            rec_a = eng.workspace.resolve(sample_a)
+            sem = eng.diff_function_semantic(
+                sample_a,
+                sample_b,
+                semantic_target,
+                target_b=semantic_target_b,
+                backend=backend,
+            )
+            return eng.guard.bound_payload(
+                sem.model_dump(),
+                sample_sha256=rec_a.sha256,
+                kind="semantic_diff",
+                title=f"Semantic CFG diff ({semantic_target})",
+            )
         res = eng.diff_binaries(sample_a, sample_b, backend=backend)
         return eng.guard.bound_payload(
             res.model_dump(),
@@ -841,6 +865,118 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
             sample_sha256=resolved.sha256,
             kind="protocol_inspect",
             title=f"Protocol inspect ({mode})",
+        )
+
+    @server.tool(name="wasm_inspect", annotations=READ_ONLY)
+    def wasm_inspect_tool(
+        sample: str,
+        target: str | int,
+        action: Literal["disasm", "emulate"] = "disasm",
+        args: list[int] | None = None,
+        write_memory: dict[str, str] | None = None,
+        read_memory: dict[str, list[int]] | None = None,
+        max_instructions: int = 512,
+        max_steps: int = 100_000,
+    ) -> dict[str, Any]:
+        """Zero-dep WebAssembly 1.0 WAT disassembly or offline stack-machine emulation."""
+        resolved = eng.workspace.resolve(sample)
+        wmem = (
+            {_parse_int_addr(k): bytes.fromhex(v.replace(" ", "")) for k, v in write_memory.items()}
+            if write_memory
+            else None
+        )
+        rmem = (
+            {k: (int(v[0]), int(v[1])) for k, v in read_memory.items() if len(v) == 2}
+            if read_memory
+            else None
+        )
+        res = eng.wasm_inspect(
+            resolved.sha256,
+            target,
+            action=action,
+            args=args,
+            write_memory=wmem,
+            read_memory=rmem,
+            max_instructions=max_instructions,
+            max_steps=max_steps,
+        )
+        return eng.guard.bound_payload(
+            res,
+            sample_sha256=resolved.sha256,
+            kind="wasm_inspect",
+            title=f"WASM {action} ({target})",
+        )
+
+    @server.tool(name="emulate_jni", annotations=READ_ONLY)
+    def emulate_jni_tool(
+        sample: str,
+        target: str | None = None,
+        java_args: list[Any] | None = None,
+        mode: Literal["jni_method", "jni_onload", "scan_exports"] = "jni_method",
+        max_instructions: int = 50000,
+    ) -> dict[str, Any]:
+        """Scan Android JNI exports or offline-emulate JNI native methods / JNI_OnLoad (RegisterNatives) with synthetic JNIEnv*/JavaVM* stubs."""
+        resolved = eng.workspace.resolve(sample)
+        parsed_args: list[Any] | None = None
+        if java_args is not None:
+            parsed_args = [
+                bytes.fromhex(a[4:].replace(" ", "")) if isinstance(a, str) and a.startswith("hex:") else a
+                for a in java_args
+            ]
+        res = eng.emulate_jni(
+            resolved.sha256,
+            target,
+            java_args=parsed_args,
+            mode=mode,
+            max_instructions=max_instructions,
+        )
+        return eng.guard.bound_payload(
+            res,
+            sample_sha256=resolved.sha256,
+            kind="emulate_jni",
+            title=f"JNI {mode} ({target or 'exports'})",
+        )
+
+    @server.tool(name="microfuzz_function", annotations=READ_ONLY)
+    def microfuzz_function_tool(
+        sample: str,
+        target: str,
+        max_iterations: int = 400,
+        max_instructions: int = 4000,
+        pass_length_arg: bool = True,
+        min_len: int = 1,
+        max_len: int = 64,
+        seed_inputs: list[str] | None = None,
+        dictionary: list[str] | None = None,
+        target_address: str | None = None,
+        target_return_value: int | None = None,
+        printable_only: bool = False,
+    ) -> dict[str, Any]:
+        """Run coverage-guided Unicorn micro-fuzzing on a target function to discover branch hits, matching return values, or crash PoCs."""
+        resolved = eng.workspace.resolve(sample)
+
+        def _dec(val: str) -> bytes:
+            return bytes.fromhex(val[4:].replace(" ", "")) if val.startswith("hex:") else val.encode("utf-8")
+
+        res = eng.microfuzz(
+            resolved.sha256,
+            target,
+            max_iterations=max_iterations,
+            max_instructions=max_instructions,
+            pass_length_arg=pass_length_arg,
+            min_len=min_len,
+            max_len=max_len,
+            seed_inputs=[_dec(s) for s in seed_inputs] if seed_inputs else None,
+            dictionary=[_dec(d) for d in dictionary] if dictionary else None,
+            target_address=_parse_int_addr(target_address) if target_address else None,
+            target_return_value=target_return_value,
+            printable_only=printable_only,
+        )
+        return eng.guard.bound_payload(
+            res.model_dump(),
+            sample_sha256=resolved.sha256,
+            kind="microfuzz",
+            title=f"Micro-fuzz {target}",
         )
 
     # ------------------------------------------------------------------
