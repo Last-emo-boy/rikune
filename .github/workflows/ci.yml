@@ -56,6 +56,9 @@ jobs:
           uv run python benchmarks/runner.py --json
           uv run python benchmarks/agent_eval.py --self-test
 
+      - name: Build Wheel & Sdist
+        run: uv build
+
   docker:
     name: Docker Core Build Check
     runs-on: ubuntu-latest

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import gzip
 import io
 import lzma
@@ -23,13 +24,14 @@ from rikune.core.workspace import SampleWorkspace, compute_sha256_bytes
 from rikune.static.disasm import _arm64_reg_key, _capstone_engine
 from rikune.static.formats import parse_binary_metadata
 
-CarvedKind = Literal["pe", "elf", "macho", "zip", "gzip", "zstd", "xz"]
+CarvedKind = Literal["pe", "elf", "macho", "zip", "gzip", "zstd", "xz", "encoded_blob"]
 
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF?")
 _XREF_CHUNK_BYTES = 256 * 1024
 _DEFAULT_MAX_EXEC_BYTES = 4 * 1024 * 1024
 _MAX_CARVE_BYTES = 32 * 1024 * 1024
 _MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024
+_TEXT_LITERAL_RE = re.compile(rb"""b?(?:'([^'\r\n]{512,})'|"([^"\r\n]{512,})")""")
 
 _PE_MACHINES = frozenset({0x014C, 0x8664, 0xAA64})
 _KIND_EXT: dict[CarvedKind, str] = {
@@ -40,6 +42,7 @@ _KIND_EXT: dict[CarvedKind, str] = {
     "gzip": ".gz",
     "zstd": ".zst",
     "xz": ".xz",
+    "encoded_blob": ".bin",
 }
 _MAGIC_RE = re.compile(
     rb"MZ|\x7fELF|\xcf\xfa\xed\xfe|\xce\xfa\xed\xfe|PK\x03\x04|\x1f\x8b\x08|\xfd7zXZ\x00|\x28\xb5\x2f\xfd"
@@ -629,6 +632,104 @@ def _validate_kind(
     return _validate_zstd(data, offset)
 
 
+def _try_decode_text_encoded_blob(literal: bytes) -> tuple[bytes, str] | None:
+    """Decode base85/base64 string literals wrapping gzip/zlib/lzma or binary payloads."""
+    decoders = (
+        ("b85", base64.b85decode),
+        ("b64", lambda b: base64.b64decode(b, validate=True)),
+    )
+    for enc_name, decode_fn in decoders:
+        try:
+            decoded = decode_fn(literal)
+        except Exception:  # noqa: BLE001
+            continue
+        if len(decoded) < 16:
+            continue
+        if decoded.startswith(b"\x1f\x8b\x08"):
+            try:
+                decompressed = gzip.decompress(decoded)
+                if decompressed and len(decompressed) <= _MAX_DECOMPRESSED_BYTES:
+                    return decompressed, f"{enc_name}+gzip"
+            except Exception:  # noqa: BLE001
+                pass
+        if decoded[:2] in (b"\x78\x01", b"\x78\x9c", b"\x78\xda"):
+            try:
+                decompressed = zlib.decompress(decoded)
+                if decompressed and len(decompressed) <= _MAX_DECOMPRESSED_BYTES:
+                    return decompressed, f"{enc_name}+zlib"
+            except Exception:  # noqa: BLE001
+                pass
+        if decoded.startswith(b"\xfd7zXZ\x00"):
+            try:
+                decompressed = lzma.decompress(decoded, format=lzma.FORMAT_XZ)
+                if decompressed and len(decompressed) <= _MAX_DECOMPRESSED_BYTES:
+                    return decompressed, f"{enc_name}+xz"
+            except Exception:  # noqa: BLE001
+                pass
+        if decoded.startswith((b"MZ", b"\x7fELF", b"\x00asm", b"PK\x03\x04")):
+            return decoded, enc_name
+    return None
+
+
+def _carve_text_encoded_blobs(
+    data: bytes,
+    *,
+    stem: str,
+    parent_sha: str,
+    workspace: SampleWorkspace | None,
+    derive: bool,
+    limit: int,
+    min_size: int,
+) -> tuple[list[CarvedPayload], int]:
+    """Scan UTF-8/ASCII script text for large base64/base85-encoded compressed or binary stages."""
+    # Only run text literal carving on mostly-printable files (scripts/droppers).
+    sample_head = data[:4096]
+    if not sample_head:
+        return [], 0
+    printable = sum(1 for b in sample_head if 0x20 <= b <= 0x7E or b in (9, 10, 13))
+    if printable / len(sample_head) < 0.85:
+        return [], 0
+
+    payloads: list[CarvedPayload] = []
+    derived_count = 0
+    for m in _TEXT_LITERAL_RE.finditer(data):
+        if len(payloads) >= limit:
+            break
+        lit_group = 1 if m.group(1) is not None else 2
+        decoded_pair = _try_decode_text_encoded_blob(m.group(lit_group))
+        if decoded_pair is None:
+            continue
+        blob, chain = decoded_pair
+        if len(blob) < min_size:
+            continue
+        offset = m.start(lit_group)
+        blob_sha = compute_sha256_bytes(blob)
+        ext = ".py" if (b"def " in blob[:2048] or b"import " in blob[:2048] or b"__name__" in blob[:2048]) else ".bin"
+        fname = f"{stem}.decoded_0x{offset:x}{ext}"
+        derived_sha: str | None = None
+        if derive and workspace is not None:
+            child = workspace.derive_bytes(
+                blob,
+                filename=fname,
+                parent_sha256=parent_sha,
+                derivation_note=f"carved {chain} payload from script literal at offset 0x{offset:x}",
+            )
+            derived_sha = child.sha256
+            derived_count += 1
+        payloads.append(
+            CarvedPayload(
+                kind="encoded_blob",
+                offset=offset,
+                size=len(blob),
+                sha256=blob_sha,
+                confidence="high",
+                derived_sample_sha256=derived_sha,
+                filename=fname,
+            )
+        )
+    return payloads, derived_count
+
+
 def carve_embedded_payloads(
     path: Path,
     *,
@@ -695,6 +796,19 @@ def carve_embedded_payloads(
         skip_until = offset + size
         if len(payloads) >= limit:
             break
+
+    if len(payloads) < limit and (allowed is None or "encoded_blob" in allowed):
+        enc_payloads, enc_derived = _carve_text_encoded_blobs(
+            data,
+            stem=stem,
+            parent_sha=parent_sha,
+            workspace=workspace,
+            derive=derive,
+            limit=limit - len(payloads),
+            min_size=min_size,
+        )
+        payloads.extend(enc_payloads)
+        derived_count += enc_derived
 
     return CarveResult(
         sample_sha256=parent_sha,

@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.0.0a1 — Clean-Slate Rewrite (Verified Reverse-Engineering Core Engine)
+## 2.0.0 — Clean-Slate Rewrite (Verified Reverse-Engineering Core Engine)
 
 Rikune v2 is a ground-up architectural rewrite of the v1 TypeScript/Node monolith (preserved on git tag `v1-legacy`), shrinking the codebase by >97% while adding a verification-first execution loop.
 

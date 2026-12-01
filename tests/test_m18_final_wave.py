@@ -184,3 +184,33 @@ int main(void) { return (int)hash64_api("ExitProcess"); }
     assert matches[0].api_name == "ExitProcess"
     assert matches[0].hash_value == h
     assert matches[0].hash_hex == f"0x{h:016x}"
+
+
+def test_carve_text_b85_gzip_script_payload_and_triage_finding(
+    tmp_path: Path, engine: RikuneEngine
+) -> None:
+    import base64
+    import gzip
+
+    inner = "\n".join(
+        f"def check_stage_{i}(x): return (x ^ 0x{(i * 7919 + 0x1337) & 0xFFFF:04x}) + {i * 31}"
+        for i in range(60)
+    ).encode("utf-8")
+    encoded = base64.b85encode(gzip.compress(inner)).decode("ascii")
+    assert len(encoded) >= 512
+    wrapper = f"import base64, gzip\nexec(gzip.decompress(base64.b85decode(b'{encoded}')))\n"
+    p = tmp_path / "dropper.py"
+    p.write_text(wrapper, encoding="utf-8")
+
+    s = engine.open_sample(p)
+    tr = engine.static_triage(s.sha256)
+    assert any(f.kind == "obfuscated_script_loader" for f in tr.findings)
+
+    carved = engine.carve_payloads(s.sha256, derive=True)
+    assert carved.total_found == 1
+    assert carved.derived_count == 1
+    assert carved.payloads[0].kind == "encoded_blob"
+    assert carved.payloads[0].size == len(inner)
+    assert carved.payloads[0].filename is not None and carved.payloads[0].filename.endswith(".py")
+    lineage = engine.sample_lineage(s.sha256)
+    assert len(lineage.children) == 1

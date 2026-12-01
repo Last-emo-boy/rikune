@@ -359,6 +359,25 @@ def build_static_triage(
                 )
             )
 
+    if metadata.file_format == "raw" and len(raw) >= 512:
+        head = raw[:4096]
+        printable_ratio = sum(1 for b in head if 0x20 <= b <= 0x7E or b in (9, 10, 13)) / len(head)
+        if printable_ratio >= 0.85:
+            lower_head = head.lower()
+            has_loader = any(
+                tok in lower_head
+                for tok in (b"exec", b"eval", b"b85decode", b"b64decode", b"fromcharcode", b"marshal", b"atob")
+            )
+            if has_loader or overall_entropy >= 5.8:
+                findings.append(
+                    HeuristicFinding(
+                        kind="obfuscated_script_loader",
+                        severity="medium",
+                        summary="Printable text/script with elevated entropy or dynamic loader markers; run carve_payloads to extract encoded stages.",
+                        evidence={"entropy": overall_entropy, "size": len(raw)},
+                    )
+                )
+
     hits = extract_strings(
         path,
         metadata=metadata,
