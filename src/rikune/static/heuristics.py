@@ -13,6 +13,7 @@ from rikune.core.models import (
     StaticTriageReport,
 )
 from rikune.static.crypto_scan import CryptoConstantHit, scan_crypto_bytes
+from rikune.static.disasm import _capstone_engine
 from rikune.static.firmware import inspect_firmware_bytes
 from rikune.static.lang_symbols import extract_language_metadata
 from rikune.static.managed import inspect_managed_binary
@@ -143,6 +144,114 @@ def classify_imports(metadata: BinaryMetadata) -> dict[str, list[str]]:
     return grouped
 
 
+_X64_LINUX_SYSCALL_NAMES: dict[int, str] = {
+    0: "read",
+    1: "write",
+    2: "open",
+    9: "mmap",
+    10: "mprotect",
+    41: "socket",
+    42: "connect",
+    56: "clone",
+    57: "fork",
+    58: "vfork",
+    59: "execve",
+    60: "exit",
+    101: "ptrace",
+    257: "openat",
+    319: "memfd_create",
+    322: "execveat",
+}
+
+
+def _scan_inline_syscalls(raw: bytes, metadata: BinaryMetadata, *, max_hits: int = 16) -> list[dict[str, object]]:
+    """Detect genuine inline `syscall` instructions inside dynamically linked x86_64 ELF .text."""
+    if metadata.file_format != "elf" or metadata.arch.lower() not in ("x86_64", "amd64", "x64"):
+        return []
+    # Only flag dynamically linked binaries (static Go/musl/libc naturally contain raw syscalls).
+    if not metadata.libraries and not metadata.imports:
+        return []
+    # Skip binaries that appear to be Go binaries (Go runtime emits direct syscalls).
+    if any(h.lower() == "go" for h in metadata.compiler_hints):
+        return []
+    if any(s.name.lower().endswith("gopclntab") for s in metadata.sections):
+        return []
+
+    try:
+        cs = _capstone_engine("x86_64", bits=64, endianness="little")
+    except Exception:  # noqa: BLE001
+        return []
+
+    hits: list[dict[str, object]] = []
+    for sec in metadata.sections:
+        if sec.raw_size <= 0 or "x" not in sec.permissions.lower():
+            continue
+        sec_start = max(0, sec.raw_offset)
+        sec_end = min(len(raw), sec_start + sec.raw_size)
+        pos = sec_start
+        while len(hits) < max_hits:
+            idx = raw.find(b"\x0f\x05", pos, sec_end)
+            if idx == -1:
+                break
+            pos = idx + 2
+            hit_va = sec.virtual_address + (idx - sec.raw_offset)
+            # Verify `0f 05` aligns as a genuine `syscall` instruction (not inside a displacement/immediate)
+            # by disassembling from several nearby preceding offsets and checking consensus.
+            verified_prev: list[tuple[int, str, str]] | None = None
+            for back in (24, 20, 16, 12, 8, 5, 0):
+                probe_off = idx - back
+                if probe_off < sec_start:
+                    continue
+                probe_va = sec.virtual_address + (probe_off - sec.raw_offset)
+                chunk = raw[probe_off : min(sec_end, idx + 8)]
+                insns = list(cs.disasm(chunk, probe_va))
+                if any(i.address == hit_va and i.mnemonic == "syscall" for i in insns):
+                    prev = [(int(i.address), str(i.mnemonic), str(i.op_str)) for i in insns if i.address < hit_va]
+                    if back > 0:
+                        verified_prev = prev
+                        break
+                    if verified_prev is None:
+                        verified_prev = prev
+            if verified_prev is None:
+                continue
+            # Also confirm preceding instruction isn't a multi-byte insn spanning across hit_va
+            if not verified_prev:
+                # Re-verify with a larger 40-byte backward sync window to reject accidental opcode bytes.
+                probe_off = max(sec_start, idx - 40)
+                probe_va = sec.virtual_address + (probe_off - sec.raw_offset)
+                insns = list(cs.disasm(raw[probe_off : min(sec_end, idx + 8)], probe_va))
+                if not any(i.address == hit_va and i.mnemonic == "syscall" for i in insns):
+                    continue
+                verified_prev = [(int(i.address), str(i.mnemonic), str(i.op_str)) for i in insns if i.address < hit_va]
+
+            # Infer syscall number from recent `mov eax/rax, imm` or `xor eax, eax`
+            sc_nr: int | None = None
+            for _, mnem, op_str in reversed(verified_prev[-6:]):
+                if mnem in ("mov", "movabs"):
+                    parts = [p.strip().lower() for p in op_str.split(",")]
+                    if len(parts) == 2 and parts[0] in ("eax", "rax", "al"):
+                        try:
+                            sc_nr = int(parts[1], 0)
+                            break
+                        except ValueError:
+                            pass
+                elif mnem == "xor" and op_str.lower().replace(" ", "") in ("eax,eax", "rax,rax"):
+                    sc_nr = 0
+                    break
+
+            sc_name = _X64_LINUX_SYSCALL_NAMES.get(sc_nr) if sc_nr is not None else None
+            hits.append(
+                {
+                    "address": hit_va,
+                    "address_hex": hex(hit_va),
+                    "section": sec.name,
+                    "syscall_nr": sc_nr,
+                    "syscall_name": sc_name,
+                }
+            )
+    return hits
+
+
 def build_static_triage(
     sample: SampleRecord,
     path: Path,
@@ -234,6 +343,27 @@ def build_static_triage(
                 kind="stripped_symbols",
                 severity="info",
                 summary="Debug/symbol table appears stripped; rely on decompilation and call-graph slicing.",
+            )
+        )
+
+    inline_syscalls = _scan_inline_syscalls(raw, metadata)
+    if inline_syscalls:
+        metadata.extra["inline_syscalls"] = inline_syscalls
+        named = [
+            f"{h['address_hex']} ({h['syscall_name'] or h['syscall_nr']})"
+            if h.get("syscall_nr") is not None
+            else str(h["address_hex"])
+            for h in inline_syscalls[:6]
+        ]
+        findings.append(
+            HeuristicFinding(
+                kind="inline_raw_syscall",
+                severity="high",
+                summary=(
+                    f"Detected {len(inline_syscalls)} raw inline `syscall` instruction(s) in a dynamically linked ELF "
+                    f"({', '.join(named)}) — strong indicator of import-less backdoor or evasion."
+                ),
+                evidence={"syscalls": inline_syscalls[:8]},
             )
         )
 

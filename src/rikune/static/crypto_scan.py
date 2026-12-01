@@ -91,6 +91,26 @@ SM4_SBOX: bytes = bytes.fromhex(
     "18f07dec3adc4d2079ee5f3ed7cb3948"
 )
 
+# GOST R 34.12-2015 / RFC 7801 Kuznyechik Pi S-Box (256 bytes)
+KUZNYECHIK_SBOX: bytes = bytes.fromhex(
+    "fceedd11cf6e3116fbc4fada23c5044d"
+    "e977f0db932e99ba1736f1bb14cd5fc1"
+    "f918655ae25cef21811c3c428b018e4f"
+    "058402aee36a8fa0060bed987fd4d31f"
+    "eb342c51eac848abf22a68a2fd3acecc"
+    "b5700e56080c7612bf7213479cb75d87"
+    "15a19629107b9ac7f391786f9d9eb2b1"
+    "3275193dff358a7e6d54c680c3bd0d57"
+    "dff524a93ea843c9d779d6f67c22b903"
+    "e00fecde7a94b0bcdce828504e330a4a"
+    "a79760731e0062441ab83882649f2641"
+    "ad454692275e552f8ca3a57d69d5953b"
+    "0758b34086ac1df730376be488d9e789"
+    "e11b83494c3ff8fe8d53aa90cad88561"
+    "207167a42d2b095bcb9b25d0bee56c52"
+    "59a674d2e6f4b4c0d166afc2394b63b6"
+)
+
 CAMELLIA_SBOX1: bytes = bytes.fromhex(
     "70822cecb327c0e5e4855735ea0cae41"
     "23ef6b934519a521ed0e4f4e1d6592bd"
@@ -278,6 +298,15 @@ def _build_pattern_specs() -> tuple[_PatternSpec, ...]:
             category="symmetric_cipher",
             prefix=SM4_SBOX[:16],
             full_pattern=SM4_SBOX,
+            require_full=True,
+        ),
+        # Kuznyechik (GOST R 34.12-2015) Pi S-Box
+        _PatternSpec(
+            algorithm="kuznyechik",
+            signature="kuznyechik_sbox",
+            category="symmetric_cipher",
+            prefix=KUZNYECHIK_SBOX[:16],
+            full_pattern=KUZNYECHIK_SBOX,
             require_full=True,
         ),
         # Base64 alphabets
@@ -750,6 +779,7 @@ _MASKED_TABLE_TARGETS: tuple[tuple[str, str, CryptoCategory, bytes], ...] = (
     ("aes", "aes_sbox_xor_masked", "symmetric_cipher", AES_SBOX),
     ("aes", "aes_inv_sbox_xor_masked", "symmetric_cipher", AES_INV_SBOX),
     ("sm4", "sm4_sbox_xor_masked", "symmetric_cipher", SM4_SBOX),
+    ("kuznyechik", "kuznyechik_sbox_xor_masked", "symmetric_cipher", KUZNYECHIK_SBOX),
     ("sm4", "sm4_fk_xor_masked", "symmetric_cipher", _pack_u32(_SM4_FK_WORDS, "<")),
     ("sm4", "sm4_fk_xor_masked", "symmetric_cipher", _pack_u32(_SM4_FK_WORDS, ">")),
     ("sm4", "sm4_ck_xor_masked", "symmetric_cipher", _pack_u32(_SM4_CK_WORDS, "<")),
@@ -795,10 +825,11 @@ def _scan_masked_crypto_tables(
         rng_end = min(rng_end, rng_start + budget)
         budget -= rng_end - rng_start
 
-        # 1. Single-byte XOR-masked 256-byte AES/SM4 S-boxes (check 16-byte aligned + 1-byte stride on first 16B).
+        # 1. Single-byte XOR-masked 256-byte AES/SM4/Kuznyechik S-boxes.
         for algo, sig, target_sbox in (
             ("aes", "aes_sbox_single_xor", AES_SBOX),
             ("sm4", "sm4_sbox_single_xor", SM4_SBOX),
+            ("kuznyechik", "kuznyechik_sbox_single_xor", KUZNYECHIK_SBOX),
         ):
             d1 = target_sbox[0] ^ target_sbox[1]
             d2 = target_sbox[0] ^ target_sbox[2]

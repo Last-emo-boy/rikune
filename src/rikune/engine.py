@@ -686,18 +686,24 @@ class RikuneEngine:
         overlaid = apply_overlay_to_decompile(res, anns, known_functions=known)
         if lift and overlaid.output_kind == "disassembly_fallback":
             cfg_res = be.cfg(path, sample.sha256, hex(overlaid.address))
-            lifted = lift_cfg_to_pseudocode(
-                cfg_res,
-                annotations=anns,
-                known_functions=known,
-                raw_disasm=overlaid.pseudocode,
-            )
-            overlaid = overlaid.model_copy(
-                update={
-                    "pseudocode": lifted,
-                    "disassembly": overlaid.disassembly or (overlaid.pseudocode if include_disasm else None),
-                }
-            )
+            if not cfg_res.blocks and be.name != "fast":
+                fast_be = self.backends.get("fast")
+                cfg_res = fast_be.cfg(path, sample.sha256, hex(overlaid.address))
+            if cfg_res.blocks:
+                lifted = lift_cfg_to_pseudocode(
+                    cfg_res,
+                    annotations=anns,
+                    known_functions=known,
+                    raw_disasm=overlaid.pseudocode,
+                )
+                overlaid = overlaid.model_copy(
+                    update={
+                        "pseudocode": lifted,
+                        "disassembly": overlaid.disassembly or (overlaid.pseudocode if include_disasm else None),
+                    }
+                )
+            else:
+                overlaid = _prepend_disasm_digest(overlaid)
         else:
             overlaid = _prepend_disasm_digest(overlaid)
         if max_chars is not None and max_chars > 0 and len(overlaid.pseudocode) > max_chars:

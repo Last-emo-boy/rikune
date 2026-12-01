@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.4.1 — Professional-Grade Stress Hardening
+
+Hardened static triage, crypto recognition, CFG lifting, and commercial JS protector handling based on professional-grade reverse-engineering samples:
+
+- **Inline Raw `syscall` Backdoor Detector (`static/heuristics.py`)**: Detects genuine x86_64 inline `syscall` (`0f 05`) instructions in dynamically linked non-Go ELF executables using Capstone backward-alignment verification (eliminating false positives from displacement bytes inside `lea`/`je`) and infers Linux syscall numbers/names (`SYS_execve`, etc.), emitting a `HIGH` `inline_raw_syscall` triage finding.
+- **Lifter Empty-CFG Fallback (`engine.py`)**: When `decompile --lift` hits a huge unrolled function where the primary backend's CFG (`agfj`) returns 0 blocks, automatically falls back to `FastNativeBackend.cfg()` before lifting so callers still receive structured pseudocode instead of raw multi-thousand-line disassembly.
+- **GOST Kuznyechik S-Box Detection (`static/crypto_scan.py`)**: Added RFC 7801 / GOST R 34.12-2015 `KUZNYECHIK_SBOX` recognition across plaintext, single-byte XOR (`kuznyechik_sbox_single_xor_*`), and adjacent two-share `constxor` (`kuznyechik_sbox_xor_masked`) tables.
+- **Commercial JS Protector Signal Extraction & `String.fromCharCode` Folding (`static/js_deobf.py`)**: Added static `String.fromCharCode(...)` folding pass plus `exported_symbols` (`module.exports` / `exports.*` / ESM `export`) and `function_outline` extraction to locate real entrypoints past decoy functions.
+
 ## 2.4.0 — Lifter v2, Semantic CFG Patch Diff, Offline Android JNI, JS Unflattening, WASM Interpreter & Unicorn Micro-Fuzzer
 
 Zero new external dependencies — pure Python + existing cross-platform wheels:

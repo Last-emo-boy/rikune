@@ -265,6 +265,8 @@ class JsBusinessSignals(BaseModel):
     key_iv_candidates: list[str] = Field(default_factory=list)
     wasm_references: list[str] = Field(default_factory=list)
     suspicious_calls: list[str] = Field(default_factory=list)
+    exported_symbols: list[str] = Field(default_factory=list)
+    function_outline: list[str] = Field(default_factory=list)
 
 
 class JsDeobfResult(BaseModel):
@@ -3401,6 +3403,28 @@ def _extract_business_signals(code: str) -> JsBusinessSignals:
         if pat.search(masked_code):
             suspicious_calls.append(label)
 
+    # 6. Exported symbols & function outline (cuts through decoy functions in commercial JS protectors)
+    exported_symbols: list[str] = []
+    for em in re.finditer(
+        r"\b(?:module\.exports\s*=\s*([A-Za-z_$][\w$]*|\{[^}]{1,200}\})|exports\.([A-Za-z_$][\w$]*)\s*=|export\s+(?:default\s+)?(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z_$][\w$]*))",
+        code,
+    ):
+        sym = (em.group(1) or em.group(2) or em.group(3) or "").strip()
+        if sym.startswith("{") and sym.endswith("}"):
+            for member in re.findall(r"\b([A-Za-z_$][\w$]*)\b(?=\s*(?:[:,}]|$))", sym[1:-1]):
+                exported_symbols.append(member[:80])
+        elif sym:
+            exported_symbols.append(sym[:80])
+
+    function_outline: list[str] = []
+    for fm in re.finditer(
+        r"(?:\bfunction\s+([A-Za-z_$][\w$]*)\s*\(|\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>)",
+        masked_code,
+    ):
+        fname = fm.group(1) or fm.group(2)
+        if fname and len(function_outline) < 64:
+            function_outline.append(fname)
+
     return JsBusinessSignals(
         endpoints=_dedup_preserve(endpoints),
         headers=_dedup_preserve(headers),
@@ -3408,7 +3432,40 @@ def _extract_business_signals(code: str) -> JsBusinessSignals:
         key_iv_candidates=_dedup_preserve(key_iv_candidates),
         wasm_references=_dedup_preserve(wasm_references),
         suspicious_calls=_dedup_preserve(suspicious_calls),
+        exported_symbols=_dedup_preserve(exported_symbols)[:32],
+        function_outline=_dedup_preserve(function_outline)[:48],
     )
+
+
+_FROM_CHAR_CODE_RE = re.compile(
+    r"\bString\.fromCharCode\(\s*((?:0x[0-9a-fA-F]+|\d+)(?:\s*,\s*(?:0x[0-9a-fA-F]+|\d+))*)\s*\)"
+)
+
+
+def _pass_fold_from_char_code(code: str) -> tuple[str, bool]:
+    """Fold static integer-argument String.fromCharCode(65, 66, ...) calls into JS string literals."""
+    changed = False
+
+    def _repl(match: re.Match[str]) -> str:
+        nonlocal changed
+        raw_nums = [tok.strip() for tok in match.group(1).split(",") if tok.strip()]
+        if not raw_nums or len(raw_nums) > 512:
+            return match.group(0)
+        chars: list[str] = []
+        for tok in raw_nums:
+            try:
+                val = int(tok, 0)
+            except ValueError:
+                return match.group(0)
+            if not (0 <= val <= 0x10FFFF):
+                return match.group(0)
+            chars.append(chr(val))
+        changed = True
+        escaped = "".join(chars).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
+        return f'"{escaped}"'
+
+    out = _FROM_CHAR_CODE_RE.sub(_repl, code)
+    return out, changed
 
 
 def _is_plausible_key_iv(val: str, code: str, start: int, end: int) -> bool:
@@ -3484,6 +3541,10 @@ def deobfuscate_js_text(
     text, changed = _pass_normalize_numbers(text)
     if changed:
         transforms.append("numeric_normalization")
+
+    text, fcc_changed = _pass_fold_from_char_code(text)
+    if fcc_changed:
+        transforms.append("from_char_code_folding")
 
     # Pass 3: String array & lookup table resolution
     text, arrays_resolved, strings_inlined, arr_transforms = _pass_resolve_string_arrays(text)
