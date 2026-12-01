@@ -32,12 +32,34 @@ def test_crypto_scan_detects_single_xor_and_two_share_constxor_tables() -> None:
         + b"\xb9" + struct.pack("<I", 0x79622D32)
         + b"\xba" + struct.pack("<I", 0x6B206574)
     )
-    blob = (b"\x00" * 16) + single_masked + (b"\x00" * 16) + share_a + share_b + (b"\x00" * 16) + inline_chacha
+    # 4. Inline ARIA-128 C1 round constants + Camellia Sigma1 constant
+    inline_aria = (
+        b"\xb8" + struct.pack("<I", 0x517CC1B7)
+        + b"\xbb" + struct.pack("<I", 0x27220A94)
+        + b"\xb9" + struct.pack("<I", 0xFE13ABE8)
+        + b"\xba" + struct.pack("<I", 0xFA9A6EE0)
+    )
+    camellia_sigma = struct.pack("<Q", 0xA09E667F3BCC908B)
+    blob = (
+        (b"\x00" * 16)
+        + single_masked
+        + (b"\x00" * 16)
+        + share_a
+        + share_b
+        + (b"\x00" * 16)
+        + inline_chacha
+        + (b"\x00" * 16)
+        + inline_aria
+        + (b"\x00" * 16)
+        + camellia_sigma
+    )
     hits = scan_crypto_bytes(blob)
     sigs = {h.signature for h in hits}
     assert "aes_sbox_single_xor_0xa5" in sigs
     assert "sm4_sbox_xor_masked" in sigs
     assert "chacha20_sigma_inline_imm" in sigs
+    assert "aria_ck1_inline_imm" in sigs
+    assert "camellia_sigma1_le" in sigs
 
 
 def test_carve_firmware_uimage_squashfs_and_fdt(tmp_path: Path) -> None:

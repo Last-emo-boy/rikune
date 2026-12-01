@@ -26,6 +26,10 @@ SERVER_INSTRUCTIONS = (
     "call_graph_slice (seed, string, API, or crypto anchors) -> function_decompile / function_cfg -> "
     "emulate_function / emulate_batch_decrypt / resolve_api_hashes / solve_z3 / solve_symbolic -> "
     "annotate_symbol -> export_annotations. "
+    "VERIFICATION RULE: Never trust a hand-written Python reimplementation alone — always run "
+    "emulate_function on the binary's real validator/oracle with your candidate input to confirm "
+    "return_value == 1 or exact ciphertext match before reporting a solution. "
+    "Use backend='fast' for >5MB Go/PE binaries. "
     "If any tool output is truncated, call artifact_read with the returned artifact_id."
 )
 

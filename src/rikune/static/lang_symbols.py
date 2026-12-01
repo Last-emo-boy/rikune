@@ -400,7 +400,7 @@ def parse_go_pclntab(
     data: bytes,
     *,
     text_start: int = 0,
-    max_functions: int = 2000,
+    max_functions: int = 100_000,
 ) -> list[RecoveredSymbol]:
     """Safely parse Go 1.2 / 1.16 / 1.18 / 1.20+ pclntab buffers into RecoveredSymbol entries."""
     if len(data) < 16 or max_functions <= 0:
@@ -654,6 +654,8 @@ def extract_language_metadata(
         if pkg and pkg not in seen_pkgs:
             seen_pkgs.add(pkg)
             packages.append(pkg)
+    # Surface main / third-party module packages ahead of Go stdlib packages.
+    packages.sort(key=lambda p: (0 if (p == "main" or "." in p.split("/", 1)[0]) else 1))
 
     is_go = bool(
         pclntab_syms

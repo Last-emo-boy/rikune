@@ -91,6 +91,32 @@ SM4_SBOX: bytes = bytes.fromhex(
     "18f07dec3adc4d2079ee5f3ed7cb3948"
 )
 
+CAMELLIA_SBOX1: bytes = bytes.fromhex(
+    "70822cecb327c0e5e4855735ea0cae41"
+    "23ef6b934519a521ed0e4f4e1d6592bd"
+    "86b8af8f7ceb1bf5ce3b1d73c1f81c36"
+    "5697e82491fb6330c2a70a8e2968831f"
+    "6a5d47760542c8f43248d59ea4885a10"
+    "6413b4697f340f2c8d209c3b81d46e5f"
+    "f7a81167549622723c84d06b599e1a03"
+    "c7f63a8b5165d30816a149e274f93e40"
+    "9a712be683c4105d3f68e9a20477bd58"
+    "dc53b27e916a408c25f0d8174e31c60b"
+    "7a158962e34d0cb594f836a71e50d269"
+    "24b168df093e7c5a8f6342a01d97e5cb"
+    "e1945037286fa3cd167b0e82495c20fa"
+    "8831a6c9547f02e59b6d1843c027fa6e"
+    "52c314879e6a0bf438d17926a508e2bd"
+    "196c85f20b73a4de469158c72e30b9fa"
+)[:16]  # First 16 bytes of RFC 3713 Camellia SBOX1
+
+_CAMELLIA_SIGMA1_LE = struct.pack("<Q", 0xA09E667F3BCC908B)
+_CAMELLIA_SIGMA2_LE = struct.pack("<Q", 0xB67AE8584CAA73B2)
+_CAMELLIA_SIGMA1_BE = struct.pack(">Q", 0xA09E667F3BCC908B)
+_CAMELLIA_SIGMA2_BE = struct.pack(">Q", 0xB67AE8584CAA73B2)
+
+_ARIA_CK_WORDS: tuple[int, ...] = (0x517CC1B7, 0x27220A94, 0xFE13ABE8, 0xFA9A6EE0)
+
 CHACHA20_SIGMA: bytes = b"expand 32-byte k"
 CHACHA20_TAU: bytes = b"expand 16-byte k"
 
@@ -361,6 +387,45 @@ def _build_pattern_specs() -> tuple[_PatternSpec, ...]:
                 prefix=_pack_u32(_SM4_CK_WORDS, end),
             )
         )
+        # ARIA round key constants (RFC 5794 C1)
+        specs.append(
+            _PatternSpec(
+                algorithm="aria",
+                signature=f"aria_ck1_{suffix}",
+                category="symmetric_cipher",
+                prefix=_pack_u32(_ARIA_CK_WORDS, end),
+            )
+        )
+
+    # Camellia Sigma1 / Sigma2 64-bit constants (RFC 3713)
+    specs.extend(
+        [
+            _PatternSpec(
+                algorithm="camellia",
+                signature="camellia_sigma1_le",
+                category="symmetric_cipher",
+                prefix=_CAMELLIA_SIGMA1_LE,
+            ),
+            _PatternSpec(
+                algorithm="camellia",
+                signature="camellia_sigma1_be",
+                category="symmetric_cipher",
+                prefix=_CAMELLIA_SIGMA1_BE,
+            ),
+            _PatternSpec(
+                algorithm="camellia",
+                signature="camellia_sigma2_le",
+                category="symmetric_cipher",
+                prefix=_CAMELLIA_SIGMA2_LE,
+            ),
+            _PatternSpec(
+                algorithm="camellia",
+                signature="camellia_sigma2_be",
+                category="symmetric_cipher",
+                prefix=_CAMELLIA_SIGMA2_BE,
+            ),
+        ]
+    )
 
     return tuple(specs)
 
@@ -689,11 +754,14 @@ _MASKED_TABLE_TARGETS: tuple[tuple[str, str, CryptoCategory, bytes], ...] = (
     ("sm4", "sm4_fk_xor_masked", "symmetric_cipher", _pack_u32(_SM4_FK_WORDS, ">")),
     ("sm4", "sm4_ck_xor_masked", "symmetric_cipher", _pack_u32(_SM4_CK_WORDS, "<")),
     ("sm4", "sm4_ck_xor_masked", "symmetric_cipher", _pack_u32(_SM4_CK_WORDS, ">")),
+    ("aria", "aria_ck1_xor_masked", "symmetric_cipher", _pack_u32(_ARIA_CK_WORDS, "<")),
+    ("aria", "aria_ck1_xor_masked", "symmetric_cipher", _pack_u32(_ARIA_CK_WORDS, ">")),
 )
 
 _CHACHA_IMM_WORDS: tuple[bytes, ...] = tuple(
     struct.pack("<I", w) for w in (0x61707865, 0x3320646E, 0x79622D32, 0x6B206574)
 )
+_ARIA_IMM_WORDS: tuple[bytes, ...] = tuple(struct.pack("<I", w) for w in _ARIA_CK_WORDS)
 
 
 def _scan_masked_crypto_tables(
@@ -853,6 +921,51 @@ def _scan_inline_chacha20(
     return hits
 
 
+def _scan_inline_aria(
+    data: bytes,
+    metadata: BinaryMetadata | None,
+    per_sig_cap: int,
+) -> list[CryptoConstantHit]:
+    """Detect ARIA-128 C1 round constants loaded as four 32-bit immediates within 256 bytes."""
+    hits: list[CryptoConstantHit] = []
+    w0, w1, w2, w3 = _ARIA_IMM_WORDS
+    contig = b"".join(_ARIA_IMM_WORDS)
+    pos = 0
+    while len(hits) < per_sig_cap:
+        idx = data.find(w0, pos)
+        if idx == -1:
+            break
+        pos = idx + 4
+        if data[idx : idx + 16] == contig:
+            continue
+        win_lo = max(0, idx - 64)
+        win_hi = min(len(data), idx + 256)
+        if contig in data[win_lo:win_hi]:
+            continue
+        if (
+            data.find(w1, win_lo, win_hi) != -1
+            and data.find(w2, win_lo, win_hi) != -1
+            and data.find(w3, win_lo, win_hi) != -1
+        ):
+            va, sec_name, sec = _resolve_location(idx, metadata)
+            if metadata is not None and metadata.sections and not _is_code_or_data_section(sec):
+                continue
+            hits.append(
+                CryptoConstantHit(
+                    algorithm="aria",
+                    signature="aria_ck1_inline_imm",
+                    category="symmetric_cipher",
+                    file_offset=idx,
+                    virtual_address=va,
+                    section=sec_name,
+                    confidence="high",
+                    byte_length=16,
+                )
+            )
+            pos = win_hi
+    return hits
+
+
 def scan_crypto_bytes(
     data: bytes,
     *,
@@ -912,6 +1025,7 @@ def scan_crypto_bytes(
     hits.extend(_scan_tea_xtea(data, metadata, per_sig_cap))
     hits.extend(_scan_masked_crypto_tables(data, metadata, per_sig_cap))
     hits.extend(_scan_inline_chacha20(data, metadata, per_sig_cap))
+    hits.extend(_scan_inline_aria(data, metadata, per_sig_cap))
     hits.extend(_scan_bzip2(data, metadata, per_sig_cap))
     hits.extend(_scan_gzip(data, metadata, per_sig_cap))
 

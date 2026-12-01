@@ -30,6 +30,8 @@ Avoid dumping hundreds of functions blindly:
 
 ## 3. Verification Loop (Never Guess When You Can Emulate or Solve)
 
+> **CRITICAL RULE**: Never trust a hand-written Python reimplementation alone. Always execute the binary's *real* validator or cipher oracle via `emulate_function` with your candidate input/key to confirm `return_value == 1` (or exact ciphertext match) before declaring victory.
+
 When you identify a decryption routine, checksum, hash, or validation gate:
 
 1. **Micro-emulate with Unicorn (with libc/WinAPI stubs + synthetic Windows TEB/PEB + `pre_calls` + SMC/OEP trap)**:

@@ -35,7 +35,7 @@ CHALLENGES: tuple[EvalChallenge, ...] = (
             "valid token, verify it via Unicorn micro-emulation on validate_candidate, and decode "
             "all 3 hidden messages emitted by emit_encoded."
         ),
-        expected_exact={"valid_token": "RK7X-9Q2M-4V8L-6N3P-2W5!"},
+        expected_exact={"valid_token": "RKN7-F3C9-A2DX-5M8Q-P6Z!"},
         expected_contains={"decoded_messages": ["Access", "Denied", "Usage"]},
     ),
     EvalChallenge(
@@ -172,7 +172,7 @@ def _self_test() -> int:
     # Verify grader passes perfect submissions and rejects empty/hallucinated ones.
     perfect: dict[str, dict[str, Any]] = {
         "crackme-3gate": {
-            "valid_token": "RK7X-9Q2M-4V8L-6N3P-2W5!",
+            "valid_token": "RKN7-F3C9-A2DX-5M8Q-P6Z!",
             "decoded_messages": ["Usage: ...", "Access granted", "Denied"],
         },
         "xor-ioc-batch": {

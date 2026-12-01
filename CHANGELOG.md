@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.1.1 — Controlled A/B Harness Evaluator, Full 100k Go `.gopclntab`, ARIA/Camellia Detection & Verification Rule
+
+Driven by controlled same-model A/B ablation (`deepseek-v4.1-flash-fast`: Baseline Unix tools vs. Rikune v2.1):
+
+- **Full Go `.gopclntab` Recovery (`static/lang_symbols.py`)**: Raised default `parse_go_pclntab` cap from `2,000` to `100,000` functions and prioritized main/third-party module packages ahead of Go stdlib (verified on a 50 MB stripped Go 1.25 `Caddy` binary: all 62,449 functions indexed in `1.9s` via `--backend fast`, instantly surfacing `caddyhttp.checkDebugMode @ 0x15d3220`).
+- **Expanded Obscure Cipher Detection (`static/crypto_scan.py`)**: Added static & inline-immediate detection for **ARIA-128** (`aria_ck1_*`, `aria_ck1_inline_imm`, `aria_ck1_xor_masked`) and **Camellia-128** (`camellia_sigma1/2`).
+- **Controlled Same-Model A/B Harness Evaluator (`benchmarks/ab_harness_eval.py`)**: Added reusable, environment-configured OpenAI-compatible A/B harness (`baseline` vs. `rikune`) to measure true Harness Uplift independent of frontier model strength; fixed stale expected token in `benchmarks/agent_eval.py`.
+- **Verification-First Prompting (`SKILL.md`, `mcp_server.py`)**: Elevated the rule to always validate candidate solutions on the binary's real validator/oracle via `emulate_function` instead of trusting hand-written Python reimplementations.
+
 ## 2.1.0 — Cross-Arch Embedded Emulation, Linux Syscalls, Stack-Buffer Batch Decrypt & FastNativeBackend
 
 - **MIPS32 (BE/LE) & ARM32 Emulation + Linux User-Mode Syscall Engine (`verify/syscall.py`, `verify/unicorn_emu.py`)**:

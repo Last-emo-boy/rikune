@@ -88,11 +88,11 @@ flowchart LR
 ```bash
 # Option A: Install globally from GitHub Releases (recommended, Python 3.11–3.13)
 uv tool install --python 3.12 \
-  https://github.com/Last-emo-boy/rikune/releases/download/v2.1.0/rikune-2.1.0-py3-none-any.whl
+  https://github.com/Last-emo-boy/rikune/releases/download/v2.1.1/rikune-2.1.1-py3-none-any.whl
 
 # Optional: include Z3 symbolic constraint solving
 uv tool install --python 3.12 --with z3-solver \
-  https://github.com/Last-emo-boy/rikune/releases/download/v2.1.0/rikune-2.1.0-py3-none-any.whl
+  https://github.com/Last-emo-boy/rikune/releases/download/v2.1.1/rikune-2.1.1-py3-none-any.whl
 
 # Verify detected backends (rizin, ghidra, bridge), unpackers (upx), and verification engines
 rikune status
@@ -102,8 +102,8 @@ rikune status
 <summary><strong>Option B: Docker (isolated analysis with Rizin 0.9.1 + UPX 5.3.1 pre-installed)</strong></summary>
 
 ```bash
-docker pull ghcr.io/last-emo-boy/rikune:2.1.0
-docker run --rm ghcr.io/last-emo-boy/rikune:2.1.0 status
+docker pull ghcr.io/last-emo-boy/rikune:2.1.1
+docker run --rm ghcr.io/last-emo-boy/rikune:2.1.1 status
 ```
 
 </details>
