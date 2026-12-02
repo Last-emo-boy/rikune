@@ -2,9 +2,9 @@
 
 # ⚡ Rikune
 
-### 跨平台、可验证的逆向工程引擎（CLI · MCP Server · 桥接生态）
+### 通用跨平台逆向工程与二进制分析引擎（CLI · MCP Server · 桥接生态）
 
-*一套开箱即用的工具，覆盖二进制、移动 App、网络协议与前端混淆逆向——所有结论皆可实证。*
+*软件业务逻辑 · 移动与苹果生态（Android / iOS / macOS）· WebAssembly 与前端 JS · 桌面应用打包体 · 网络协议与固件 · 安全补丁审计 · 恶意样本取证——全流程可实证、零外部运行时开箱即用。*
 
 <p>
   <a href="https://pypi.org/project/rikune/">
@@ -40,15 +40,24 @@
 
 ## Rikune 到底是什么？
 
-**Rikune 不只是一个 MCP 壳子**，而是一个**独立的跨平台逆向工程核心引擎**，同时以 3 种形态开箱即用：
+**Rikune 不只是恶意样本分析工具，也不只是一个 MCP 壳子**——它是一个**面向 Windows / Linux / macOS 的通用逆向工程与二进制分析引擎**，同时以 3 种形态开箱即用：
 
 | 使用方式 | 适用场景 | 怎么用 |
 | :--- | :--- | :--- |
-| **🖥️ 独立 CLI 工具** | 逆向工程师日常分析、脚本自动化 | 直接敲 `rikune triage`、`rikune decompile --lift`、`rikune emulate`、`rikune managed`、`rikune js-deobf`、`rikune protocol`（全部支持 `--json`） |
-| **🤖 MCP Server** | 接入 Claude Code / VS Code Copilot / Cursor | 运行 `rikune mcp --transport stdio`，给 AI Agent 暴露 **48 个真实可执行逆向原语** + `tool_search` + Prompts + Resources |
-| **🔌 IDE & 运行时桥接** | 与活着的 IDA Pro / Ghidra / Frida 配合 | 从 IDA/Ghidra 读取实时反编译，在 Rikune 中完成仿真/求解实证后把 `[VERIFIED]` 符号、类型与动态捕获值一键写回 |
+| **🖥️ 独立 CLI 工具** | 逆向工程师、安全审计、自动化流水线 | 直接敲 `rikune triage`、`rikune decompile --lift --deobf`、`rikune types`、`rikune macho-meta`、`rikune bundle`、`rikune wasm`、`rikune diff --audit`（全部支持 `--json`） |
+| **🤖 MCP Server** | 接入 Claude Code / VS Code Copilot / Cursor | 运行 `rikune mcp --transport stdio`，给 AI Agent 暴露 **48 个真实可执行逆向原语** + `static_triage` 动态 `recommended_next_steps` + `tool_search` + Prompts + Resources |
+| **🔌 IDE & 运行时桥接** | 与活着的 IDA Pro / Ghidra / Frida 配合 | 从 IDA/Ghidra 读取实时反编译，在 Rikune 中完成仿真/求解实证后把 `[VERIFIED]` 符号、C 结构体与运行时捕获值一键写回 |
 
-核心功能全部纯 Python 原生实现——**无需手动配虚拟环境、无需强绑 Docker、无需安装 JDK / Node.js**，既可 `uvx` / `pip` 一键运行，也能直接下载单文件可执行程序双击即用。
+### 覆盖 6 大真实逆向与安全工程场景（零虚拟环境 · 零强制 Node/JDK/Docker）
+
+| 场景 | Rikune 开箱即用解决什么问题 |
+| :--- | :--- |
+| **⚙️ 软件与业务逻辑逆向** | 原生 PE/ELF/Mach-O、50 MB+ Go/Rust/C++ RTTI 秒级索引（`--backend fast`）、**跨函数 C `struct` 自动恢复**（`rikune types`）、CFG 伪代码提升（`--lift`）与 **OLLVM CFF/MBA 去混淆**（`--deobf`） |
+| **📱 移动 App 与苹果生态** | **Android** APK/AXML/DEX 反汇编 + 离线 **`JNIEnv*`/`JavaVM*` ARM64/x64 仿真**（`rikune jni`）；**macOS/iOS** 纯 Python 64-bit Mach-O/Fat **Objective-C 2.0、Swift 5+ 与 Entitlements 签名解析**（`rikune macho-meta`）；**.NET CIL**、**Flutter Dart AOT**、**React Native Hermes** |
+| **🌐 Web、前端与桌面应用打包体** | 纯 Python **WebAssembly 1.0** 反汇编 + 离线栈机解释器（`rikune wasm`）；零 Node 安全 **JS 反混淆**（代理折叠、switch-while 去平坦化、业务 API 提取）；**Electron ASAR** 与 **PyInstaller** 拆包（`rikune bundle`） |
+| **📡 网络协议与嵌入式固件** | 无 Schema **Protobuf**、TLV 帧与 **PCAP/PCAPNG** 抓包解析（`rikune protocol`）；**SquashFS / U-Boot uImage / FDT / CPIO** 固件透视与雕刻；**ARM32 / MIPS32 / RISC-V** 反汇编与仿真 |
+| **🛡️ 安全审计与补丁审查** | **整包语义补丁风险排序**（`rikune diff --audit`）、**多组件跨文件联动**（`rikune link-project`）、静态 Source-to-Sink **数据流与修复建议审计**（`rikune taint-audit`）、覆盖率引导 **Unicorn 微模糊**、单文件 **HTML/Markdown 证据链报告**（`rikune report`） |
+| **🔍 威胁分析与恶意代码取证** | Win32/Win64 PEB/TEB、**API Hash 聚类反查**（ROR13/DJB2/CRC32/FNV-1a/SDBM）、Heaven's Gate / 直接与间接 NT Syscall、Linux 内联 `syscall` 检测、**SMC/OEP 脱壳**、**VM 轨迹切片归约**（`rikune trace-slice`）与 **`yara-x` 自检 YARA 规则生成** |
 
 ---
 
@@ -56,22 +65,22 @@
 
 ```mermaid
 flowchart LR
-    A[只读样本仓库<br/>SHA-256 与派生血缘] --> B[静态与业务域解析<br/>PE/ELF/Mach-O/WASM · C++ RTTI<br/>APK/DEX/.NET · JS · Protobuf/PCAP · 固件]
-    B --> C[图导航与伪代码提升<br/>内置 Fast 引擎 · Rizin · Ghidra · IDE 桥<br/>锚点切片 · CFG 伪 C 提升器]
-    C --> D[确定性实证闭环<br/>Unicorn x86/x64/ARM64/ARM32/MIPS32<br/>Win64 PEB · Linux Syscall · SMC/OEP · Crypto · Z3]
-    D --> E[活注解回注与导出<br/>已验证改名 · 类型 · 解码值<br/>IDA · Ghidra · Rizin · Markdown · JSON]
+    A[只读样本仓库<br/>SHA-256 与派生血缘] --> B[跨平台静态与打包体解析<br/>PE/ELF/Mach-O ObjC+Swift · C++ RTTI<br/>APK/DEX/.NET · WASM · JS · ASAR/PyInstaller/Hermes/Flutter<br/>Protobuf/PCAP · 固件 · 智能下一步路由]
+    B --> C[导航、提升、类型与审计<br/>内置 Fast 引擎 · Rizin · Ghidra · IDE 桥<br/>CFG Lifter v2 · OLLVM 去混淆 · C 结构体恢复<br/>整包补丁审计 · 多组件联动 · 静态污点审计]
+    C --> D[确定性实证闭环<br/>Unicorn x86/x64/ARM64/ARM32/MIPS32/RISC-V<br/>Win32/64 PEB · Android JNI · macOS ObjC · VM 轨迹切片<br/>覆盖率微模糊 · WASM 栈机 · 标准密码 · Z3]
+    D --> E[活注解回注与证据交付<br/>已验证改名 · C 结构体 · 解码值<br/>IDA · Ghidra · Rizin · HTML/MD 报告 · 自检 YARA]
     E --> C
 ```
 
 ### 核心能力一览
 
-- **🔬 实证优先闭环**：将真实 PE / ELF / Mach-O 内存段映射到 **Unicorn**（x86 / x86_64 / ARM64 / ARM32 / MIPS32 大小端），内置 Win64 Ring-3 PEB/TLS/`ntdll`/`kernel32`/`bcrypt` Stubs、跨架构 Linux 用户态 `syscall` 仿真、非侵入式 `hook_returns`/`hook_skips`、**SMC/OEP 自动脱壳 + IAT 持久化**、支持栈构造缓冲区的**批量调用点解密**、**API Hash 反查**、内置标准密码加解密（`AES`/`SM4`/`ChaCha20`/`RC4`/`XTEA`/`TEA`/`RC5`/`XOR`）以及可选 **Z3 / angr**。
-- **🧠 大程序极速导航 & 零依赖伪代码提升**：内置零外部进程的 **`FastNativeBackend`**（`--backend fast`）可在 1–2 秒内索引 50 MB+ Go（`.gopclntab`）与 PE64（`.pdata`）大程序，并支持 `--exclude-stdlib` 一键剔除标准库噪声；支持字符串/API/密码学常量锚点切片；内置零 Ghidra 的 **CFG 结构化伪 C 提升器**（`decompile --lift`）与 **C++ RTTI / 虚表**恢复（Itanium + MSVC）。
-- **📱 移动 App、.NET、前端混淆与网络协议（全纯 Python 零外部运行时）**：
-  - **Android & .NET（`rikune managed`）**：零 JDK 解码二进制 `AndroidManifest.xml`（AXML）、反汇编 Dalvik DEX 方法（内联字符串/字段/方法签名）、提取 APK `lib/*.so` 入血缘树供 Unicorn JNI 仿真，以及反汇编 .NET CIL/MSIL 方法体。
-  - **前端 JS / 小程序（`rikune js-deobf`）**：零 Node.js、零 `eval` 安全离线反混淆，支持转义解码、常量折叠、`obfuscator.io` 字符串数组查表还原、业务 API/Header/密钥提取与 `--derive` 派生。
-  - **二进制协议 & 固件（`rikune protocol` / `rikune carve`）**：无 Schema Protobuf 线格式递归解码、TLV/长度前缀帧探测、PCAP/PCAPNG 解析（自动展开内嵌 Protobuf），以及 `SquashFS` / `U-Boot uImage` / `FDT` / `CPIO` 嵌入式固件透视与雕刻。
-- **🔁 活注解、血缘树与安全护栏**：已验证的重命名、C 类型与解码值自动叠加进后续每次阅读，并防注入导出至 **IDA / Ghidra / Rizin / Markdown / JSON** 或活 GUI；脱壳/雕刻/无损补丁自动维护父子血缘；内置不可信二进制 Prompt Injection 护栏。
+- **🔬 确定性实证闭环**：将真实 PE / ELF / Mach-O 内存段映射到 **Unicorn**（x86 / x86_64 / ARM64 / ARM32 / MIPS32 大小端 / RISC-V 32/64），内置 Win32/Win64 PEB/WinINet/Crypt32 Stubs、跨架构 Linux `syscall`、离线 **Android `JNIEnv*`/`JavaVM*`** 与 **macOS `objc_msgSend`** Stubs、**VM 轨迹切片归约**、**SMC/OEP 自动脱壳 + IAT 持久化**、覆盖率引导 **微模糊**、离线 **WASM 1.0** 解释器、标准密码加解密（`AES`/`SM4`/`ChaCha20`/`RC4`/`XTEA`/`TEA`/`RC5`/`XOR`）以及可选 **Z3 / angr**。
+- **🧠 零依赖提升、结构体恢复与去混淆**：内置零外部进程的 **`FastNativeBackend`**（`--backend fast`）可在 1–2 秒内索引 50 MB+ Go/PE64 大程序并支持 `--exclude-stdlib`；**CFG Lifter v2**（`--lift`）+ **OLLVM CFF/不透明谓词/MBA 去混淆**（`--deobf`）；**跨函数 C `struct` 自动恢复**（`rikune types`）导出可编译 C 头文件与 IDA 脚本；以及 **C++ RTTI / 虚表**恢复。
+- **📱 移动、苹果生态、桌面打包体与前端全栈覆盖（纯 Python）**：
+  - **macOS & iOS（`rikune macho-meta`）**：Universal Fat + arm64e/dyld4 chained fixups、Objective-C 2.0 类/方法/IMP/CFString、Swift 5+ 类型/反修饰与 `LC_CODE_SIGNATURE` Entitlements。
+  - **Android & .NET（`rikune managed` / `rikune jni`）**：二进制 AXML 清单解码、Dalvik DEX 反汇编、离线 JNI 仿真与 `RegisterNatives` 捕获，以及 .NET CIL 反汇编。
+  - **桌面打包体、WASM 与 JS（`rikune bundle` / `rikune wasm` / `rikune js-deobf`）**：PyInstaller（`MEI`/`.pyc`）、Electron ASAR、Hermes `.hbc`、Flutter Dart AOT、WebAssembly 1.0 反汇编与执行、零 Node 安全 JS 反混淆。
+- **🛡️ 多组件联动、安全审计与证据链交付**：自动串联多二进制项目（`APK↔JNI`、`ASAR/JS↔WASM`、原生 `import↔export`），支持**整包语义补丁审计**（`rikune diff --audit`）与静态**数据流审计**（`rikune taint-audit`），通过 `static_triage` `recommended_next_steps` 精准路由，并一键导出防 XSS 单文件 **HTML/Markdown 审计报告**与 **`yara-x` 自检通过的 YARA 规则**（`rikune report`）。
 
 ---
 
@@ -154,33 +163,36 @@ rikune search-bytes ./target.bin "65 48 8b ?? 25 60 00 00 00"
 rikune data-xrefs ./target.bin 0x140067760 --range 0x100
 rikune carve ./firmware_or_dropper.bin --derive
 
-# 代码导航、CFG 伪代码提升与字节级 Diff（超大 Go/PE 推荐 --backend fast --exclude-stdlib）
+# 代码导航、伪代码提升、OLLVM 去混淆、结构体恢复与整包补丁审计
 rikune functions ./target.bin --backend fast --exclude-stdlib --regex -q "Auth|Check|Sign"
 rikune slice ./target.bin --api-anchor suspicious --crypto-anchors --json
-rikune xrefs ./target.bin sym.imp.execl
-rikune decompile ./target.bin 0x1ea48 --lift
-rikune disasm ./target.bin 0x140001bb0 -n 40
-rikune diff ./v1.bin ./v2.bin --json
+rikune decompile ./target.bin 0x1ea48 --lift --deobf
+rikune deobf-cfg ./obfuscated.bin check_license --json
+rikune types ./target.bin --target parse_session --backend fast
+rikune diff ./v1.bin ./v2.bin --audit --json
+rikune taint-audit ./target.bin --backend fast --json
 
-# 实证闭环：Unicorn 仿真、SMC/OEP 脱壳、批量解密、API Hash、标准密码与 Z3
-rikune emulate ./target.exe 0x1400bc000 --stop-on-smc --smc-cross-section --derive-image unpacked.exe
+# 跨平台深度分析：Windows PE、macOS/iOS Mach-O、应用打包体、WASM 与多组件联动
+rikune win-inspect ./sample.exe --derive-overlay --json
+rikune macho-meta /Applications/MyApp.app/Contents/MacOS/MyApp --json
+rikune bundle ./app.asar --query auth.js --derive --json
+rikune wasm ./module.wasm check_token --action emulate --arg 42 --json
+rikune link-project ./app.apk ./libnative.so --json
+
+# 实证闭环：Unicorn 仿真、VM 轨迹切片、Android JNI、微模糊、标准密码与 Z3
 rikune emulate ./target.elf 0x2220 --arg buf:16 --arg 16 --read-mem key:@arg0:16 --json
-rikune trace ./target.exe 0x140001f00 --bp 0x140001f80 --regs all --json
+rikune trace-slice ./target.bin vm_dispatch --reg rax --arg 0x10 --json
+rikune jni ./libnative.so Java_com_app_Auth_sign --arg "payload" --json
+rikune fuzz ./target.bin parse_packet --iters 500 --printable --json
 rikune batch-decrypt ./target.exe decrypt_str --json
-rikune api-hash ./target.exe --scan-fn 0x140509000 --json
 rikune crypto decrypt --alg aes-cbc --key <hex> --iv <hex> --data <hex> --json
 rikune solve-z3 -v x -b 32 -a "(= (bvxor x #x5a5a5a5a) #x13371337)" --json
 
-# 移动 App（APK/DEX/.NET）、前端 JS 反混淆与网络协议抓包
+# 移动 App（APK/DEX/.NET）、前端 JS、网络协议与证据链报告
 rikune managed ./app.apk --action manifest --json
-rikune managed ./classes.dex --action disasm_method --target decrypt --json
-rikune managed ./app.apk --action extract_native --derive --json
 rikune js-deobf ./bundle.min.js --derive --json
 rikune protocol ./capture.pcapng --mode auto --json
-
-# 无损补丁、活标注、血缘树与双向导出
-rikune patch ./target.exe 0x140001234 --kind invert_branch --filename patched.exe
-rikune annotate ./target.exe 0x140002290 --kind rename --value init_vm_table --verified
+rikune report ./target.bin --fmt html -o audit_report.html
 rikune export ./target.exe --format ida -o apply_symbols.py   # ida | ghidra | rizin | markdown | json
 ```
 

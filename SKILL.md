@@ -1,32 +1,32 @@
 ---
 name: rikune-reverse-engineering
-description: Verified reverse-engineering workflow using Rikune v2 (static triage, call-graph slicing, multi-backend decompilation, Unicorn micro-emulation, symbolic solving, and live symbol overlay).
+description: Universal cross-platform reverse-engineering & binary analysis workflow using Rikune v2 (Windows/Linux/macOS, Mobile APK/JNI & iOS/macOS ObjC/Swift, WebAssembly/JS/Electron/PyInstaller bundles, Protocols/Firmware, Struct Recovery, Patch & Taint Auditing, OLLVM Deobfuscation, and Unicorn/Z3 Verification).
 ---
 
-# Rikune v2 — Verified Reverse-Engineering Workflow
+# Rikune v2 — Universal Cross-Platform Reverse-Engineering Workflow
 
-Use Rikune's orthogonal primitives instead of guessing from raw dumps. Every non-trivial claim about decryption, validation, or payload behavior should be backed by either direct code evidence or Unicorn/symbolic verification.
+Use Rikune's 48 orthogonal primitives across software logic, mobile/desktop apps, web/WASM, protocols/firmware, security patch audits, and malware forensics. Every non-trivial claim about decryption, validation, or behavior should be backed by code evidence or deterministic emulation/solving.
 
-## 1. Intake & Static Triage
+## 1. Intake, Static Triage & Smart Next-Step Routing
 
-1. Call `sample_open(path)` to ingest the binary into the SHA-256 read-only workspace.
-2. Call `static_triage(sample)` to inspect format (PE/ELF/Mach-O), architecture, hardening, high-entropy sections, suspicious imports, crypto constants, PE64 `.pdata` counts, Go/Rust metadata, and clean non-executable top strings.
-3. Inspect targeted data & patterns:
-   - Run `strings_search(sample, section=".rdata", exclude_executable=True)` to avoid `.text` noise and get virtual addresses.
-   - Run `memory_read(sample, address="0x...", length=256, fmt="hexdump" | "u64" | "u32" | "ascii")` to inspect VM bytecode tables, S-Boxes, jump tables, or `.bss` regions directly by VA.
-   - Run `disassemble_bytes(sample, address="0x...")` for RIP-relative / ADRP target VA resolution with inline import/annotation/string comments.
-   - Run `yara_scan(sample)` with built-in or inline rules.
-   - Use `tool_search(query=...)` anytime to find the best tool for a specific reverse-engineering goal.
+1. Call `sample_open(path)` to ingest the target into the SHA-256 read-only workspace.
+2. Call `static_triage(sample)` — ALWAYS check `metadata.extra["recommended_next_steps"]` first! Rikune automatically detects the target domain and recommends the top 2–4 next primitives:
+   - **Windows PE**: `win_inspect` (API hashing, PEB/Heaven's Gate/NT syscalls, overlay & `.rsrc`).
+   - **macOS / iOS Mach-O**: `macho_inspect` (ObjC 2.0 classes/methods/IMPs/CFStrings, Swift 5+ types/demangling, `LC_CODE_SIGNATURE` Entitlements).
+   - **App Bundles** (PyInstaller / Electron ASAR / Hermes `.hbc` / Flutter Dart AOT): `bundle_inspect(derive=True)` to extract scripts/bytecode into the lineage tree.
+   - **Android APK / DEX / .NET**: `managed_inspect` + `emulate_jni` (offline ARM64/x64 `JNIEnv*`/`JavaVM*`).
+   - **WebAssembly / JS / Protocols / Firmware**: `wasm_inspect`, `js_deobfuscate`, `protocol_inspect`, `carve_payloads`.
+   - **Multi-component projects** (APK+`.so`, ASAR+`.wasm`, exe+shared libs): `link_project(samples=[...])` to map cross-binary calls immediately.
+3. Inspect targeted data & patterns with `strings_search`, `memory_read`, `disassemble_bytes`, `yara_scan`, or `tool_search(query=...)`.
 
-## 2. Token-Efficient Code Exploration
+## 2. Token-Efficient Exploration, Lifting, Types & Auditing
 
 Avoid dumping hundreds of functions blindly:
 
 1. Call `call_graph_slice(sample, seed_targets=[...], string_anchors=[...], api_anchors=[...], crypto_anchors=..., max_functions=10, char_budget=14000)` first.
-   - Leave seeds/anchors empty for an automatic entry + high-value slice, pass `api_anchors=["suspicious"]` for suspicious imports, `api_anchors=["crypto"]` / `crypto_anchors=True` to jump straight to functions referencing detected AES/ChaCha20/SHA256/CRC32/SM4/TEA constants, or `string_anchors=["..."]` to trace specific strings.
-2. Use `functions_list(sample, query=...)` and `function_xrefs(sample, target)` to expand only along promising paths.
-3. Call `function_decompile(sample, target)` on individual high-value functions.
-   - If output is truncated, paginate with `artifact_read(artifact_id, offset, limit)`.
+2. Use `functions_list(sample, backend="fast", exclude_stdlib=True, query=...)` on large Go/Rust/PE binaries.
+3. Call `function_decompile(sample, target, lift=True)` (add `deobf=True` or call `deobf_cfg` on OLLVM-flattened / opaque-predicate / MBA functions).
+4. Use `recover_types(sample, targets=[...])` to reconstruct cross-function C `struct` layouts & headers, `binary_diff(sample_a, sample_b, audit=True)` for whole-binary semantic patch risk ranking, and `taint_audit(sample)` for static source-to-sink data-flow & remediation auditing.
 
 ## 3. Verification Loop (Never Guess When You Can Emulate or Solve)
 

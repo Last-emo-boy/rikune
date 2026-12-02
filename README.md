@@ -2,9 +2,9 @@
 
 # ⚡ Rikune
 
-### Cross-Platform, Verification-First Reverse-Engineering Engine (CLI · MCP · Bridges)
+### Universal Cross-Platform Reverse-Engineering & Binary Analysis Engine (CLI · MCP · Bridges)
 
-*Analyze binaries, mobile apps, protocols, and obfuscated scripts — and prove findings deterministically.*
+*Software logic · Mobile (Android / iOS / macOS) · WebAssembly & JS · Desktop Bundles · Protocols & Firmware · Security Audits · Malware Forensics — all verified deterministically.*
 
 <p>
   <a href="https://pypi.org/project/rikune/">
@@ -40,15 +40,24 @@
 
 ## What is Rikune?
 
-**Rikune is NOT just a thin MCP wrapper around another tool.** It is a **self-contained, cross-platform reverse-engineering engine** that ships three ways to work from one binary:
+**Rikune is NOT just a malware tool, and NOT just an MCP wrapper.** It is a **self-contained, general-purpose reverse-engineering and binary analysis engine** across **Windows, Linux, and macOS**, shipping three ways to work from one binary:
 
 | Mode | Best For | How You Use It |
 | :--- | :--- | :--- |
-| **🖥️ Standalone CLI** | Human analysts, scripts, pipelines | `rikune triage`, `rikune decompile --lift`, `rikune emulate`, `rikune managed`, `rikune js-deobf`, `rikune protocol` (`--json` everywhere) |
-| **🤖 MCP Server** | Claude Code, VS Code Copilot, Cursor | Run `rikune mcp --transport stdio` to expose **48 real executable primitives** + `tool_search` + Prompts + Resources |
-| **🔌 IDE & Runtime Bridges** | Working alongside IDA Pro, Ghidra, or Frida | Pull live decompilation from IDA/Ghidra GUI, verify in Unicorn/Z3, and push `[VERIFIED]` symbols/types/captures straight back |
+| **🖥️ Standalone CLI** | Engineers, auditors, automation pipelines | `rikune triage`, `rikune decompile --lift --deobf`, `rikune types`, `rikune macho-meta`, `rikune bundle`, `rikune wasm`, `rikune diff --audit` (`--json` everywhere) |
+| **🤖 MCP Server** | Claude Code, VS Code Copilot, Cursor | Run `rikune mcp --transport stdio` to expose **48 real executable primitives** + `static_triage` smart `recommended_next_steps` + `tool_search` + Prompts + Resources |
+| **🔌 IDE & Runtime Bridges** | Working alongside IDA Pro, Ghidra, or Frida | Pull live decompilation from IDA/Ghidra GUI, verify in Unicorn/Z3, and push `[VERIFIED]` symbols, C structs, and runtime captures straight back |
 
-Zero manual virtualenv, zero mandatory Docker, zero JDK/Node.js required for core capabilities — install via `uvx` / `pip` or grab a single-file binary from GitHub Releases.
+### Built for 6 Real-World Domains (Zero Venv · Zero Mandatory Node/JDK/Docker)
+
+| Domain | What Rikune Solves Out-of-the-Box |
+| :--- | :--- |
+| **⚙️ Software & Business Logic RE** | Native PE/ELF/Mach-O, 50 MB+ Go/Rust/C++ RTTI indexing (`--backend fast`), **cross-function C `struct` recovery** (`rikune types`), CFG pseudocode lifting (`--lift`), and **OLLVM CFF/MBA deobfuscation** (`--deobf`) |
+| **📱 Mobile & Apple Ecosystems** | **Android** APK/AXML/DEX disassembly + offline **`JNIEnv*`/`JavaVM*` ARM64/x64 emulator** (`rikune jni`); **macOS/iOS** pure-Python 64-bit Mach-O/Fat **Objective-C 2.0, Swift 5+ & Entitlements** (`rikune macho-meta`); **.NET CIL**, **Flutter Dart AOT**, **React Native Hermes** |
+| **🌐 Web, Frontend & Desktop Bundles** | Pure-Python **WebAssembly 1.0** WAT disassembler + offline stack-machine interpreter (`rikune wasm`); zero-Node safe **JS deobfuscator** (proxy folding, switch-while unflattening, business API extraction); **Electron ASAR** & **PyInstaller** unpacker (`rikune bundle`) |
+| **📡 Protocols & Embedded Firmware** | Schema-less **Protobuf**, TLV framing, **PCAP/PCAPNG** inspection (`rikune protocol`); **SquashFS / U-Boot uImage / FDT / CPIO** carving; **ARM32 / MIPS32 / RISC-V** disassembly & emulation |
+| **🛡️ Security Auditing & Patch Review** | **Whole-binary semantic patch triage** (`rikune diff --audit`), **multi-binary project cross-linking** (`rikune link-project`), static source-to-sink **data-flow & remediation auditing** (`rikune taint-audit`), coverage-guided **Unicorn micro-fuzzing**, and **HTML/Markdown evidence reports** (`rikune report`) |
+| **🔍 Threat & Malware Forensics** | Win32/Win64 PEB/TEB, **API-hash resolution** (ROR13/DJB2/CRC32/FNV-1a/SDBM), Heaven's Gate / direct & indirect NT syscalls, Linux inline `syscall` detection, **SMC/OEP unpacking**, **VM trace slicing** (`rikune trace-slice`), and **`yara-x`-validated YARA rule synthesis** |
 
 ---
 
@@ -56,22 +65,22 @@ Zero manual virtualenv, zero mandatory Docker, zero JDK/Node.js required for cor
 
 ```mermaid
 flowchart LR
-    A[Read-Only Vault<br/>SHA-256 & Lineage] --> B[Static & Domain Analysis<br/>PE/ELF/Mach-O/WASM · C++ RTTI<br/>APK/DEX/.NET · JS · Protobuf/PCAP · Firmware]
-    B --> C[Navigation & Lifting<br/>Fast Native · Rizin · Ghidra · IDE Bridge<br/>Call-Graph Slicing · CFG Pseudocode Lifter]
-    C --> D[Deterministic Verification<br/>Unicorn x86/x64/ARM64/ARM32/MIPS32<br/>Win64 PEB · Linux Syscalls · SMC/OEP · Crypto · Z3]
-    D --> E[Live Overlay & Export<br/>Verified Renames · Types · Values<br/>IDA · Ghidra · Rizin · Markdown · JSON]
+    A[Read-Only Vault<br/>SHA-256 & Lineage] --> B[Cross-Platform Static & Bundles<br/>PE/ELF/Mach-O ObjC+Swift · C++ RTTI<br/>APK/DEX/.NET · WASM · JS · ASAR/PyInstaller/Hermes/Flutter<br/>Protobuf/PCAP · Firmware · Smart Next-Step Router]
+    B --> C[Navigation, Lifting & Auditing<br/>Fast Native · Rizin · Ghidra · IDE Bridge<br/>CFG Lifter v2 · OLLVM Deobf · C Struct Recovery<br/>Whole-Binary Patch Audit · Project Linking · Taint Audit]
+    C --> D[Deterministic Verification<br/>Unicorn x86/x64/ARM64/ARM32/MIPS32/RISC-V<br/>Win32/64 PEB · Android JNI · macOS ObjC · VM Trace Slice<br/>Micro-Fuzz · WASM VM · Ciphers · Z3]
+    D --> E[Live Overlay & Deliverables<br/>Verified Renames · C Structs · Decoded Values<br/>IDA · Ghidra · Rizin · HTML/MD Reports · Validated YARA]
     E --> C
 ```
 
 ### Key Capabilities
 
-- **🔬 Deterministic Verification Loop**: Map real PE / ELF / Mach-O segments into **Unicorn** (x86, x86_64, ARM64, ARM32, MIPS32 BE/LE) with Win64 Ring-3 PEB/TLS/`ntdll`/`kernel32`/`bcrypt` stubs, cross-arch Linux user-mode `syscall` hooks, non-invasive `hook_returns`/`hook_skips`, automatic **SMC/OEP unpacking** with **IAT recovery**, stack-aware **batch call-site decryption**, **API-hash resolution**, built-in FIPS/RFC **cipher transforms** (`AES`, `SM4`, `ChaCha20`, `RC4`, `XTEA`, `TEA`, `RC5`, `XOR`), and optional **Z3 / angr**.
-- **🧠 Token-Efficient Navigation & Zero-Dep Lifting**: Built-in zero-subprocess **`FastNativeBackend`** (`--backend fast`) indexes 50 MB+ Go (`.gopclntab`) and PE64 (`.pdata`) binaries in ~1–2s with `--exclude-stdlib` noise filtering; anchor-based call-graph slicing (`--string-anchor`, `--api-anchor`, `--crypto-anchors`); zero-Ghidra **CFG pseudocode lifter** (`decompile --lift`); and **C++ RTTI / vtable** recovery (Itanium + MSVC).
-- **📱 Mobile, Managed, Frontend & Protocol Coverage (All Pure Python)**:
-  - **Android & .NET (`rikune managed`)**: Binary `AndroidManifest.xml` (AXML) decoding, Dalvik DEX method disassembly, APK `lib/*.so` lineage extraction for Unicorn JNI emulation, and .NET CIL/MSIL method disassembly.
-  - **Frontend JS (`rikune js-deobf`)**: Safe offline deobfuscator (zero Node.js, zero `eval`) for hex/unicode escapes, constant folding, `obfuscator.io` string-array tables, and business API/header/key extraction.
-  - **Protocols & Firmware (`rikune protocol` / `rikune carve`)**: Schema-less Protobuf wire decoding, TLV framing, PCAP/PCAPNG packet inspection, and embedded `SquashFS` / `U-Boot uImage` / `FDT` / `CPIO` firmware inspection & carving.
-- **🔁 Live Overlay, Lineage & Safety**: Verified renames, C types, and decoded values overlay onto every subsequent read and export cleanly to **IDA / Ghidra / Rizin / Markdown / JSON** or live GUI bridges; non-destructive patching/carving/unpacking tracks immutable parent→child lineage; built-in prompt-injection guard protects agents reading untrusted binaries.
+- **🔬 Deterministic Verification Loop**: Map real PE / ELF / Mach-O segments into **Unicorn** (x86, x86_64, ARM64, ARM32, MIPS32 BE/LE, RISC-V 32/64) with Win32/Win64 PEB/WinINet/Crypt32 stubs, cross-arch Linux `syscall`, offline **Android `JNIEnv*`/`JavaVM*`** & **macOS `objc_msgSend`** stubs, **VM trace slicing**, **SMC/OEP unpacking + IAT recovery**, coverage-guided **micro-fuzzing**, offline **WASM 1.0** interpretation, FIPS/RFC **cipher transforms** (`AES`/`SM4`/`ChaCha20`/`RC4`/`XTEA`/`TEA`/`RC5`/`XOR`), and optional **Z3 / angr**.
+- **🧠 Zero-Dep Lifting, Type Recovery & Deobfuscation**: Zero-subprocess **`FastNativeBackend`** (`--backend fast`) indexes 50 MB+ Go/PE64 binaries in ~1–2s with `--exclude-stdlib`; **CFG Lifter v2** (`--lift`) + **OLLVM CFF/opaque-predicate/MBA deobfuscator** (`--deobf`); **cross-function C `struct` recovery** (`rikune types`) with compilable C headers & IDA Python scripts; and **C++ RTTI / vtable** recovery.
+- **📱 Full Mobile, Apple, Desktop & Web Coverage (Pure Python)**:
+  - **macOS & iOS (`rikune macho-meta`)**: Universal Fat + arm64e/dyld4 chained fixups, Objective-C 2.0 classes/methods/IMPs/CFStrings, Swift 5+ types/demangling, and `LC_CODE_SIGNATURE` Entitlements.
+  - **Android & .NET (`rikune managed` / `rikune jni`)**: Binary AXML manifest decoding, Dalvik DEX disassembly, offline JNI emulation & `RegisterNatives` capture, and .NET CIL disassembly.
+  - **Desktop Bundles, WASM & JS (`rikune bundle` / `rikune wasm` / `rikune js-deobf`)**: PyInstaller (`MEI`/`.pyc`), Electron ASAR, Hermes `.hbc`, Flutter Dart AOT, WebAssembly 1.0 disassembly & execution, and zero-Node JS deobfuscation.
+- **🛡️ Multi-Component Linking, Auditing & Evidence Delivery**: Cross-link multi-binary projects (`APK↔JNI`, `ASAR/JS↔WASM`, native `import↔export`), run whole-binary **semantic patch audits** (`rikune diff --audit`) & static **data-flow audits** (`rikune taint-audit`), follow `static_triage` `recommended_next_steps`, and export self-contained **HTML/Markdown reports** + **`yara-x`-validated YARA rules** (`rikune report`).
 
 ---
 
@@ -154,33 +163,36 @@ rikune search-bytes ./target.bin "65 48 8b ?? 25 60 00 00 00"
 rikune data-xrefs ./target.bin 0x140067760 --range 0x100
 rikune carve ./firmware_or_dropper.bin --derive
 
-# Code navigation, CFG lifting & diffing (use --backend fast --exclude-stdlib for huge Go/PE binaries)
+# Code navigation, lifting, OLLVM deobfuscation, struct recovery & whole-binary patch audit
 rikune functions ./target.bin --backend fast --exclude-stdlib --regex -q "Auth|Check|Sign"
 rikune slice ./target.bin --api-anchor suspicious --crypto-anchors --json
-rikune xrefs ./target.bin sym.imp.execl
-rikune decompile ./target.bin 0x1ea48 --lift
-rikune disasm ./target.bin 0x140001bb0 -n 40
-rikune diff ./v1.bin ./v2.bin --json
+rikune decompile ./target.bin 0x1ea48 --lift --deobf
+rikune deobf-cfg ./obfuscated.bin check_license --json
+rikune types ./target.bin --target parse_session --backend fast
+rikune diff ./v1.bin ./v2.bin --audit --json
+rikune taint-audit ./target.bin --backend fast --json
 
-# Verification loop: Unicorn emulation, SMC/OEP unpack, batch decrypt, API hash, ciphers, Z3
-rikune emulate ./target.exe 0x1400bc000 --stop-on-smc --smc-cross-section --derive-image unpacked.exe
+# Cross-platform deep inspection: Windows PE, macOS/iOS Mach-O, App Bundles, WASM & Multi-Binary Linking
+rikune win-inspect ./sample.exe --derive-overlay --json
+rikune macho-meta /Applications/MyApp.app/Contents/MacOS/MyApp --json
+rikune bundle ./app.asar --query auth.js --derive --json
+rikune wasm ./module.wasm check_token --action emulate --arg 42 --json
+rikune link-project ./app.apk ./libnative.so --json
+
+# Verification loop: Unicorn emulation, VM trace slice, Android JNI, micro-fuzz, ciphers & Z3
 rikune emulate ./target.elf 0x2220 --arg buf:16 --arg 16 --read-mem key:@arg0:16 --json
-rikune trace ./target.exe 0x140001f00 --bp 0x140001f80 --regs all --json
+rikune trace-slice ./target.bin vm_dispatch --reg rax --arg 0x10 --json
+rikune jni ./libnative.so Java_com_app_Auth_sign --arg "payload" --json
+rikune fuzz ./target.bin parse_packet --iters 500 --printable --json
 rikune batch-decrypt ./target.exe decrypt_str --json
-rikune api-hash ./target.exe --scan-fn 0x140509000 --json
 rikune crypto decrypt --alg aes-cbc --key <hex> --iv <hex> --data <hex> --json
 rikune solve-z3 -v x -b 32 -a "(= (bvxor x #x5a5a5a5a) #x13371337)" --json
 
-# Business, Mobile (APK/DEX/.NET), Frontend JS & Binary Wire Protocols
+# Mobile (APK/DEX/.NET), Frontend JS, Protocols & Evidence Reports
 rikune managed ./app.apk --action manifest --json
-rikune managed ./classes.dex --action disasm_method --target decrypt --json
-rikune managed ./app.apk --action extract_native --derive --json
 rikune js-deobf ./bundle.min.js --derive --json
 rikune protocol ./capture.pcapng --mode auto --json
-
-# Non-destructive patching, live annotations, lineage & two-way export
-rikune patch ./target.exe 0x140001234 --kind invert_branch --filename patched.exe
-rikune annotate ./target.exe 0x140002290 --kind rename --value init_vm_table --verified
+rikune report ./target.bin --fmt html -o audit_report.html
 rikune export ./target.exe --format ida -o apply_symbols.py   # ida | ghidra | rizin | markdown | json
 ```
 
