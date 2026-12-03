@@ -79,6 +79,9 @@ _TOOL_CATALOG: tuple[dict[str, Any], ...] = (
     {"name": "taint_audit", "category": "graph", "tags": ["taint", "audit", "source-to-sink", "bounds", "security", "remediation"], "summary": "Run defensive static source-to-sink data-flow & missing-validation audit with remediation recommendations."},
     {"name": "slice_trace", "category": "verify", "tags": ["vm", "devirtualize", "trace", "slice", "dispatcher", "unicorn", "dead-code"], "summary": "Emulate in Unicorn, detect VM indirect-branch dispatchers, and backward-slice execution traces to core semantics."},
     {"name": "audit_report", "category": "static", "tags": ["report", "html", "markdown", "yara", "evidence", "lineage", "export"], "summary": "Build an evidence-backed Markdown/HTML audit report and yara-x-validated defensive YARA rule."},
+    {"name": "ai_inspect", "category": "static", "tags": ["ai", "ml", "pickle", "pytorch", "safetensors", "gguf", "onnx", "supply-chain"], "summary": "Read-only security & metadata auditor for AI/ML artifacts (PyTorch/Pickle bytecode, Safetensors, GGUF template injection, ONNX)."},
+    {"name": "kernel_ir_inspect", "category": "static", "tags": ["ebpf", "btf", "llvm", "bitcode", "cuda", "fatbin", "ptx", "gpu", "kernel"], "summary": "Inspect Linux eBPF/BTF bytecode, LLVM Bitcode (.bc), and CUDA Fatbin/PTX kernels."},
+    {"name": "plugin_manage", "category": "jobs", "tags": ["plugin", "microkernel", "extension", "inspector", "scaffold", "custom"], "summary": "List, inspect, execute, or scaffold Microkernel plugins (built-in inspectors, entry_points, and ~/.rikune/plugins/*.py)."},
     {"name": "job_manage", "category": "jobs", "tags": ["async", "job", "ghidra", "index"], "summary": "Start or poll background jobs such as headless Ghidra indexing."},
     {"name": "artifact_read", "category": "jobs", "tags": ["artifact", "pagination", "truncated"], "summary": "Read persisted or truncated tool outputs in paginated slices."},
     {"name": "tool_search", "category": "jobs", "tags": ["search", "discover", "help", "intent"], "summary": "Find Rikune tools by natural-language intent, tag, or category."},
@@ -1190,6 +1193,65 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
             sample_sha256=resolved.sha256,
             kind="audit_report",
             title=f"Audit report ({fmt})",
+        )
+
+    @server.tool(name="ai_inspect", annotations=READ_ONLY)
+    def ai_inspect_tool(
+        sample: str,
+        max_tensors: int = 30,
+    ) -> dict[str, Any]:
+        """Read-only security & metadata auditor for AI/ML artifacts: PyTorch/Pickle bytecode (zero execution), Safetensors, GGUF template injection, and ONNX."""
+        resolved = eng.workspace.resolve(sample)
+        res = eng.ai_inspect(resolved.sha256, max_tensors=max_tensors)
+        return eng.guard.bound_payload(
+            res.model_dump(),
+            sample_sha256=resolved.sha256,
+            kind="ai_inspect",
+            title="AI/ML artifact inspection",
+        )
+
+    @server.tool(name="kernel_ir_inspect", annotations=READ_ONLY)
+    def kernel_ir_inspect_tool(
+        sample: str,
+        max_insns: int = 128,
+        max_btf_types: int = 100,
+    ) -> dict[str, Any]:
+        """Inspect Linux eBPF/BTF bytecode, LLVM Bitcode (.bc), and CUDA Fatbin/PTX kernels with zero external dependencies."""
+        resolved = eng.workspace.resolve(sample)
+        res = eng.kernel_ir_inspect(
+            resolved.sha256,
+            max_insns=max_insns,
+            max_btf_types=max_btf_types,
+        )
+        return eng.guard.bound_payload(
+            res.model_dump(),
+            sample_sha256=resolved.sha256,
+            kind="kernel_ir_inspect",
+            title="Kernel/GPU/IR bytecode inspection",
+        )
+
+    @server.tool(name="plugin_manage", annotations=READ_ONLY)
+    def plugin_manage_tool(
+        action: Literal["list", "inspect", "run", "scaffold"] = "list",
+        plugin: str | None = None,
+        sample: str | None = None,
+        kind: Literal["inspector", "backend", "stub", "tool"] = "inspector",
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """List, inspect, execute, or scaffold Rikune Microkernel plugins (built-in inspectors, entry_points, and ~/.rikune/plugins/*.py)."""
+        res = eng.plugin_manage(
+            action,
+            plugin=plugin,
+            sample=sample,
+            kind=kind,
+            params=params,
+        )
+        sha = eng.workspace.resolve(sample).sha256 if sample else None
+        return eng.guard.bound_payload(
+            res,
+            sample_sha256=sha,
+            kind="plugin_manage",
+            title=f"Plugin {action} ({plugin or 'all'})",
         )
 
     # ------------------------------------------------------------------

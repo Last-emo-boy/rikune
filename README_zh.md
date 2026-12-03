@@ -19,8 +19,8 @@
   <a href="./LICENSE">
     <img src="https://img.shields.io/badge/license-MIT-22c55e" alt="License MIT" />
   </a>
-  <a href="#工具清单48-个可执行原语">
-    <img src="https://img.shields.io/badge/MCP%20%26%20CLI-48%20%E4%B8%AA%E5%8E%9F%E8%AF%AD-8b5cf6" alt="48 Primitives" />
+  <a href="#工具清单51-个可执行原语--微内核插件">
+    <img src="https://img.shields.io/badge/MCP%20%26%20CLI-51%20%E4%B8%AA%E5%8E%9F%E8%AF%AD-8b5cf6" alt="51 Primitives" />
   </a>
 </p>
 
@@ -45,7 +45,7 @@
 | 使用方式 | 适用场景 | 怎么用 |
 | :--- | :--- | :--- |
 | **🖥️ 独立 CLI 工具** | 逆向工程师、安全审计、自动化流水线 | 直接敲 `rikune triage`、`rikune decompile --lift --deobf`、`rikune types`、`rikune macho-meta`、`rikune bundle`、`rikune wasm`、`rikune diff --audit`（全部支持 `--json`） |
-| **🤖 MCP Server** | 接入 Claude Code / VS Code Copilot / Cursor | 运行 `rikune mcp --transport stdio`，给 AI Agent 暴露 **48 个真实可执行逆向原语** + `static_triage` 动态 `recommended_next_steps` + `tool_search` + Prompts + Resources |
+| **🤖 MCP Server** | 接入 Claude Code / VS Code Copilot / Cursor | 运行 `rikune mcp --transport stdio`，给 AI Agent 暴露 **51 个真实可执行逆向原语** + 微内核 `plugin_manage` + `static_triage` 动态路由 + Prompts + Resources |
 | **🔌 IDE & 运行时桥接** | 与活着的 IDA Pro / Ghidra / Frida 配合 | 从 IDA/Ghidra 读取实时反编译，在 Rikune 中完成仿真/求解实证后把 `[VERIFIED]` 符号、C 结构体与运行时捕获值一键写回 |
 
 ### 覆盖 6 大真实逆向与安全工程场景（零虚拟环境 · 零强制 Node/JDK/Docker）
@@ -57,7 +57,7 @@
 | **🌐 Web、前端与桌面应用打包体** | 纯 Python **WebAssembly 1.0** 反汇编 + 离线栈机解释器（`rikune wasm`）；零 Node 安全 **JS 反混淆**（代理折叠、switch-while 去平坦化、业务 API 提取）；**Electron ASAR** 与 **PyInstaller** 拆包（`rikune bundle`） |
 | **📡 网络协议与嵌入式固件** | 无 Schema **Protobuf**、TLV 帧与 **PCAP/PCAPNG** 抓包解析（`rikune protocol`）；**SquashFS / U-Boot uImage / FDT / CPIO** 固件透视与雕刻；**ARM32 / MIPS32 / RISC-V** 反汇编与仿真 |
 | **🛡️ 安全审计与补丁审查** | **整包语义补丁风险排序**（`rikune diff --audit`）、**多组件跨文件联动**（`rikune link-project`）、静态 Source-to-Sink **数据流与修复建议审计**（`rikune taint-audit`）、覆盖率引导 **Unicorn 微模糊**、单文件 **HTML/Markdown 证据链报告**（`rikune report`） |
-| **🔍 威胁分析与恶意代码取证** | Win32/Win64 PEB/TEB、**API Hash 聚类反查**（ROR13/DJB2/CRC32/FNV-1a/SDBM）、Heaven's Gate / 直接与间接 NT Syscall、Linux 内联 `syscall` 检测、**SMC/OEP 脱壳**、**VM 轨迹切片归约**（`rikune trace-slice`）与 **`yara-x` 自检 YARA 规则生成** |
+| **🔍 威胁取证、AI 供应链与内核字节码** | Win32/Win64 PEB 与 API Hash、Linux 内联 `syscall`、**SMC/OEP 脱壳**、**VM 轨迹切片**；零执行只读 **AI 模型审计**（PyTorch/Pickle、Safetensors、GGUF 模板注入、ONNX）；**Linux eBPF/BTF、LLVM Bitcode 与 CUDA Fatbin/PTX**；以及 **微内核插件系统**（`~/.rikune/plugins/*.py` 与 `entry_points`） |
 
 ---
 
@@ -198,20 +198,20 @@ rikune export ./target.exe --format ida -o apply_symbols.py   # ida | ghidra | r
 
 ---
 
-## 工具清单（48 个可执行原语）
+## 工具清单（51 个可执行原语 + 微内核插件）
 
-全部 48 个 MCP 工具均为真实可执行原语（零空壳），并配套 **3 个 MCP Prompts**（`triage-binary`、`decrypt-and-verify`、`diff-security-patch`）与 **3 个只读 MCP Resources**（`rikune://status`、`rikune://samples`、`rikune://sample/{sha256}/report.md`）。
+全部 51 个 MCP 工具均为真实可执行原语（零空壳），并配套 **3 个 MCP Prompts**（`triage-binary`、`decrypt-and-verify`、`diff-security-patch`）、**3 个只读 MCP Resources**（`rikune://status`、`rikune://samples`、`rikune://sample/{sha256}/report.md`）与 **微内核插件注册中心**（`~/.rikune/plugins/*.py` 与 `rikune.plugins` entry points），新增自定义格式/后端/Stub 无需继续膨胀核心工具表。
 
 <details>
-<summary><strong>点击展开完整 48 个原语矩阵</strong></summary>
+<summary><strong>点击展开完整 51 个原语矩阵</strong></summary>
 
 | 分组 | 工具 |
 | :--- | :--- |
 | **工作区与血缘 (6)** | `engine_status`, `sample_open`, `sample_list`, `sample_derive`, `sample_lineage`, `unpack_sample` |
-| **静态、Win/macOS、打包体、移动、WASM、JS、协议与报告 (17)** | `static_triage`, `strings_search`, `memory_read`, `bytes_search`, `data_xrefs`, `carve_payloads`, `binary_patch`, `yara_scan`, `disassemble_bytes`, `win_inspect`, `macho_inspect`, `bundle_inspect`, `managed_inspect`, `js_deobfuscate`, `protocol_inspect`, `wasm_inspect`, `audit_report` |
+| **静态、Win/macOS、打包体、AI、内核/GPU、移动、WASM、JS、协议与报告 (19)** | `static_triage`, `strings_search`, `memory_read`, `bytes_search`, `data_xrefs`, `carve_payloads`, `binary_patch`, `yara_scan`, `disassemble_bytes`, `win_inspect`, `macho_inspect`, `bundle_inspect`, `ai_inspect`, `kernel_ir_inspect`, `managed_inspect`, `js_deobfuscate`, `protocol_inspect`, `wasm_inspect`, `audit_report` |
 | **代码、图、结构体、OLLVM 去混淆、项目联动与审计 (12)** | `functions_list`, `call_graph_slice`, `function_decompile`, `function_xrefs`, `function_cfg`, `deobf_cfg`, `recover_types`, `link_project`, `taint_audit`, `binary_diff`, `annotate_symbol`, `export_annotations` |
 | **实证、VM 切片、JNI、微模糊与密码学 (10)** | `emulate_function`, `emulate_trace`, `slice_trace`, `emulate_batch_decrypt`, `emulate_jni`, `microfuzz_function`, `resolve_api_hashes`, `solve_symbolic`, `solve_z3`, `crypto_transform` |
-| **发现与异步 (3)** | `tool_search`, `job_manage`, `artifact_read` |
+| **微内核插件、发现与异步 (4)** | `plugin_manage`, `tool_search`, `job_manage`, `artifact_read` |
 
 </details>
 

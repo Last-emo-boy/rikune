@@ -88,12 +88,15 @@ async def test_mcp_server_tool_surface_and_calls(
         "taint_audit",
         "slice_trace",
         "audit_report",
+        "ai_inspect",
+        "kernel_ir_inspect",
+        "plugin_manage",
         "job_manage",
         "artifact_read",
         "tool_search",
     }
     assert expected == tool_names
-    assert len(tool_names) == 48
+    assert len(tool_names) == 51
 
     # Invoke tool_search + sample_open + memory_read + static_triage + resolve_api_hashes
     search_res = await server.call_tool("tool_search", {"query": "hexdump u64 table"})

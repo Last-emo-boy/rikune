@@ -12,10 +12,13 @@ from rikune.core.models import (
     SampleRecord,
     StaticTriageReport,
 )
+from rikune.core.plugins import PluginRegistry
+from rikune.static.ai_artifact import detect_ai_artifact
 from rikune.static.app_bundle import detect_app_bundle
 from rikune.static.crypto_scan import CryptoConstantHit, scan_crypto_bytes
 from rikune.static.disasm import _capstone_engine
 from rikune.static.firmware import inspect_firmware_bytes
+from rikune.static.kernel_ir import detect_kernel_ir
 from rikune.static.lang_symbols import extract_language_metadata
 from rikune.static.macho_meta import inspect_macho_metadata
 from rikune.static.managed import inspect_managed_binary
@@ -260,6 +263,8 @@ def build_static_triage(
     sample: SampleRecord,
     path: Path,
     metadata: BinaryMetadata,
+    *,
+    plugin_registry: PluginRegistry | None = None,
 ) -> StaticTriageReport:
     raw = path.read_bytes()
     overall_entropy = shannon_entropy(raw)
@@ -651,6 +656,38 @@ def build_static_triage(
             )
         )
 
+    ai_kind = detect_ai_artifact(path)
+    if ai_kind:
+        metadata.extra["ai_artifact"] = {"artifact_type": ai_kind}
+        findings.append(
+            HeuristicFinding(
+                kind="ai_artifact_detected",
+                severity="medium" if ai_kind in ("pickle", "pytorch_zip") else "info",
+                summary=f"Detected {ai_kind} AI/ML artifact; run ai_inspect for read-only security & metadata auditing.",
+                evidence={"artifact_type": ai_kind},
+            )
+        )
+
+    kir_kind = detect_kernel_ir(path)
+    if kir_kind:
+        metadata.extra["kernel_ir"] = {"artifact_type": kir_kind}
+        findings.append(
+            HeuristicFinding(
+                kind="kernel_ir_detected",
+                severity="info",
+                summary=f"Detected {kir_kind} kernel/GPU/IR bytecode; run kernel_ir_inspect for disassembly & metadata.",
+                evidence={"artifact_type": kir_kind},
+            )
+        )
+
+    plugin_next_actions: list[dict[str, object]] = []
+    if plugin_registry is not None:
+        for pout in plugin_registry.run_triage_inspectors(path, metadata, only_external=True):
+            metadata.extra[pout.extra_key] = pout.extra_value
+            findings.extend(pout.findings)
+            if pout.recommended_action:
+                plugin_next_actions.append(dict(pout.recommended_action))
+
     if metadata.file_format == "raw" and len(raw) >= 64:
         fw_info = inspect_firmware_bytes(raw)
         if fw_info is not None:
@@ -718,8 +755,12 @@ def build_static_triage(
     top_strings = (readable_strings if readable_strings else raw_strings)[:30]
 
     next_actions = recommend_next_actions(metadata, findings, sample_ref=sample.sha256[:12])
-    if next_actions:
-        metadata.extra["recommended_next_steps"] = [a.model_dump() for a in next_actions]
+    combined_next: list[dict[str, object]] = [a.model_dump() for a in next_actions]
+    for pa in plugin_next_actions:
+        if len(combined_next) < 6:
+            combined_next.append(pa)
+    if combined_next:
+        metadata.extra["recommended_next_steps"] = combined_next
 
     return StaticTriageReport(
         sample=sample,

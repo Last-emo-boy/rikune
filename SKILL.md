@@ -5,7 +5,7 @@ description: Universal cross-platform reverse-engineering & binary analysis work
 
 # Rikune v2 — Universal Cross-Platform Reverse-Engineering Workflow
 
-Use Rikune's 48 orthogonal primitives across software logic, mobile/desktop apps, web/WASM, protocols/firmware, security patch audits, and malware forensics. Every non-trivial claim about decryption, validation, or behavior should be backed by code evidence or deterministic emulation/solving.
+Use Rikune's 51 orthogonal primitives (+ extensible Microkernel plugins via `plugin_manage`) across software logic, mobile/desktop apps, web/WASM, AI/ML artifacts, eBPF/GPU/LLVM bytecode, protocols/firmware, security patch audits, and threat forensics. Every non-trivial claim about decryption, validation, or behavior should be backed by code evidence or deterministic emulation/solving.
 
 ## 1. Intake, Static Triage & Smart Next-Step Routing
 

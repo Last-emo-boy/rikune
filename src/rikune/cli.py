@@ -1347,6 +1347,70 @@ def report_cmd(
         eng.close()
 
 
+@app.command("ai-inspect")
+def ai_inspect_cmd(
+    sample: str = typer.Argument(..., help="PyTorch/Pickle (.pt/.pkl), Safetensors, GGUF, or ONNX file."),
+    max_tensors: int = typer.Option(30, "--max-tensors", "-n"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Zero-dep, read-only security & metadata auditor for AI/ML artifacts (Pickle, PyTorch, Safetensors, GGUF, ONNX)."""
+    eng = _engine()
+    try:
+        res = eng.ai_inspect(sample, max_tensors=max_tensors)
+        _emit(res.model_dump(), as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command("kernel-ir")
+def kernel_ir_cmd(
+    sample: str = typer.Argument(..., help="Linux eBPF ELF (.o), LLVM Bitcode (.bc), CUDA Fatbin, or PTX file."),
+    max_insns: int = typer.Option(128, "--max-insns", "-n"),
+    max_btf: int = typer.Option(100, "--max-btf"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Zero-dep inspector for Linux eBPF/BTF, LLVM Bitcode (.bc), and CUDA Fatbin/PTX."""
+    eng = _engine()
+    try:
+        res = eng.kernel_ir_inspect(sample, max_insns=max_insns, max_btf_types=max_btf)
+        _emit(res.model_dump(), as_json=as_json)
+    finally:
+        eng.close()
+
+
+@app.command("plugins")
+def plugins_cmd(
+    action: str = typer.Argument("list", help="list | inspect | run | scaffold"),
+    plugin: str | None = typer.Option(None, "--plugin", "-p", help="Plugin name (for inspect/run/scaffold)."),
+    sample: str | None = typer.Option(None, "--sample", "-s", help="Target sample path or SHA-256 (for inspect/run)."),
+    kind: str = typer.Option("inspector", "--kind", "-k", help="Plugin kind for scaffold: inspector | backend | stub | tool"),
+    output: Path | None = typer.Option(None, "--output", "-o", help="Write scaffolded plugin template to a file."),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Manage or invoke Microkernel plugins (built-in inspectors, entry_points, and ~/.rikune/plugins/*.py)."""
+    if action not in ("list", "inspect", "run", "scaffold"):
+        raise typer.BadParameter(f"Unsupported action: {action} (expected list | inspect | run | scaffold)")
+    if kind not in ("inspector", "backend", "stub", "tool"):
+        raise typer.BadParameter(f"Unsupported --kind: {kind}")
+    act_lit: Literal["list", "inspect", "run", "scaffold"] = action  # type: ignore[assignment]
+    kind_lit: Literal["inspector", "backend", "stub", "tool"] = kind  # type: ignore[assignment]
+    eng = _engine()
+    try:
+        res = eng.plugin_manage(act_lit, plugin=plugin, sample=sample, kind=kind_lit)
+        if action == "scaffold" and output is not None:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(str(res["template"]), encoding="utf-8")
+        if action == "scaffold" and not as_json:
+            if output is not None:
+                typer.echo(f"Wrote {kind} plugin scaffold to {output}")
+            else:
+                typer.echo(str(res["template"]))
+            return
+        _emit(res, as_json=as_json)
+    finally:
+        eng.close()
+
+
 @app.command()
 def annotate(
     sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),

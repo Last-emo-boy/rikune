@@ -30,6 +30,7 @@ from unicorn import (
     UC_ARCH_MIPS,
     UC_ARCH_X86,
     UC_HOOK_CODE,
+    UC_HOOK_INTR,
     UC_HOOK_MEM_INVALID,
     UC_HOOK_MEM_WRITE,
     UC_MEM_FETCH_PROT,
@@ -49,6 +50,7 @@ from unicorn import (
     UcError,
 )
 from unicorn.arm64_const import (
+    UC_ARM64_REG_FP,
     UC_ARM64_REG_LR,
     UC_ARM64_REG_PC,
     UC_ARM64_REG_SP,
@@ -60,6 +62,28 @@ from unicorn.arm64_const import (
     UC_ARM64_REG_X5,
     UC_ARM64_REG_X6,
     UC_ARM64_REG_X7,
+    UC_ARM64_REG_X8,
+    UC_ARM64_REG_X9,
+    UC_ARM64_REG_X10,
+    UC_ARM64_REG_X11,
+    UC_ARM64_REG_X12,
+    UC_ARM64_REG_X13,
+    UC_ARM64_REG_X14,
+    UC_ARM64_REG_X15,
+    UC_ARM64_REG_X16,
+    UC_ARM64_REG_X17,
+    UC_ARM64_REG_X18,
+    UC_ARM64_REG_X19,
+    UC_ARM64_REG_X20,
+    UC_ARM64_REG_X21,
+    UC_ARM64_REG_X22,
+    UC_ARM64_REG_X23,
+    UC_ARM64_REG_X24,
+    UC_ARM64_REG_X25,
+    UC_ARM64_REG_X26,
+    UC_ARM64_REG_X27,
+    UC_ARM64_REG_X28,
+    UC_ARM64_REG_X29,
 )
 from unicorn.arm_const import (
     UC_ARM_REG_FP,
@@ -121,8 +145,29 @@ from unicorn.x86_const import (
 )
 
 from rikune.core.models import BinaryMetadata, EmulationMemoryWrite, EmulationResult
-from rikune.verify.peb import setup_windows_peb
-from rikune.verify.stubs import StubEngine
+from rikune.verify.peb import (
+    INIT_THREAD_EPOCH_DEFAULT,
+    PEB_BASE_32,
+    SYNTHETIC_BCRYPT_BASE_32,
+    SYNTHETIC_KERNEL32_BASE_32,
+    SYNTHETIC_NTDLL_BASE_32,
+    setup_windows_peb,
+)
+from rikune.verify.platform_stubs import (
+    RISCV_ABI_ARG_REGS,
+    RISCV_LINUX_SYSCALLS,
+    RISCV_PC_REG,
+    RISCV_RA_REG,
+    RISCV_REG_MAP,
+    RISCV_RET_REG,
+    RISCV_SP_REG,
+    ObjCMsgSendStub,
+    WinApiStubRecorder,
+    build_win32_peb_layout,
+    get_riscv_arch_descriptor,
+    is_riscv_available,
+)
+from rikune.verify.stubs import StubEngine, StubHandler
 from rikune.verify.syscall import LinuxSyscallEngine
 
 PAGE_SIZE = 0x1000
@@ -197,6 +242,33 @@ ARM64_REG_MAP: dict[str, int] = {
     "pc": UC_ARM64_REG_PC,
 }
 
+_ARM64_FULL_REG_MAP: dict[str, int] = {
+    **ARM64_REG_MAP,
+    "x8": UC_ARM64_REG_X8,
+    "x9": UC_ARM64_REG_X9,
+    "x10": UC_ARM64_REG_X10,
+    "x11": UC_ARM64_REG_X11,
+    "x12": UC_ARM64_REG_X12,
+    "x13": UC_ARM64_REG_X13,
+    "x14": UC_ARM64_REG_X14,
+    "x15": UC_ARM64_REG_X15,
+    "x16": UC_ARM64_REG_X16,
+    "x17": UC_ARM64_REG_X17,
+    "x18": UC_ARM64_REG_X18,
+    "x19": UC_ARM64_REG_X19,
+    "x20": UC_ARM64_REG_X20,
+    "x21": UC_ARM64_REG_X21,
+    "x22": UC_ARM64_REG_X22,
+    "x23": UC_ARM64_REG_X23,
+    "x24": UC_ARM64_REG_X24,
+    "x25": UC_ARM64_REG_X25,
+    "x26": UC_ARM64_REG_X26,
+    "x27": UC_ARM64_REG_X27,
+    "x28": UC_ARM64_REG_X28,
+    "x29": UC_ARM64_REG_X29,
+    "fp": UC_ARM64_REG_FP,
+}
+
 ARM32_REG_MAP: dict[str, int] = {
     "r0": UC_ARM_REG_R0,
     "r1": UC_ARM_REG_R1,
@@ -228,6 +300,300 @@ MIPS32_REG_MAP: dict[str, int] = {
     "ra": UC_MIPS_REG_RA,
     "pc": UC_MIPS_REG_PC,
 }
+
+_RISCV_SNAPSHOT_REGS: tuple[str, ...] = (
+    "ra",
+    "sp",
+    "gp",
+    "tp",
+    "t0",
+    "t1",
+    "t2",
+    "s0",
+    "s1",
+    "a0",
+    "a1",
+    "a2",
+    "a3",
+    "a4",
+    "a5",
+    "a6",
+    "a7",
+    "pc",
+)
+
+_EXTENDED_WINAPI_STDCALL_ARGS: dict[str, int] = {
+    "InternetOpenA": 5,
+    "InternetOpenW": 5,
+    "InternetConnectA": 8,
+    "InternetConnectW": 8,
+    "HttpOpenRequestA": 8,
+    "HttpOpenRequestW": 8,
+    "InternetOpenUrlA": 6,
+    "InternetOpenUrlW": 6,
+    "WinHttpOpen": 5,
+    "WinHttpConnect": 4,
+    "WinHttpOpenRequest": 7,
+    "CryptDecrypt": 6,
+    "CryptUnprotectData": 7,
+    "RegOpenKeyExA": 5,
+    "RegOpenKeyExW": 5,
+    "RegQueryValueExA": 6,
+    "RegQueryValueExW": 6,
+}
+
+_OBJC_HEAP_BASE_64 = 0x6000_0100_0000
+_OBJC_HEAP_SIZE = 0x4_0000
+_WIN32_EXTRA_DLLS: tuple[tuple[str, int], ...] = (
+    ("advapi32.dll", 0x7704_0000),
+    ("wininet.dll", 0x7705_0000),
+    ("crypt32.dll", 0x7706_0000),
+)
+
+
+def _riscv_bits(arch: str) -> int | None:
+    a = arch.lower()
+    if a in ("riscv64", "rv64", "riscv64gc"):
+        return 64
+    if a in ("riscv32", "rv32", "riscv32gc"):
+        return 32
+    return None
+
+
+class _RiscvLinuxSyscallEngine:
+    """Linux RISC-V 32/64 `ecall` syscall emulator backed by `RISCV_LINUX_SYSCALLS`."""
+
+    def __init__(
+        self,
+        uc: Uc,
+        *,
+        bits: int,
+        map_range: Callable[[int, int], None],
+        brk_base: int,
+        mmap_base: int,
+    ) -> None:
+        self.uc = uc
+        self.bits = bits
+        self.mask = (1 << bits) - 1
+        self._desc = get_riscv_arch_descriptor(bits)
+        self._map_range = map_range
+        self.brk_cur = brk_base
+        self.mmap_cur = mmap_base
+        self.stdout = bytearray()
+        self.calls: list[dict[str, Any]] = []
+        self.exited: bool = False
+        self.exit_code: int | None = None
+        self._rng_counter = 0
+
+    def install(self) -> None:
+        self.uc.hook_add(UC_HOOK_INTR, self._on_intr)
+
+    def _on_intr(self, emu: Uc, intno: int, _user: Any) -> None:
+        # RISC-V ecall raises EXCP_U_ECALL (8), EXCP_S_ECALL (9), or EXCP_M_ECALL (11).
+        if intno not in (8, 9, 11):
+            return
+        sysno = int(emu.reg_read(self._desc["syscall_num_reg"]))
+        sys_args = [int(emu.reg_read(r)) for r in self._desc["syscall_arg_regs"]]
+        sys_name = RISCV_LINUX_SYSCALLS.get(sysno, f"syscall_{sysno}")
+        ret_val = 0
+
+        if sysno == 64:  # write(fd, buf, count)
+            fd, buf_ptr, count = sys_args[0], sys_args[1], min(sys_args[2], 65536)
+            try:
+                data = bytes(emu.mem_read(buf_ptr, count)) if count > 0 and buf_ptr > 0 else b""
+                if fd in (1, 2):
+                    self.stdout.extend(data)
+                ret_val = len(data)
+            except UcError:
+                ret_val = (-14) & self.mask
+        elif sysno in (93, 94):  # exit / exit_group
+            self.exited = True
+            self.exit_code = sys_args[0] & self.mask
+            if len(self.calls) < 128:
+                self.calls.append(
+                    {"num": sysno, "name": sys_name, "args": sys_args[:1], "ret": self.exit_code}
+                )
+            emu.reg_write(self._desc["syscall_ret_reg"], self.exit_code)
+            emu.emu_stop()
+            return
+        elif sysno == 214:  # brk(addr)
+            req = sys_args[0]
+            if req == 0 or req <= self.brk_cur:
+                ret_val = self.brk_cur
+            else:
+                grow = min(req - self.brk_cur, 16 * 1024 * 1024)
+                with contextlib.suppress(UcError):
+                    self._map_range(self.brk_cur, grow)
+                    self.brk_cur += grow
+                ret_val = self.brk_cur
+        elif sysno == 222:  # mmap(addr, length, ...)
+            req_addr = sys_args[0]
+            length = _align_up(max(PAGE_SIZE, min(sys_args[1] or PAGE_SIZE, 16 * 1024 * 1024)))
+            target = (
+                req_addr
+                if (req_addr and req_addr >= 0x10000 and req_addr % PAGE_SIZE == 0)
+                else self.mmap_cur
+            )
+            with contextlib.suppress(UcError):
+                self._map_range(target, length)
+                if target == self.mmap_cur:
+                    self.mmap_cur += length + PAGE_SIZE
+                ret_val = target
+        elif sysno in (172, 178):  # getpid / gettid
+            ret_val = 1337
+        elif sysno in (174, 175, 176, 177):  # getuid / geteuid / getgid / getegid
+            ret_val = 1000
+        elif sysno == 160:  # uname
+            if sys_args[0] > 0:
+                arch_label = f"riscv{self.bits}".encode()
+                fields = (b"Linux", b"rikune", b"6.1.0", b"#1 SMP", arch_label, b"")
+                uts = b"".join(f.ljust(65, b"\x00")[:65] for f in fields)
+                with contextlib.suppress(UcError):
+                    emu.mem_write(sys_args[0], uts)
+            ret_val = 0
+        elif sysno == 113:  # clock_gettime
+            if sys_args[1] > 0:
+                fmt = "<QQ" if self.bits == 64 else "<II"
+                with contextlib.suppress(UcError):
+                    emu.mem_write(sys_args[1], struct.pack(fmt, 1700000000, 123456789))
+            ret_val = 0
+        elif sysno == 278:  # getrandom
+            buf_ptr, count = sys_args[0], min(sys_args[1], 4096)
+            if buf_ptr > 0 and count > 0:
+                self._rng_counter += 1
+                data = bytes(((self._rng_counter * 31 + i * 17) & 0xFF) for i in range(count))
+                with contextlib.suppress(UcError):
+                    emu.mem_write(buf_ptr, data)
+                ret_val = count
+        elif sysno in (57, 63, 215, 226):  # close, read (EOF), munmap, mprotect
+            ret_val = 0
+        else:
+            ret_val = (-38) & self.mask  # -ENOSYS
+
+        if len(self.calls) < 128:
+            self.calls.append(
+                {"num": sysno, "name": sys_name, "args": sys_args[:3], "ret": ret_val & self.mask}
+            )
+        emu.reg_write(self._desc["syscall_ret_reg"], ret_val & self.mask)
+
+
+def _install_win32_peb(
+    uc: Uc,
+    mapped: list[tuple[int, int]],
+    *,
+    stub_engine: StubEngine | None,
+    image_base: int,
+    stack_base: int,
+    stack_top: int,
+) -> dict[str, int]:
+    """Install 32-bit Win32 PEB/TEB via `build_win32_peb_layout` aligned with synthetic DLL bases."""
+    modules: list[tuple[str, int]] = [
+        ("sample.exe", image_base),
+        ("ntdll.dll", SYNTHETIC_NTDLL_BASE_32),
+        ("kernel32.dll", SYNTHETIC_KERNEL32_BASE_32),
+        ("bcrypt.dll", SYNTHETIC_BCRYPT_BASE_32),
+        *_WIN32_EXTRA_DLLS,
+    ]
+    layout = build_win32_peb_layout(
+        uc,
+        fs_base=PEB_BASE_32,
+        image_base=image_base,
+        modules=modules,
+    )
+    teb_addr = layout["teb_addr"]
+    tls_addr = layout["tls_addr"]
+    if not any(s <= teb_addr and teb_addr + 0x6000 <= e for s, e in mapped):
+        mapped.append((teb_addr, teb_addr + 0x6000))
+    # Keep TEB stack bounds and MSVC TLS init epoch aligned with Unicorn stack.
+    mask32 = 0xFFFF_FFFF
+    with contextlib.suppress(UcError):
+        uc.mem_write(teb_addr + 0x04, struct.pack("<I", stack_top & mask32))
+        uc.mem_write(teb_addr + 0x08, struct.pack("<I", stack_base & mask32))
+        uc.mem_write(tls_addr + 0x100 + 0x18, struct.pack("<I", INIT_THREAD_EPOCH_DEFAULT))
+    if stub_engine is not None and stub_engine.peb_layout is not None:
+        for dll_name, dll_base in _WIN32_EXTRA_DLLS:
+            stub_engine.peb_layout.modules[dll_name] = dll_base
+        stub_engine._modules.sync_layout(stub_engine.peb_layout)
+    return layout
+
+
+def _attach_winapi_recorder(
+    stub_engine: StubEngine,
+    *,
+    is_64: bool,
+    is_stdcall: bool,
+) -> WinApiStubRecorder:
+    """Register extended WinINet/WinHTTP/Crypt32/Advapi32 stubs backed by `WinApiStubRecorder`."""
+    recorder = WinApiStubRecorder(
+        alloc_base=0x6000_0200_0000 if is_64 else 0x6400_0000,
+    )
+
+    def _make_handler(api_name: str, argc: int) -> StubHandler:
+        def _handler(_eng: StubEngine, emu: Uc) -> int:
+            ret = recorder.handle_call(emu, api_name, is_64=is_64)
+            if not is_64 and is_stdcall and argc > 0:
+                with contextlib.suppress(UcError):
+                    esp = int(emu.reg_read(UC_X86_REG_ESP))
+                    ret_bytes = bytes(emu.mem_read(esp, 4))
+                    new_esp = (esp + argc * 4) & 0xFFFF_FFFF
+                    emu.mem_write(new_esp, ret_bytes)
+                    emu.reg_write(UC_X86_REG_ESP, new_esp)
+            return ret
+
+        return _handler
+
+    for api_name, argc in _EXTENDED_WINAPI_STDCALL_ARGS.items():
+        stub_engine.register_stub(api_name, _make_handler(api_name, argc))
+    return recorder
+
+
+def _attach_objc_msgsend_stub(
+    uc: Uc,
+    mapped: list[tuple[int, int]],
+    stub_engine: StubEngine,
+) -> ObjCMsgSendStub:
+    """Wire `_objc_msgSend` / `objc_msgSend` on ARM64 `StubEngine` to `ObjCMsgSendStub`."""
+    _map_range_safe(uc, mapped, _OBJC_HEAP_BASE_64, _OBJC_HEAP_SIZE)
+    objc_stub = ObjCMsgSendStub(
+        stub_addr=stub_engine.stub_base,
+        heap_base=_OBJC_HEAP_BASE_64,
+        heap_size=_OBJC_HEAP_SIZE,
+    )
+
+    def _objc_handler(eng: StubEngine, emu: Uc) -> int:
+        ret = objc_stub.handle_call(emu)
+        if objc_stub.calls:
+            formatted = str(objc_stub.calls[-1].get("formatted", ""))
+            if formatted:
+                eng.stdout.extend((formatted + "\n").encode("utf-8"))
+        return ret
+
+    stub_engine.register_stub("objc_msgSend", _objc_handler)
+    return objc_stub
+
+
+def _enrich_stub_calls_with_objc(
+    stub_calls_payload: dict[str, Any] | None,
+    objc_stub: ObjCMsgSendStub | None,
+) -> None:
+    """Annotate `objc_msgSend` entries in `__stub_calls__` with selector/receiver metadata."""
+    if stub_calls_payload is None or objc_stub is None or not objc_stub.calls:
+        return
+    raw_calls = stub_calls_payload.get("calls")
+    if not isinstance(raw_calls, list):
+        return
+    objc_idx = 0
+    for entry in raw_calls:
+        if not isinstance(entry, dict) or entry.get("symbol") != "objc_msgSend":
+            continue
+        if objc_idx >= len(objc_stub.calls):
+            break
+        rec = objc_stub.calls[objc_idx]
+        objc_idx += 1
+        entry["selector"] = rec.get("selector")
+        entry["self_addr"] = rec.get("self_addr")
+        entry["args"] = rec.get("args")
+        entry["formatted"] = rec.get("formatted")
 
 
 def _align_down(addr: int) -> int:
@@ -265,6 +631,10 @@ def _create_uc(arch: str, endianness: str = "little") -> tuple[Uc, bool]:
         elif a == "mipsel":
             endian = UC_MODE_LITTLE_ENDIAN
         return Uc(UC_ARCH_MIPS, UC_MODE_MIPS32 | endian), False
+    rv_bits = _riscv_bits(a)
+    if rv_bits is not None:
+        desc = get_riscv_arch_descriptor(rv_bits)
+        return Uc(desc["uc_arch"], desc["uc_mode"]), rv_bits == 64
     raise ValueError(f"Unsupported micro-emulation architecture: {arch}")
 
 
@@ -455,6 +825,10 @@ def _prepare_args(
         regs = [UC_MIPS_REG_A0, UC_MIPS_REG_A1, UC_MIPS_REG_A2, UC_MIPS_REG_A3]
         for reg, val in zip(regs, resolved_vals, strict=False):
             uc.reg_write(reg, val & 0xFFFFFFFF)
+    elif (rv_bits := _riscv_bits(a)) is not None:
+        mask = (1 << rv_bits) - 1
+        for reg, val in zip(RISCV_ABI_ARG_REGS, resolved_vals, strict=False):
+            uc.reg_write(reg, int(val) & mask)
     elif a in ("x86", "i386", "ia32"):
         # cdecl: push args right-to-left above return address (caller pushes ret sentinel after).
         for val in reversed(resolved_vals):
@@ -481,6 +855,13 @@ def _snapshot_registers(uc: Uc, arch: str) -> tuple[dict[str, int], int | None]:
     if a in ("mips", "mips32", "mipsel", "mipsbe"):
         regs = {name: int(uc.reg_read(rid)) for name, rid in MIPS32_REG_MAP.items()}
         return regs, regs["v0"]
+    if _riscv_bits(a) is not None and is_riscv_available():
+        regs = {
+            name: int(uc.reg_read(RISCV_REG_MAP[name]))
+            for name in _RISCV_SNAPSHOT_REGS
+            if name in RISCV_REG_MAP
+        }
+        return regs, regs.get("a0")
     return {}, None
 
 
@@ -498,7 +879,9 @@ def _reg_map_for_arch(arch: str) -> dict[str, int]:
         return ARM32_REG_MAP
     if a in ("mips", "mips32", "mipsel", "mipsbe"):
         return MIPS32_REG_MAP
-    return ARM64_REG_MAP
+    if _riscv_bits(a) is not None:
+        return RISCV_REG_MAP
+    return _ARM64_FULL_REG_MAP
 
 
 def _read_pc(uc: Uc, arch: str) -> int:
@@ -511,6 +894,8 @@ def _read_pc(uc: Uc, arch: str) -> int:
         return int(uc.reg_read(UC_ARM_REG_PC))
     if a in ("mips", "mips32", "mipsel", "mipsbe"):
         return int(uc.reg_read(UC_MIPS_REG_PC))
+    if _riscv_bits(a) is not None:
+        return int(uc.reg_read(RISCV_PC_REG))
     return int(uc.reg_read(UC_ARM64_REG_PC))
 
 
@@ -532,6 +917,10 @@ def _disasm_one(uc: Uc, arch: str, pc: int, endianness: str = "little") -> str |
         read_len = 4
     elif a in ("mips", "mips32", "mipsel", "mipsbe"):
         cs = Cs(CS_ARCH_MIPS, CS_MODE_MIPS32 | cs_end)
+        read_len = 4
+    elif (rv_bits := _riscv_bits(a)) is not None and is_riscv_available():
+        desc = get_riscv_arch_descriptor(rv_bits)
+        cs = Cs(desc["cs_arch"], desc["cs_mode"])
         read_len = 4
     else:
         return None
@@ -635,6 +1024,12 @@ def _apply_code_hook_override(
             emu.reg_write(UC_MIPS_REG_V0, ret_val & 0xFFFF_FFFF)
             emu.reg_write(UC_MIPS_REG_PC, ret_addr)
             return ret_addr
+        if (rv_bits := _riscv_bits(a)) is not None:
+            mask = (1 << rv_bits) - 1
+            ret_addr = int(emu.reg_read(RISCV_RA_REG))
+            emu.reg_write(RISCV_RET_REG, ret_val & mask)
+            emu.reg_write(RISCV_PC_REG, ret_addr)
+            return ret_addr
         ret_addr = int(emu.reg_read(UC_ARM64_REG_LR))
         emu.reg_write(UC_ARM64_REG_X0, ret_val & 0xFFFF_FFFF_FFFF_FFFF)
         emu.reg_write(UC_ARM64_REG_PC, ret_addr)
@@ -651,6 +1046,8 @@ def _apply_code_hook_override(
             emu.reg_write(UC_ARM_REG_PC, target)
         elif a in ("mips", "mips32", "mipsel", "mipsbe"):
             emu.reg_write(UC_MIPS_REG_PC, target)
+        elif _riscv_bits(a) is not None:
+            emu.reg_write(RISCV_PC_REG, target)
         else:
             emu.reg_write(UC_ARM64_REG_PC, target)
         return target
@@ -1098,6 +1495,10 @@ def _setup_call_frame(
     elif arch_l in ("mips", "mips32", "mipsel", "mipsbe"):
         uc.reg_write(UC_MIPS_REG_SP, sp)
         uc.reg_write(UC_MIPS_REG_RA, sentinel)
+    elif (rv_bits := _riscv_bits(arch_l)) is not None:
+        mask = (1 << rv_bits) - 1
+        uc.reg_write(RISCV_SP_REG, sp & mask)
+        uc.reg_write(RISCV_RA_REG, sentinel & mask)
 
     reg_table = _reg_map_for_arch(arch)
     for rname, rval in (registers or {}).items():
@@ -1135,6 +1536,16 @@ def emulate_function(
     """Micro-emulate a function inside an isolated Unicorn CPU context mapped from the real binary."""
     arch = arch_override or metadata.arch
     arch_l = arch.lower()
+    # Keep LIEF owner (e.g. MachO.FatBinary) alive across segment loading & stub installation.
+    _lief_owner, parsed_bin = _parse_binary_with_owner(sample_path, metadata)
+    if (
+        arch_override is None
+        and arch_l in ("riscv", "riscv32")
+        and isinstance(parsed_bin, lief.ELF.Binary)
+        and parsed_bin.header.identity_class == lief.ELF.Header.CLASS.ELF64
+    ):
+        arch = "riscv64"
+        arch_l = "riscv64"
     cc = calling_convention or (
         "win64"
         if metadata.file_format == "pe" and arch_l in ("x86_64", "amd64", "x64")
@@ -1143,8 +1554,6 @@ def emulate_function(
         else "sysv"
     )
     uc, is_64 = _create_uc(arch, metadata.endianness)
-    # Keep LIEF owner (e.g. MachO.FatBinary) alive across segment loading & stub installation.
-    _lief_owner, parsed_bin = _parse_binary_with_owner(sample_path, metadata)
     mapped = _load_binary_segments(uc, sample_path, metadata, parsed=parsed_bin, is_64=is_64)
 
     stack_base = STACK_BASE if is_64 else STACK_BASE_32
@@ -1158,22 +1567,38 @@ def emulate_function(
     heap_cursor = heap_base
     img_base = metadata.image_base or (0x0000_0001_4000_0000 if is_64 else 0x0040_0000)
 
-    syscall_engine: LinuxSyscallEngine | None = None
+    syscall_engine: LinuxSyscallEngine | _RiscvLinuxSyscallEngine | None = None
+    rv_bits = _riscv_bits(arch_l)
     if metadata.file_format in ("elf", "raw"):
-        brk_base = (heap_base + HEAP_SIZE + 0x10_000) if is_64 else (heap_base + HEAP_SIZE + 0x10_000)
+        brk_base = heap_base + HEAP_SIZE + 0x10_000
         mmap_base = brk_base + 0x100_0000
-        syscall_engine = LinuxSyscallEngine(
-            uc,
-            arch=arch,
-            is_64=is_64,
-            endianness=metadata.endianness,
-            map_range=lambda start, size: _map_range_safe(uc, mapped, start, size),
-            brk_base=brk_base,
-            mmap_base=mmap_base,
-        )
-        syscall_engine.install()
+        if rv_bits is not None:
+            syscall_engine = _RiscvLinuxSyscallEngine(
+                uc,
+                bits=rv_bits,
+                map_range=lambda start, size: _map_range_safe(uc, mapped, start, size),
+                brk_base=brk_base,
+                mmap_base=mmap_base,
+            )
+            syscall_engine.install()
+        else:
+            syscall_engine = LinuxSyscallEngine(
+                uc,
+                arch=arch,
+                is_64=is_64,
+                endianness=metadata.endianness,
+                map_range=lambda start, size: _map_range_safe(uc, mapped, start, size),
+                brk_base=brk_base,
+                mmap_base=mmap_base,
+            )
+            syscall_engine.install()
+
+    is_win32_x86 = arch_l in ("x86", "i386", "ia32")
+    want_peb = setup_peb or (metadata.file_format == "pe" and is_win32_x86 and enable_stubs)
 
     stub_engine: StubEngine | None = None
+    winapi_recorder: WinApiStubRecorder | None = None
+    objc_stub: ObjCMsgSendStub | None = None
     if enable_stubs and arch_l in ("x86_64", "amd64", "x64", "x86", "i386", "ia32", "arm64", "aarch64"):
         stub_engine = StubEngine(
             uc,
@@ -1185,12 +1610,29 @@ def emulate_function(
             map_range=lambda start, size: _map_range_safe(uc, mapped, start, size),
             image_base=img_base,
         )
-        if setup_peb and _is_x86_family(arch):
+        if _is_x86_family(arch):
+            winapi_recorder = _attach_winapi_recorder(
+                stub_engine,
+                is_64=is_64,
+                is_stdcall=is_win32_x86,
+            )
+        if arch_l in ("arm64", "aarch64"):
+            objc_stub = _attach_objc_msgsend_stub(uc, mapped, stub_engine)
+        if want_peb and _is_x86_family(arch):
             stub_engine.setup_peb(
                 image_base=img_base,
                 stack_base=stack_base,
                 stack_top=stack_base + STACK_SIZE,
             )
+            if is_win32_x86:
+                _install_win32_peb(
+                    uc,
+                    mapped,
+                    stub_engine=stub_engine,
+                    image_base=img_base,
+                    stack_base=stack_base,
+                    stack_top=stack_base + STACK_SIZE,
+                )
         stub_engine.install_binary_imports(parsed_bin, metadata)
         if manual_iat_map:
             ptr_fmt = "<Q" if is_64 else "<I"
@@ -1202,7 +1644,7 @@ def emulate_function(
                     _map_range_safe(uc, mapped, slot_addr_i, ptr_sz)
                     uc.mem_write(slot_addr_i, struct.pack(ptr_fmt, slot_target))
                     stub_engine.patched_imports[api_name] = slot_target
-    elif setup_peb and _is_x86_family(arch):
+    elif want_peb and _is_x86_family(arch):
         setup_windows_peb(
             uc,
             is_64=is_64,
@@ -1211,6 +1653,15 @@ def emulate_function(
             stack_base=stack_base,
             stack_top=stack_base + STACK_SIZE,
         )
+        if is_win32_x86:
+            _install_win32_peb(
+                uc,
+                mapped,
+                stub_engine=None,
+                image_base=img_base,
+                stack_base=stack_base,
+                stack_top=stack_base + STACK_SIZE,
+            )
 
     _apply_write_memory(uc, mapped, write_memory)
 
@@ -1390,6 +1841,8 @@ def emulate_function(
             arg_names = ("rcx", "rdx", "r8", "r9") if cc == "win64" else ("rdi", "rsi", "rdx", "rcx", "r8", "r9")
         elif arch_l in ("arm64", "aarch64"):
             arg_names = ("x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7")
+        elif _riscv_bits(arch_l) is not None:
+            arg_names = ("a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7")
         else:
             arg_names = ()
         for i, rname in enumerate(arg_names):
@@ -1469,7 +1922,20 @@ def emulate_function(
             }
         stub_calls_payload = _build_stub_calls_payload(stub_engine, max_calls=200)
         if stub_calls_payload is not None:
+            _enrich_stub_calls_with_objc(stub_calls_payload, objc_stub)
             mem_reads["__stub_calls__"] = stub_calls_payload
+
+    if winapi_recorder is not None and winapi_recorder.calls:
+        mem_reads["__winapi_stubs__"] = {
+            **winapi_recorder.summary(),
+            "calls": list(winapi_recorder.calls[:200]),
+        }
+
+    if objc_stub is not None and objc_stub.calls:
+        mem_reads["__objc_calls__"] = {
+            "count": len(objc_stub.calls),
+            "calls": list(objc_stub.calls[:200]),
+        }
 
     if smc_oep_entry is not None:
         mem_reads["__smc_oep__"] = smc_oep_entry
@@ -1568,18 +2034,32 @@ def emulate_bytes(
     heap_cursor, sp, allocated_ptrs = _prepare_args(uc, arch, cc, args or [], heap_base, sp)
 
     brk_base = heap_base + HEAP_SIZE + 0x10_000
-    syscall_engine = LinuxSyscallEngine(
-        uc,
-        arch=arch,
-        is_64=is_64,
-        endianness=endianness,
-        map_range=lambda start, size: _map_range_safe(uc, mapped, start, size),
-        brk_base=brk_base,
-        mmap_base=brk_base + 0x100_0000,
-    )
+    rv_bits = _riscv_bits(arch_l)
+    syscall_engine: LinuxSyscallEngine | _RiscvLinuxSyscallEngine
+    if rv_bits is not None:
+        syscall_engine = _RiscvLinuxSyscallEngine(
+            uc,
+            bits=rv_bits,
+            map_range=lambda start, size: _map_range_safe(uc, mapped, start, size),
+            brk_base=brk_base,
+            mmap_base=brk_base + 0x100_0000,
+        )
+    else:
+        syscall_engine = LinuxSyscallEngine(
+            uc,
+            arch=arch,
+            is_64=is_64,
+            endianness=endianness,
+            map_range=lambda start, size: _map_range_safe(uc, mapped, start, size),
+            brk_base=brk_base,
+            mmap_base=brk_base + 0x100_0000,
+        )
     syscall_engine.install()
 
+    is_win32_x86 = arch_l in ("x86", "i386", "ia32")
     stub_engine: StubEngine | None = None
+    winapi_recorder: WinApiStubRecorder | None = None
+    objc_stub: ObjCMsgSendStub | None = None
     if enable_stubs and arch_l in ("x86_64", "amd64", "x64", "x86", "i386", "ia32", "arm64", "aarch64"):
         stub_engine = StubEngine(
             uc,
@@ -1591,12 +2071,29 @@ def emulate_bytes(
             map_range=lambda start, size: _map_range_safe(uc, mapped, start, size),
             image_base=base_address,
         )
+        if _is_x86_family(arch):
+            winapi_recorder = _attach_winapi_recorder(
+                stub_engine,
+                is_64=is_64,
+                is_stdcall=is_win32_x86,
+            )
+        if arch_l in ("arm64", "aarch64"):
+            objc_stub = _attach_objc_msgsend_stub(uc, mapped, stub_engine)
         if setup_peb and _is_x86_family(arch):
             stub_engine.setup_peb(
                 image_base=base_address,
                 stack_base=stack_base,
                 stack_top=stack_base + STACK_SIZE,
             )
+            if is_win32_x86:
+                _install_win32_peb(
+                    uc,
+                    mapped,
+                    stub_engine=stub_engine,
+                    image_base=base_address,
+                    stack_base=stack_base,
+                    stack_top=stack_base + STACK_SIZE,
+                )
         ptr_fmt = "<Q" if is_64 else "<I"
         ptr_sz = 8 if is_64 else 4
         for slot_addr, sym_name in (stub_imports or {}).items():
@@ -1613,6 +2110,15 @@ def emulate_bytes(
             stack_base=stack_base,
             stack_top=stack_base + STACK_SIZE,
         )
+        if is_win32_x86:
+            _install_win32_peb(
+                uc,
+                mapped,
+                stub_engine=None,
+                image_base=base_address,
+                stack_base=stack_base,
+                stack_top=stack_base + STACK_SIZE,
+            )
 
     _apply_write_memory(uc, mapped, write_memory)
 
@@ -1635,6 +2141,10 @@ def emulate_bytes(
     elif arch_l in ("mips", "mips32", "mipsel", "mipsbe"):
         uc.reg_write(UC_MIPS_REG_SP, sp)
         uc.reg_write(UC_MIPS_REG_RA, sentinel)
+    elif rv_bits is not None:
+        mask = (1 << rv_bits) - 1
+        uc.reg_write(RISCV_SP_REG, sp & mask)
+        uc.reg_write(RISCV_RA_REG, sentinel & mask)
 
     reg_table = _reg_map_for_arch(arch)
     if stub_engine is not None and stub_registers:
@@ -1775,7 +2285,20 @@ def emulate_bytes(
             }
         stub_calls_payload = _build_stub_calls_payload(stub_engine, max_calls=200)
         if stub_calls_payload is not None:
+            _enrich_stub_calls_with_objc(stub_calls_payload, objc_stub)
             mem_reads["__stub_calls__"] = stub_calls_payload
+
+    if winapi_recorder is not None and winapi_recorder.calls:
+        mem_reads["__winapi_stubs__"] = {
+            **winapi_recorder.summary(),
+            "calls": list(winapi_recorder.calls[:200]),
+        }
+
+    if objc_stub is not None and objc_stub.calls:
+        mem_reads["__objc_calls__"] = {
+            "count": len(objc_stub.calls),
+            "calls": list(objc_stub.calls[:200]),
+        }
 
     if smc_oep_entry is not None:
         mem_reads["__smc_oep__"] = smc_oep_entry

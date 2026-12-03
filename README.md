@@ -19,8 +19,8 @@
   <a href="./LICENSE">
     <img src="https://img.shields.io/badge/license-MIT-22c55e" alt="License MIT" />
   </a>
-  <a href="#tool-surface-48-primitives">
-    <img src="https://img.shields.io/badge/MCP%20%26%20CLI-48%20Primitives-8b5cf6" alt="48 Primitives" />
+  <a href="#tool-surface-51-primitives">
+    <img src="https://img.shields.io/badge/MCP%20%26%20CLI-51%20Primitives-8b5cf6" alt="51 Primitives" />
   </a>
 </p>
 
@@ -45,7 +45,7 @@
 | Mode | Best For | How You Use It |
 | :--- | :--- | :--- |
 | **🖥️ Standalone CLI** | Engineers, auditors, automation pipelines | `rikune triage`, `rikune decompile --lift --deobf`, `rikune types`, `rikune macho-meta`, `rikune bundle`, `rikune wasm`, `rikune diff --audit` (`--json` everywhere) |
-| **🤖 MCP Server** | Claude Code, VS Code Copilot, Cursor | Run `rikune mcp --transport stdio` to expose **48 real executable primitives** + `static_triage` smart `recommended_next_steps` + `tool_search` + Prompts + Resources |
+| **🤖 MCP Server** | Claude Code, VS Code Copilot, Cursor | Run `rikune mcp --transport stdio` to expose **51 real executable primitives** + Microkernel `plugin_manage` + `static_triage` smart `recommended_next_steps` + Prompts + Resources |
 | **🔌 IDE & Runtime Bridges** | Working alongside IDA Pro, Ghidra, or Frida | Pull live decompilation from IDA/Ghidra GUI, verify in Unicorn/Z3, and push `[VERIFIED]` symbols, C structs, and runtime captures straight back |
 
 ### Built for 6 Real-World Domains (Zero Venv · Zero Mandatory Node/JDK/Docker)
@@ -57,7 +57,7 @@
 | **🌐 Web, Frontend & Desktop Bundles** | Pure-Python **WebAssembly 1.0** WAT disassembler + offline stack-machine interpreter (`rikune wasm`); zero-Node safe **JS deobfuscator** (proxy folding, switch-while unflattening, business API extraction); **Electron ASAR** & **PyInstaller** unpacker (`rikune bundle`) |
 | **📡 Protocols & Embedded Firmware** | Schema-less **Protobuf**, TLV framing, **PCAP/PCAPNG** inspection (`rikune protocol`); **SquashFS / U-Boot uImage / FDT / CPIO** carving; **ARM32 / MIPS32 / RISC-V** disassembly & emulation |
 | **🛡️ Security Auditing & Patch Review** | **Whole-binary semantic patch triage** (`rikune diff --audit`), **multi-binary project cross-linking** (`rikune link-project`), static source-to-sink **data-flow & remediation auditing** (`rikune taint-audit`), coverage-guided **Unicorn micro-fuzzing**, and **HTML/Markdown evidence reports** (`rikune report`) |
-| **🔍 Threat & Malware Forensics** | Win32/Win64 PEB/TEB, **API-hash resolution** (ROR13/DJB2/CRC32/FNV-1a/SDBM), Heaven's Gate / direct & indirect NT syscalls, Linux inline `syscall` detection, **SMC/OEP unpacking**, **VM trace slicing** (`rikune trace-slice`), and **`yara-x`-validated YARA rule synthesis** |
+| **🔍 Threat, AI Supply-Chain & Kernel Forensics** | Win32/Win64 PEB/TEB & API hashing, Linux inline `syscall`, **SMC/OEP unpacking**, **VM trace slicing**; read-only **AI model auditing** (PyTorch/Pickle, Safetensors, GGUF SSTI, ONNX); **Linux eBPF/BTF, LLVM Bitcode & CUDA Fatbin/PTX**; plus **Microkernel plugins** (`~/.rikune/plugins/*.py` & `entry_points`) |
 
 ---
 
@@ -198,20 +198,20 @@ rikune export ./target.exe --format ida -o apply_symbols.py   # ida | ghidra | r
 
 ---
 
-## Tool Surface (48 Primitives)
+## Tool Surface (51 Primitives + Microkernel Plugins)
 
-All 48 MCP tools are real executable primitives (zero stubs), accompanied by **3 MCP Prompts** (`triage-binary`, `decrypt-and-verify`, `diff-security-patch`) and **3 read-only MCP Resources** (`rikune://status`, `rikune://samples`, `rikune://sample/{sha256}/report.md`).
+All 51 MCP tools are real executable primitives (zero stubs), accompanied by **3 MCP Prompts** (`triage-binary`, `decrypt-and-verify`, `diff-security-patch`), **3 read-only MCP Resources** (`rikune://status`, `rikune://samples`, `rikune://sample/{sha256}/report.md`), and a **Microkernel Plugin Registry** (`~/.rikune/plugins/*.py` + `rikune.plugins` entry points) so custom formats, backends, and Unicorn stubs extend Rikune with zero tool bloat.
 
 <details>
-<summary><strong>Expand full 48-tool matrix</strong></summary>
+<summary><strong>Expand full 51-tool matrix</strong></summary>
 
 | Group | Tools |
 | :--- | :--- |
 | **Workspace & Lineage (6)** | `engine_status`, `sample_open`, `sample_list`, `sample_derive`, `sample_lineage`, `unpack_sample` |
-| **Static, Win/macOS, Bundles, Mobile, WASM, JS, Protocol & Reports (17)** | `static_triage`, `strings_search`, `memory_read`, `bytes_search`, `data_xrefs`, `carve_payloads`, `binary_patch`, `yara_scan`, `disassemble_bytes`, `win_inspect`, `macho_inspect`, `bundle_inspect`, `managed_inspect`, `js_deobfuscate`, `protocol_inspect`, `wasm_inspect`, `audit_report` |
+| **Static, Win/macOS, Bundles, AI, Kernel/GPU, Mobile, WASM, JS, Protocol & Reports (19)** | `static_triage`, `strings_search`, `memory_read`, `bytes_search`, `data_xrefs`, `carve_payloads`, `binary_patch`, `yara_scan`, `disassemble_bytes`, `win_inspect`, `macho_inspect`, `bundle_inspect`, `ai_inspect`, `kernel_ir_inspect`, `managed_inspect`, `js_deobfuscate`, `protocol_inspect`, `wasm_inspect`, `audit_report` |
 | **Code, Graph, Types, OLLVM Deobf, Linking & Audit (12)** | `functions_list`, `call_graph_slice`, `function_decompile`, `function_xrefs`, `function_cfg`, `deobf_cfg`, `recover_types`, `link_project`, `taint_audit`, `binary_diff`, `annotate_symbol`, `export_annotations` |
 | **Verification, VM Slice, JNI, Fuzzing & Crypto (10)** | `emulate_function`, `emulate_trace`, `slice_trace`, `emulate_batch_decrypt`, `emulate_jni`, `microfuzz_function`, `resolve_api_hashes`, `solve_symbolic`, `solve_z3`, `crypto_transform` |
-| **Discovery & Async (3)** | `tool_search`, `job_manage`, `artifact_read` |
+| **Microkernel Plugins, Discovery & Async (4)** | `plugin_manage`, `tool_search`, `job_manage`, `artifact_read` |
 
 </details>
 

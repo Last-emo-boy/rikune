@@ -1,5 +1,25 @@
 # Changelog
 
+## 2.7.0 — Microkernel Plugin Architecture, AI Model Security Auditor, eBPF/BTF/LLVM/CUDA Inspector & RISC-V/Win32/ObjC Native Emulation
+
+Zero new external dependencies — pure Python + existing cross-platform wheels, evolving Rikune into a **Microkernel + Lightweight Plugin Engine** (**51 real executable MCP/CLI primitives**):
+
+- **Microkernel + Lightweight Plugin Registry (`core/plugins.py`, CLI `rikune plugins`, MCP `plugin_manage`)**:
+  - Added 4 declarative `@runtime_checkable` protocols: `InspectorPlugin`, `BackendPlugin`, `StubPlugin`, and `ToolPlugin`.
+  - PyInstaller-safe static built-in registration for core domain inspectors (`win_malware`, `macho_meta`, `app_bundle`, `ai_artifact`, `kernel_ir`, `protocol`, `js_deobf`), plus zero-dep external discovery via `importlib.metadata.entry_points(group="rikune.plugins")` and `~/.rikune/plugins/*.py` drop-ins.
+  - Strict trust boundary (never scans CWD or sample directories; kill switch `RIKUNE_DISABLE_PLUGINS=1`), per-plugin fault isolation, automatic `static_triage` hook integration, and `rikune plugins scaffold` template generator.
+- **Zero-Dep AI/ML Model & Supply-Chain Security Auditor (`static/ai_artifact.py`, CLI `rikune ai-inspect`, MCP `ai_inspect`, auto-routed in `static_triage`)**:
+  - Read-only `pickletools.genops` static bytecode auditor for Python Pickle & PyTorch ZIP checkpoints (AST-verified zero `pickle`/`eval`/`exec` calls) catching dangerous globals (`os.system`, `subprocess.*`, `builtins.eval`, etc.).
+  - Pure-Python **Safetensors**, **GGUF v2/v3** (including `tokenizer.chat_template` Jinja2 SSTI detection), and **ONNX** (opset/op histogram, custom op domains, `external_data` path-traversal detection) parsers.
+- **Zero-Dep Kernel, Cloud-Native & Accelerator Bytecode Inspector (`static/kernel_ir.py`, CLI `rikune kernel-ir`, MCP `kernel_ir_inspect`, auto-routed in `static_triage`)**:
+  - Pure-Python **Linux eBPF ELF (`EM_BPF`)** ISA disassembler (~85 Linux BPF helper names + privileged helper findings) and full **`.BTF`** type-graph walker.
+  - **LLVM Bitcode (`.bc`)** raw/wrapper parser and **CUDA Fatbin (`0xBA55ED50`, standalone & embedded `.nv_fatbin`) / PTX** inspector with zlib/LZ4 decompression, `sm_XX` extraction, and GPU kernel name recovery.
+- **Native RISC-V / Win32 PEB / macOS `objc_msgSend` Emulation & Clang OLLVM Hardening (`verify/unicorn_emu.py`, `graph/deobf_cfg.py`)**:
+  - Wired **RISC-V 32/64** (`UC_ARCH_RISCV` + Linux `ecall`), **Win32 x86 PEB/TEB + WinINet/WinHTTP/Crypt32/Advapi32** IOC recording, and **macOS ARM64 `_objc_msgSend`** Foundation stubs directly into `emulate_function`.
+  - Hardened `deobf_cfg.py` for prologue-hoisted 32-bit state constants, shared latch blocks, and `in_degree >= 2` varying-register dispatchers.
+- **Packaging & Repository Hygiene**:
+  - Added Homebrew formula (`packaging/homebrew/rikune.rb`), Scoop manifest (`packaging/scoop/rikune.json`), and Python v2 `.github/dependabot.yml`; cleaned 22 obsolete legacy v1 remote branches.
+
 ## 2.6.0 — Struct Recovery, Whole-Binary Patch Audit, Multi-Binary Linking, Static Taint Audit, VM Trace Slicing, RISC-V/Win32/ObjC Stubs & Evidence Reports
 
 Zero new external dependencies — pure Python + existing cross-platform wheels, expanding Rikune to **48 real executable MCP/CLI primitives**:

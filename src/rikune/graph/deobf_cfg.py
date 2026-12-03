@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -1037,6 +1038,17 @@ class _DispatchCmpInfo:
     const_val: int
     branch_mnem: str
     reloaded_from_slot: bool = False
+    local_consts: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _SharedLatch:
+    """Pure pre-dispatcher trampoline or shared latch storing a state reg into a stack slot."""
+
+    addr: int
+    target: int
+    src_reg: str | None
+    dst_slot: str | None
 
 
 @dataclass
@@ -1061,6 +1073,226 @@ class _ConstVal:
 _StateExpr = _ConstVal | _CondVal
 
 
+def _single_successor(blk: BasicBlock) -> int | None:
+    """Return the sole outgoing target of `blk` (either jump or fallthrough), or `None`."""
+    if blk.jump_target is not None and blk.fail_target is None:
+        return blk.jump_target
+    if blk.fail_target is not None and blk.jump_target is None:
+        return blk.fail_target
+    return None
+
+
+def _extract_block_written_regs(insns: list[ParsedInsn]) -> set[str]:
+    """Return canonical registers written (or clobbered by calls) inside a block."""
+    written: set[str] = set()
+    for ins in insns:
+        mnem = ins.mnemonic
+        ops = ins.operands
+        if not mnem or mnem in _NOP_MNEMS or mnem in _UNCOND_JMP_MNEMS or mnem in _ALL_COND_BRANCHES or mnem in _RET_MNEMS:
+            continue
+        if mnem in _CALL_MNEMS:
+            written.update(_CALLER_SAVED_ARM64 if mnem in ("bl", "blr") else _CALLER_SAVED_X86)
+            continue
+        if mnem in ("cmp", "cmpl", "cmpq", "cmpw", "cmpb", "test", "testl", "testq", "testw", "testb", "tst", "str", "stur", "stp", "push"):
+            continue
+        if mnem == "ldp" and len(ops) >= 2:
+            r1 = _canon_reg(ops[0])
+            r2 = _canon_reg(ops[1])
+            if r1 is not None and r1 != "xzr":
+                written.add(r1)
+            if r2 is not None and r2 != "xzr":
+                written.add(r2)
+            continue
+        if ops:
+            dst_reg = _canon_reg(ops[0])
+            if dst_reg is not None and dst_reg != "xzr":
+                written.add(dst_reg)
+    return written
+
+
+def _extract_prologue_consts(
+    entry_addr: int,
+    blocks_by_addr: dict[int, BasicBlock],
+    parsed_blocks: dict[int, list[ParsedInsn]],
+    preds: dict[int, set[int]],
+) -> tuple[dict[str, int], set[int]]:
+    """Collect constant registers defined in the straight-line function prologue."""
+    consts: dict[str, int] = {}
+    prologue_blocks: set[int] = set()
+    cur: int | None = entry_addr
+
+    while cur is not None and cur in blocks_by_addr and cur not in prologue_blocks:
+        if cur != entry_addr and len(preds[cur]) != 1:
+            break
+        prologue_blocks.add(cur)
+        for ins in parsed_blocks[cur]:
+            mnem = ins.mnemonic
+            ops = ins.operands
+            if not mnem or mnem in _NOP_MNEMS or mnem in _UNCOND_JMP_MNEMS:
+                continue
+            if mnem in _CALL_MNEMS:
+                clobbered = _CALLER_SAVED_ARM64 if mnem in ("bl", "blr") else _CALLER_SAVED_X86
+                for r in clobbered:
+                    consts.pop(r, None)
+                continue
+            if mnem in ("mov", "movl", "movq", "movw", "movb") and len(ops) >= 2:
+                dst_reg = _canon_reg(ops[0])
+                if dst_reg is not None and dst_reg != "xzr":
+                    imm = _parse_imm(ops[1])
+                    src_reg = _canon_reg(ops[1])
+                    if imm is not None:
+                        consts[dst_reg] = _norm_state_const(imm)
+                    elif src_reg is not None and src_reg in _ZERO_REGS:
+                        consts[dst_reg] = 0
+                    elif src_reg is not None and src_reg in consts:
+                        consts[dst_reg] = consts[src_reg]
+                    else:
+                        consts.pop(dst_reg, None)
+                continue
+            if mnem in ("movz", "movn", "movk") and len(ops) >= 2:
+                dst_reg = _canon_reg(ops[0])
+                imm = _parse_imm(ops[1])
+                if dst_reg is not None and dst_reg != "xzr" and imm is not None:
+                    shift = _parse_arm_shift(ops, 2)
+                    bits = _REG_BITS.get(ops[0].strip().lower(), 32)
+                    mask = (1 << bits) - 1
+                    if mnem == "movz":
+                        consts[dst_reg] = (imm << shift) & mask
+                    elif mnem == "movn":
+                        consts[dst_reg] = (~(imm << shift)) & mask
+                    else:
+                        prev = consts.get(dst_reg, 0)
+                        consts[dst_reg] = (
+                            (prev & ~(0xFFFF << shift)) | ((imm & 0xFFFF) << shift)
+                        ) & mask
+                elif dst_reg is not None:
+                    consts.pop(dst_reg, None)
+                continue
+            if mnem in ("xor", "xorl", "xorq", "eor") and len(ops) >= 2:
+                dst_reg = _canon_reg(ops[0])
+                lhs_op, rhs_op = (ops[0], ops[1]) if len(ops) == 2 else (ops[1], ops[2])
+                if dst_reg is not None and dst_reg != "xzr":
+                    l_reg = _canon_reg(lhs_op)
+                    r_reg = _canon_reg(rhs_op)
+                    if (
+                        l_reg is not None
+                        and l_reg == r_reg
+                        and lhs_op.strip().lower() == rhs_op.strip().lower()
+                    ):
+                        consts[dst_reg] = 0
+                    else:
+                        consts.pop(dst_reg, None)
+                continue
+            if mnem in ("orr", "or") and len(ops) >= 3:
+                dst_reg = _canon_reg(ops[0])
+                src_reg = _canon_reg(ops[1])
+                imm = _parse_imm(ops[2])
+                if dst_reg is not None and dst_reg != "xzr":
+                    if src_reg is not None and src_reg in _ZERO_REGS and imm is not None:
+                        consts[dst_reg] = _norm_state_const(imm)
+                    elif src_reg is not None and src_reg in consts and imm is not None:
+                        consts[dst_reg] = _norm_state_const(consts[src_reg] | imm)
+                    else:
+                        consts.pop(dst_reg, None)
+                continue
+            if mnem in ("cmp", "cmpl", "cmpq", "test", "testl", "testq", "tst", "str", "stur", "stp", "push"):
+                continue
+            if mnem == "ldp" and len(ops) >= 2:
+                for op in ops[:2]:
+                    ldp_reg = _canon_reg(op)
+                    if ldp_reg is not None:
+                        consts.pop(ldp_reg, None)
+                continue
+            if ops:
+                dst_reg = _canon_reg(ops[0])
+                if dst_reg is not None:
+                    consts.pop(dst_reg, None)
+
+        blk = blocks_by_addr[cur]
+        cur = _single_successor(blk)
+
+    return consts, prologue_blocks
+
+
+def _compute_invariant_consts_for_hub(
+    hub_addr: int,
+    prologue_consts: Mapping[str, int],
+    prologue_blocks: set[int],
+    written_by_block: Mapping[int, set[str]],
+    preds: Mapping[int, set[int]],
+) -> dict[str, int]:
+    """Return prologue constants never overwritten on any path reaching `hub_addr`."""
+    if not prologue_consts:
+        return {}
+    can_reach_hub: set[int] = set()
+    queue: deque[int] = deque([hub_addr])
+    while queue:
+        cur = queue.popleft()
+        if cur in can_reach_hub or cur in prologue_blocks:
+            continue
+        can_reach_hub.add(cur)
+        for p in preds.get(cur, ()):
+            if p not in can_reach_hub and p not in prologue_blocks:
+                queue.append(p)
+
+    loop_written: set[str] = set()
+    for b_addr in can_reach_hub:
+        loop_written.update(written_by_block.get(b_addr, ()))
+
+    return {reg: val for reg, val in prologue_consts.items() if reg not in loop_written}
+
+
+def _parse_shared_latch(
+    blk: BasicBlock,
+    insns: list[ParsedInsn],
+) -> _SharedLatch | None:
+    """Detect a pure pre-dispatcher jump/load or shared state-store latch (`str reg, [slot]; b disp`)."""
+    target = _single_successor(blk)
+    if target is None:
+        return None
+    if _parse_dispatch_header_load(blk, insns) is not None:
+        return _SharedLatch(addr=blk.address, target=target, src_reg=None, dst_slot=None)
+
+    reg_origin: dict[str, str] = {}
+    stored_reg: str | None = None
+    stored_slot: str | None = None
+
+    for ins in insns:
+        mnem = ins.mnemonic
+        ops = ins.operands
+        if not mnem or mnem in _NOP_MNEMS or mnem in _UNCOND_JMP_MNEMS:
+            continue
+        if mnem in ("str", "stur") and len(ops) >= 2:
+            src_reg = _canon_reg(ops[0])
+            dst_slot = _canon_mem_slot(ops[1])
+            if src_reg is None or dst_slot is None or stored_slot is not None:
+                return None
+            stored_reg = reg_origin.get(src_reg, src_reg)
+            stored_slot = dst_slot
+            continue
+        if mnem in ("mov", "movl", "movq") and len(ops) >= 2:
+            dst_slot = _canon_mem_slot(ops[0])
+            dst_reg = _canon_reg(ops[0])
+            src_reg = _canon_reg(ops[1])
+            if dst_slot is not None and src_reg is not None and stored_slot is None:
+                stored_reg = reg_origin.get(src_reg, src_reg)
+                stored_slot = dst_slot
+                continue
+            if dst_reg is not None and src_reg is not None and stored_slot is None:
+                reg_origin[dst_reg] = reg_origin.get(src_reg, src_reg)
+                continue
+        return None
+
+    if stored_reg is not None and stored_slot is not None:
+        return _SharedLatch(
+            addr=blk.address,
+            target=target,
+            src_reg=stored_reg,
+            dst_slot=stored_slot,
+        )
+    return None
+
+
 def _parse_dispatch_header_load(
     blk: BasicBlock,
     insns: list[ParsedInsn],
@@ -1069,7 +1301,8 @@ def _parse_dispatch_header_load(
 
     Returns `(loaded_reg_canon, backing_slot, next_addr)` or `("", "", next_addr)` for pure jump.
     """
-    if blk.jump_target is None or blk.fail_target is not None:
+    target = _single_successor(blk)
+    if target is None:
         return None
     loaded_reg = ""
     backing_slot = ""
@@ -1086,7 +1319,7 @@ def _parse_dispatch_header_load(
                 backing_slot = src_slot
                 continue
         return None
-    return (loaded_reg, backing_slot, blk.jump_target)
+    return (loaded_reg, backing_slot, target)
 
 
 def _parse_dispatch_compare_block(
@@ -1095,13 +1328,15 @@ def _parse_dispatch_compare_block(
     *,
     allowed_vars: set[str] | None = None,
     known_backing_slot: str | None = None,
+    seeded_consts: Mapping[str, int] | None = None,
 ) -> _DispatchCmpInfo | None:
     """Parse a pure dispatch compare block (linear cascade, sub-chain, or BST node)."""
     if blk.jump_target is None and blk.fail_target is None:
         return None
 
-    scratch_consts: dict[str, int] = {}
+    scratch_consts: dict[str, int] = dict(seeded_consts) if seeded_consts else {}
     loaded_from_slot: dict[str, str] = {}
+    aliased_state_regs: set[str] = set()
     cmp_var_canon: str | None = None
     cmp_var_display: str | None = None
     cmp_kind: str | None = None
@@ -1126,23 +1361,30 @@ def _parse_dispatch_compare_block(
             src_slot = _canon_mem_slot(ops[1])
             src_reg = _canon_reg(ops[1])
             if imm is not None:
-                scratch_consts[dst_reg] = imm
+                scratch_consts[dst_reg] = _norm_state_const(imm)
                 loaded_from_slot.pop(dst_reg, None)
+                aliased_state_regs.discard(dst_reg)
                 continue
             if src_slot is not None:
                 if known_backing_slot is not None and src_slot != known_backing_slot:
                     return None
                 loaded_from_slot[dst_reg] = src_slot
                 scratch_consts.pop(dst_reg, None)
+                aliased_state_regs.discard(dst_reg)
                 reloaded = True
                 continue
             if src_reg is not None:
                 if src_reg in scratch_consts:
                     scratch_consts[dst_reg] = scratch_consts[src_reg]
+                    loaded_from_slot.pop(dst_reg, None)
+                    aliased_state_regs.discard(dst_reg)
                     continue
-                if allowed_vars is None or src_reg in allowed_vars or src_reg in loaded_from_slot:
+                if allowed_vars is None or src_reg in allowed_vars or src_reg in loaded_from_slot or src_reg in aliased_state_regs:
+                    scratch_consts.pop(dst_reg, None)
                     if src_reg in loaded_from_slot:
                         loaded_from_slot[dst_reg] = loaded_from_slot[src_reg]
+                    else:
+                        aliased_state_regs.add(dst_reg)
                     continue
             return None
 
@@ -1155,6 +1397,7 @@ def _parse_dispatch_compare_block(
                 return None
             loaded_from_slot[dst_reg] = src_slot
             scratch_consts.pop(dst_reg, None)
+            aliased_state_regs.discard(dst_reg)
             reloaded = True
             continue
 
@@ -1175,6 +1418,8 @@ def _parse_dispatch_compare_block(
                 scratch_consts[dst_reg] = (
                     (prev & ~(0xFFFF << shift)) | ((imm & 0xFFFF) << shift)
                 ) & mask
+            loaded_from_slot.pop(dst_reg, None)
+            aliased_state_regs.discard(dst_reg)
             continue
 
         if mnem in ("orr", "or") and len(ops) >= 3:
@@ -1188,23 +1433,30 @@ def _parse_dispatch_compare_block(
 
         # Comparison: `cmp var, imm/scratch` or `sub reg, imm` or `subs wzr, reg, imm`
         if mnem in ("cmp", "cmpl", "cmpq", "sub", "subl", "subq", "subs") and len(ops) >= 2:
+            shift = 0
             if mnem == "subs" and len(ops) >= 3:
                 lhs_op, rhs_op = ops[1], ops[2]
                 kind = "cmp" if ops[0].strip().lower() in _ZERO_REGS else "sub"
+                shift = _parse_arm_shift(ops, 3)
             elif mnem in ("sub", "subl", "subq"):
-                if len(ops) >= 3:
+                if len(ops) >= 3 and _ARM_LSL_RE.match(ops[2].strip()) is None:
                     lhs_op, rhs_op = ops[1], ops[2]
+                    shift = _parse_arm_shift(ops, 3)
                 else:
                     lhs_op, rhs_op = ops[0], ops[1]
+                    shift = _parse_arm_shift(ops, 2)
                 kind = "sub"
             else:
                 lhs_op, rhs_op = ops[0], ops[1]
                 kind = "cmp"
+                shift = _parse_arm_shift(ops, 2)
 
             lhs_loc = _canon_loc(lhs_op)
             rhs_loc = _canon_loc(rhs_op)
             lhs_imm = _parse_imm(lhs_op)
             rhs_imm = _parse_imm(rhs_op)
+            if rhs_imm is not None and shift:
+                rhs_imm <<= shift
             if rhs_imm is None and rhs_loc is not None and rhs_loc in scratch_consts:
                 rhs_imm = scratch_consts[rhs_loc]
             if lhs_imm is None and lhs_loc is not None and lhs_loc in scratch_consts:
@@ -1260,6 +1512,7 @@ def _parse_dispatch_compare_block(
     if allowed_vars is not None:
         matches_var = (
             cmp_var_canon in allowed_vars
+            or cmp_var_canon in aliased_state_regs
             or (backing is not None and backing in allowed_vars)
         )
         if not matches_var:
@@ -1273,6 +1526,7 @@ def _parse_dispatch_compare_block(
         const_val=cmp_const,
         branch_mnem=branch_mnem,
         reloaded_from_slot=reloaded,
+        local_consts=scratch_consts,
     )
 
 
@@ -1287,6 +1541,9 @@ class _CandidateDispatcher:
     state_map: dict[int, int]  # state_const -> worker_addr
     default_worker: int | None
     pre_dispatcher: int | None = None
+    shared_latches: dict[int, _SharedLatch] = field(default_factory=dict)
+    seeded_consts: dict[str, int] = field(default_factory=dict)
+    worker_entry_consts: dict[int, dict[str, int]] = field(default_factory=dict)
 
 
 def _parse_inherited_branch_block(
@@ -1311,10 +1568,18 @@ def _explore_dispatch_tree(
     parsed_blocks: dict[int, list[ParsedInsn]],
     in_degree: int,
     pre_dispatcher: int | None = None,
+    *,
+    pre_dispatchers: set[int] | None = None,
+    seeded_consts: Mapping[str, int] | None = None,
 ) -> _CandidateDispatcher | None:
     """Attempt to traverse a dispatch spine / BST starting at `hub_addr`."""
     hub_blk = blocks_by_addr[hub_addr]
     hub_insns = parsed_blocks[hub_addr]
+
+    excluded_latches: set[int] = set(pre_dispatchers or ())
+    if pre_dispatcher is not None:
+        excluded_latches.add(pre_dispatcher)
+    base_seeded = dict(seeded_consts) if seeded_consts else {}
 
     dispatch_blocks: list[int] = []
     visited: set[int] = set()
@@ -1344,6 +1609,7 @@ def _explore_dispatch_tree(
         parsed_blocks[first_cmp_addr],
         allowed_vars=tracked_vars if tracked_vars else None,
         known_backing_slot=backing_slot,
+        seeded_consts=base_seeded,
     )
     if first_cmp is None:
         return None
@@ -1356,12 +1622,15 @@ def _explore_dispatch_tree(
         state_var_display = first_cmp.backing_slot or first_cmp.state_var_display
 
     state_map: dict[int, int] = {}
+    worker_entry_consts: dict[int, dict[str, int]] = {}
     default_candidates: list[int] = []
 
-    # BFS over dispatch spine/BST: (block_addr, sub_delta_offset, inherited_cmp_const)
-    worklist: deque[tuple[int, int, int | None]] = deque([(first_cmp_addr, 0, None)])
+    # BFS over dispatch spine/BST: (block_addr, sub_delta_offset, inherited_cmp_const, path_consts)
+    worklist: deque[tuple[int, int, int | None, dict[str, int]]] = deque(
+        [(first_cmp_addr, 0, None, base_seeded)]
+    )
     while worklist:
-        cur_addr, delta, inherited_const = worklist.popleft()
+        cur_addr, delta, inherited_const, cur_consts = worklist.popleft()
         if cur_addr in visited or cur_addr not in blocks_by_addr:
             continue
         cur_blk = blocks_by_addr[cur_addr]
@@ -1370,6 +1639,7 @@ def _explore_dispatch_tree(
             parsed_blocks[cur_addr],
             allowed_vars=tracked_vars,
             known_backing_slot=backing_slot,
+            seeded_consts=cur_consts,
         )
         if cmp_info is not None:
             visited.add(cur_addr)
@@ -1386,6 +1656,7 @@ def _explore_dispatch_tree(
                 eff_const = _norm_state_const((cur_delta + cmp_info.const_val) & 0xFFFFFFFF)
                 next_delta = cur_delta
             mnem = cmp_info.branch_mnem
+            next_consts = cmp_info.local_consts
         elif inherited_const is not None:
             inh_branch = _parse_inherited_branch_block(parsed_blocks[cur_addr])
             if inh_branch is None:
@@ -1395,13 +1666,19 @@ def _explore_dispatch_tree(
             eff_const = inherited_const
             next_delta = delta
             mnem = inh_branch
+            next_consts = cur_consts
         else:
             continue
 
         jmp = cur_blk.jump_target
         fail = cur_blk.fail_target
 
-        def _is_child_dispatch(tgt: int | None, *, allow_inherited: bool = False) -> bool:
+        def _is_child_dispatch(
+            tgt: int | None,
+            child_consts: Mapping[str, int],
+            *,
+            allow_inherited: bool = False,
+        ) -> bool:
             if tgt is None or tgt not in blocks_by_addr:
                 return False
             if tgt in visited:
@@ -1412,6 +1689,7 @@ def _explore_dispatch_tree(
                     parsed_blocks[tgt],
                     allowed_vars=tracked_vars,
                     known_backing_slot=backing_slot,
+                    seeded_consts=child_consts,
                 )
                 is not None
             ):
@@ -1423,29 +1701,31 @@ def _explore_dispatch_tree(
         if mnem in _EQ_BRANCHES or mnem == "cbz":
             if jmp is not None and jmp in blocks_by_addr and jmp != hub_addr and jmp not in visited:
                 state_map[eff_const] = jmp
+                worker_entry_consts.setdefault(jmp, dict(next_consts))
             if fail is not None and fail in blocks_by_addr:
-                if _is_child_dispatch(fail, allow_inherited=True):
+                if _is_child_dispatch(fail, next_consts, allow_inherited=True):
                     if fail not in visited:
-                        worklist.append((fail, next_delta, eff_const))
-                elif fail != hub_addr and fail != pre_dispatcher:
+                        worklist.append((fail, next_delta, eff_const, dict(next_consts)))
+                elif fail != hub_addr and fail not in excluded_latches:
                     default_candidates.append(fail)
         elif mnem in _NE_BRANCHES or mnem == "cbnz":
             if fail is not None and fail in blocks_by_addr and fail != hub_addr and fail not in visited:
                 state_map[eff_const] = fail
+                worker_entry_consts.setdefault(fail, dict(next_consts))
             if jmp is not None and jmp in blocks_by_addr:
-                if _is_child_dispatch(jmp, allow_inherited=True):
+                if _is_child_dispatch(jmp, next_consts, allow_inherited=True):
                     if jmp not in visited:
-                        worklist.append((jmp, next_delta, eff_const))
-                elif jmp != hub_addr and jmp != pre_dispatcher:
+                        worklist.append((jmp, next_delta, eff_const, dict(next_consts)))
+                elif jmp != hub_addr and jmp not in excluded_latches:
                     default_candidates.append(jmp)
         elif mnem in _ORDER_BRANCHES:
             # BST split node: traverse whichever children are dispatch nodes
             for child in (jmp, fail):
                 if child is not None and child in blocks_by_addr:
-                    if _is_child_dispatch(child, allow_inherited=True):
+                    if _is_child_dispatch(child, next_consts, allow_inherited=True):
                         if child not in visited:
-                            worklist.append((child, next_delta, eff_const))
-                    elif child != hub_addr and child != pre_dispatcher:
+                            worklist.append((child, next_delta, eff_const, dict(next_consts)))
+                    elif child != hub_addr and child not in excluded_latches:
                         default_candidates.append(child)
 
     if len(state_map) < 2:
@@ -1470,6 +1750,8 @@ def _explore_dispatch_tree(
         state_map=state_map,
         default_worker=default_worker,
         pre_dispatcher=pre_dispatcher,
+        seeded_consts=base_seeded,
+        worker_entry_consts=worker_entry_consts,
     )
 
 
@@ -1477,9 +1759,14 @@ def _trace_block_state_write(
     insns: list[ParsedInsn],
     tracked_vars: set[str],
     backing_slot: str | None,
+    *,
+    seeded_consts: Mapping[str, int] | None = None,
 ) -> _StateExpr | None:
     """Trace final constant or conditional (`cmov`/`csel`) value written to `state_var`."""
-    reg_vals: dict[str, _StateExpr] = {}
+    reg_vals: dict[str, _StateExpr] = {
+        reg: _ConstVal(_norm_state_const(val), frozenset())
+        for reg, val in (seeded_consts or {}).items()
+    }
     mem_vals: dict[str, _StateExpr] = {}
 
     def _get_val(op: str) -> _StateExpr | None:
@@ -1674,12 +1961,14 @@ def _is_pure_trampoline_to_dispatcher(
     dispatcher_addr: int,
     tracked_vars: set[str],
     backing_slot: str | None,
+    *,
+    seeded_consts: Mapping[str, int] | None = None,
 ) -> tuple[bool, int | None]:
     """Check if `blk` is a pure trampoline/state-setter flowing solely into `dispatcher_addr`.
 
     Returns `(is_pure, const_state_or_None)`.
     """
-    if blk.jump_target != dispatcher_addr or blk.fail_target is not None:
+    if _single_successor(blk) != dispatcher_addr:
         return (False, None)
 
     has_side_effect = False
@@ -1706,7 +1995,12 @@ def _is_pure_trampoline_to_dispatcher(
     if has_side_effect:
         return (False, None)
 
-    expr = _trace_block_state_write(insns, tracked_vars, backing_slot)
+    expr = _trace_block_state_write(
+        insns,
+        tracked_vars,
+        backing_slot,
+        seeded_consts=seeded_consts,
+    )
     if isinstance(expr, _ConstVal):
         return (True, expr.value)
     return (True, None)
@@ -1759,6 +2053,25 @@ def _strip_state_tail_instructions(
     return out
 
 
+def _rewrite_last_branch_target(
+    insns: list[ParsedInsn],
+    new_insns_raw: list[str],
+    target_addr: int,
+) -> None:
+    """Rewrite the target operand of the trailing branch/jump instruction in `new_insns_raw`."""
+    for idx in range(len(insns) - 1, -1, -1):
+        if insns[idx].mnemonic in (_ALL_COND_BRANCHES | _UNCOND_JMP_MNEMS):
+            use_prefix = _block_uses_addr_prefix(insns)
+            if insns[idx].mnemonic in ("cbz", "cbnz") and insns[idx].operands:
+                body = f"{insns[idx].mnemonic} {insns[idx].operands[0]}, 0x{target_addr:x}"
+            else:
+                body = f"{insns[idx].mnemonic} 0x{target_addr:x}"
+            new_insns_raw[idx] = _format_insn(
+                insns[idx].address, body, use_addr_prefix=use_prefix
+            )
+            break
+
+
 def detect_and_unflatten_cff(
     cfg: CfgResult,
 ) -> tuple[CfgResult, FlatteningDispatcherInfo | None]:
@@ -1771,79 +2084,169 @@ def detect_and_unflatten_cff(
     parsed_blocks = {b.address: [parse_instruction(line) for line in b.instructions] for b in cfg.blocks}
     entry_addr = cfg.address if cfg.address in blocks_by_addr else cfg.blocks[0].address
 
-    # Compute predecessor sets
+    # Compute predecessor sets and per-block written register sets
     preds: dict[int, set[int]] = defaultdict(set)
     for blk in cfg.blocks:
         for tgt in (blk.jump_target, blk.fail_target):
             if tgt is not None and tgt in blocks_by_addr:
                 preds[tgt].add(blk.address)
 
-    # Identify pure pre-dispatcher jump trampolines (high in-degree -> single jump to dispatcher)
-    pre_disp_for: dict[int, int] = {}
+    written_by_block = {
+        b.address: _extract_block_written_regs(parsed_blocks[b.address]) for b in cfg.blocks
+    }
+    prologue_consts, prologue_blocks = _extract_prologue_consts(
+        entry_addr, blocks_by_addr, parsed_blocks, preds
+    )
+
+    # Identify pure pre-dispatcher jump trampolines and shared state-store latches
+    raw_latches_for: dict[int, list[_SharedLatch]] = defaultdict(list)
     for blk in cfg.blocks:
-        if blk.address == entry_addr or blk.jump_target is None or blk.fail_target is not None:
+        if blk.address == entry_addr or _single_successor(blk) is None:
             continue
-        if len(preds[blk.address]) >= 2 and _parse_dispatch_header_load(blk, parsed_blocks[blk.address]) is not None:
-            pre_disp_for[blk.jump_target] = blk.address
+        latch = _parse_shared_latch(blk, parsed_blocks[blk.address])
+        if latch is not None:
+            raw_latches_for[latch.target].append(latch)
 
     # Discover candidate dispatchers
     candidates: list[_CandidateDispatcher] = []
     for blk in cfg.blocks:
         addr = blk.address
-        pre_disp = pre_disp_for.get(addr)
+        cand_latches = raw_latches_for.get(addr, [])
+        high_deg_latches = [
+            latch for latch in cand_latches if len(preds[latch.addr]) >= 2
+        ]
         eff_preds = set(preds[addr])
-        if pre_disp is not None:
-            eff_preds.discard(pre_disp)
-            eff_preds |= preds[pre_disp]
+        for latch in high_deg_latches:
+            eff_preds.discard(latch.addr)
+            eff_preds |= preds[latch.addr]
         in_deg = len(eff_preds)
         if in_deg < 2:
             continue
+
+        inv_consts = _compute_invariant_consts_for_hub(
+            addr, prologue_consts, prologue_blocks, written_by_block, preds
+        )
         cand = _explore_dispatch_tree(
             addr,
             blocks_by_addr,
             parsed_blocks,
             in_deg,
-            pre_dispatcher=pre_disp,
+            pre_dispatcher=high_deg_latches[0].addr if high_deg_latches else None,
+            pre_dispatchers={latch.addr for latch in cand_latches},
+            seeded_consts=inv_consts,
         )
-        if cand is not None:
-            candidates.append(cand)
+        if cand is None:
+            continue
+
+        # Attach only shared latches whose target slot matches this dispatcher's backing slot
+        disp_block_set = set(cand.dispatch_blocks)
+        worker_targets = set(cand.state_map.values())
+        matched_latches: dict[int, _SharedLatch] = {}
+        for latch in cand_latches:
+            if latch.addr in disp_block_set or latch.addr in worker_targets:
+                continue
+            if latch.dst_slot is None:
+                if len(preds[latch.addr]) >= 2:
+                    matched_latches[latch.addr] = latch
+            elif (
+                latch.dst_slot == cand.backing_slot
+                or latch.dst_slot in cand.tracked_vars
+            ):
+                matched_latches[latch.addr] = latch
+
+        # Recompute effective in-degree using only validated shared latches
+        final_preds = set(preds[addr])
+        for latch_addr in matched_latches:
+            final_preds.discard(latch_addr)
+            final_preds |= preds[latch_addr]
+        final_in_deg = len(final_preds)
+        if final_in_deg < 3 and not (
+            final_in_deg >= 2 and (len(cand.dispatch_blocks) >= 3 or len(cand.state_map) >= 3)
+        ):
+            continue
+
+        cand.in_degree = final_in_deg
+        cand.shared_latches = matched_latches
+        cand.pre_dispatcher = next(iter(matched_latches), None)
+        candidates.append(cand)
 
     if not candidates:
         return cfg, None
+
+    def _trace_for_target(
+        blk_addr: int,
+        target_addr: int,
+        cand: _CandidateDispatcher,
+    ) -> _StateExpr | None:
+        seeded: dict[str, int]
+        if blk_addr == entry_addr:
+            seeded = {}
+        else:
+            seeded = dict(cand.seeded_consts)
+            worker_consts = cand.worker_entry_consts.get(blk_addr)
+            if worker_consts:
+                seeded.update(worker_consts)
+
+        latch = cand.shared_latches.get(target_addr)
+        if latch is not None and latch.src_reg is not None:
+            return _trace_block_state_write(
+                parsed_blocks[blk_addr],
+                {latch.src_reg},
+                None,
+                seeded_consts=seeded,
+            )
+        return _trace_block_state_write(
+            parsed_blocks[blk_addr],
+            cand.tracked_vars,
+            cand.backing_slot,
+            seeded_consts=seeded,
+        )
+
+    def _trampoline_trace_vars(
+        target_addr: int,
+        cand: _CandidateDispatcher,
+    ) -> tuple[set[str], str | None]:
+        latch = cand.shared_latches.get(target_addr)
+        if latch is not None and latch.src_reg is not None:
+            return {latch.src_reg}, None
+        return cand.tracked_vars, cand.backing_slot
 
     # Score candidates: require at least one valid transition from a non-dispatch block
     best_cand: _CandidateDispatcher | None = None
     best_score: tuple[int, int, int, int] = (-1, -1, -1, -1)
 
     for cand in candidates:
-        disp_set = set(cand.dispatch_blocks)
-        if cand.pre_dispatcher is not None:
-            disp_set.add(cand.pre_dispatcher)
+        disp_set = set(cand.dispatch_blocks) | set(cand.shared_latches.keys())
+        cand_hub_targets = {cand.dispatcher_addr} | set(cand.shared_latches.keys())
         valid_transitions = 0
         for blk in cfg.blocks:
             if blk.address in disp_set:
                 continue
-            flows_to_disp = (
-                blk.jump_target in (cand.dispatcher_addr, cand.pre_dispatcher)
-                or blk.fail_target in (cand.dispatcher_addr, cand.pre_dispatcher)
+            direct_hub = (
+                blk.jump_target
+                if blk.jump_target in cand_hub_targets
+                else (blk.fail_target if blk.fail_target in cand_hub_targets else None)
             )
-            if not flows_to_disp:
+            if direct_hub is None:
                 # Check 1-hop pure state-setter trampoline
                 for tgt in (blk.jump_target, blk.fail_target):
                     if tgt is not None and tgt in blocks_by_addr and tgt not in disp_set:
-                        is_tramp, cval = _is_pure_trampoline_to_dispatcher(
-                            blocks_by_addr[tgt],
-                            parsed_blocks[tgt],
-                            cand.dispatcher_addr,
-                            cand.tracked_vars,
-                            cand.backing_slot,
-                        )
-                        if is_tramp and cval is not None and cval in cand.state_map:
-                            valid_transitions += 1
+                        tgt_blk = blocks_by_addr[tgt]
+                        tgt_next = _single_successor(tgt_blk)
+                        if tgt_next in cand_hub_targets:
+                            t_vars, t_slot = _trampoline_trace_vars(tgt_next, cand)
+                            is_tramp, cval = _is_pure_trampoline_to_dispatcher(
+                                tgt_blk,
+                                parsed_blocks[tgt],
+                                tgt_next,
+                                t_vars,
+                                t_slot,
+                                seeded_consts=cand.seeded_consts,
+                            )
+                            if is_tramp and cval is not None and cval in cand.state_map:
+                                valid_transitions += 1
                 continue
-            expr = _trace_block_state_write(
-                parsed_blocks[blk.address], cand.tracked_vars, cand.backing_slot
-            )
+            expr = _trace_for_target(blk.address, direct_hub, cand)
             if isinstance(expr, _ConstVal) and expr.value in cand.state_map:
                 valid_transitions += 1
             elif isinstance(expr, _CondVal) and (
@@ -1862,13 +2265,8 @@ def detect_and_unflatten_cff(
         return cfg, None
 
     # Step B & C: Trace transitions for all non-dispatcher blocks and rewire edges
-    disp_set = set(best_cand.dispatch_blocks)
-    if best_cand.pre_dispatcher is not None:
-        disp_set.add(best_cand.pre_dispatcher)
-
-    hub_targets = {best_cand.dispatcher_addr}
-    if best_cand.pre_dispatcher is not None:
-        hub_targets.add(best_cand.pre_dispatcher)
+    disp_set = set(best_cand.dispatch_blocks) | set(best_cand.shared_latches.keys())
+    hub_targets = {best_cand.dispatcher_addr} | set(best_cand.shared_latches.keys())
 
     def _resolve_state_target(const_val: int) -> int | None:
         norm = _norm_state_const(const_val)
@@ -1876,18 +2274,21 @@ def detect_and_unflatten_cff(
             return best_cand.state_map[norm]
         return best_cand.default_worker
 
-    # Detect pure state-setter trampolines (single-purpose blocks setting state_var and jumping to dispatcher)
+    # Detect pure state-setter trampolines (single-purpose blocks setting state_var and jumping to dispatcher/latch)
     trampoline_consts: dict[int, int | None] = {}
     for blk in cfg.blocks:
         if blk.address in disp_set or blk.address == entry_addr:
             continue
-        if blk.jump_target in hub_targets and blk.fail_target is None:
+        sole_next = _single_successor(blk)
+        if sole_next in hub_targets:
+            t_vars, t_slot = _trampoline_trace_vars(sole_next, best_cand)
             is_tramp, cval = _is_pure_trampoline_to_dispatcher(
                 blk,
                 parsed_blocks[blk.address],
-                blk.jump_target,
-                best_cand.tracked_vars,
-                best_cand.backing_slot,
+                sole_next,
+                t_vars,
+                t_slot,
+                seeded_consts=best_cand.seeded_consts,
             )
             if (
                 is_tramp
@@ -1910,23 +2311,19 @@ def detect_and_unflatten_cff(
         new_fail = blk.fail_target
         new_insns_raw = list(blk.instructions)
 
-        # Case 1: Block directly flows to dispatcher (or through a pure no-op trampoline)
-        direct_to_disp = (
-            blk.jump_target in hub_targets and blk.fail_target is None
-        ) or (
-            blk.fail_target in hub_targets and blk.jump_target is None
-        )
-        via_empty_tramp = (
-            blk.jump_target in trampoline_consts
-            and trampoline_consts[blk.jump_target] is None
-            and blk.fail_target is None
-        )
+        # Case 1: Block directly flows to dispatcher/shared-latch (or through a pure no-op trampoline)
+        sole_tgt = _single_successor(blk)
+        direct_to_disp = sole_tgt in hub_targets
+        via_empty_tramp = sole_tgt in trampoline_consts and trampoline_consts[sole_tgt] is None
 
         if direct_to_disp or via_empty_tramp:
-            if via_empty_tramp and blk.jump_target is not None:
-                consumed_trampolines.add(blk.jump_target)
+            if via_empty_tramp and sole_tgt is not None:
+                consumed_trampolines.add(sole_tgt)
+                flow_target = _single_successor(blocks_by_addr[sole_tgt]) or best_cand.dispatcher_addr
+            else:
+                flow_target = sole_tgt if sole_tgt in hub_targets else best_cand.dispatcher_addr
 
-            expr = _trace_block_state_write(insns, best_cand.tracked_vars, best_cand.backing_slot)
+            expr = _trace_for_target(blk.address, flow_target, best_cand)
             tail_jmp_indices = {
                 i for i, ins in enumerate(insns) if ins.mnemonic in _UNCOND_JMP_MNEMS
             }
@@ -1985,10 +2382,12 @@ def detect_and_unflatten_cff(
                         replacement_addr=rep_addr,
                     )
 
-        # Case 2: Worker branches to pure state-setter trampoline block(s)
+        # Case 2: Worker branches to pure state-setter trampoline block(s) or conditionally to a hub/latch
         elif (
             blk.jump_target in trampoline_consts
             or blk.fail_target in trampoline_consts
+            or blk.jump_target in hub_targets
+            or blk.fail_target in hub_targets
         ):
             cond_mnem = "branch"
             for ins in reversed(insns):
@@ -2012,18 +2411,22 @@ def detect_and_unflatten_cff(
                                 "state_value": f"0x{cval:x}",
                             }
                         )
-                        # Rewrite branch target operand in last branch instruction
-                        for idx in range(len(insns) - 1, -1, -1):
-                            if insns[idx].mnemonic in (_ALL_COND_BRANCHES | _UNCOND_JMP_MNEMS):
-                                use_prefix = _block_uses_addr_prefix(insns)
-                                if insns[idx].mnemonic in ("cbz", "cbnz") and insns[idx].operands:
-                                    body = f"{insns[idx].mnemonic} {insns[idx].operands[0]}, 0x{tgt:x}"
-                                else:
-                                    body = f"{insns[idx].mnemonic} 0x{tgt:x}"
-                                new_insns_raw[idx] = _format_insn(
-                                    insns[idx].address, body, use_addr_prefix=use_prefix
-                                )
-                                break
+                        _rewrite_last_branch_target(insns, new_insns_raw, tgt)
+            elif blk.jump_target in hub_targets:
+                expr = _trace_for_target(blk.address, blk.jump_target, best_cand)
+                if isinstance(expr, _ConstVal):
+                    tgt = _resolve_state_target(expr.value)
+                    if tgt is not None:
+                        new_jmp = tgt
+                        recovered_edges.append(
+                            {
+                                "from_addr": blk.address,
+                                "to_addr": tgt,
+                                "condition": cond_mnem if blk.fail_target is not None else "unconditional",
+                                "state_value": f"0x{expr.value:x}",
+                            }
+                        )
+                        _rewrite_last_branch_target(insns, new_insns_raw, tgt)
 
             if blk.fail_target in trampoline_consts:
                 tramp_addr = blk.fail_target
@@ -2039,6 +2442,20 @@ def detect_and_unflatten_cff(
                                 "to_addr": tgt,
                                 "condition": f"!{cond_mnem}",
                                 "state_value": f"0x{cval:x}",
+                            }
+                        )
+            elif blk.fail_target in hub_targets:
+                expr = _trace_for_target(blk.address, blk.fail_target, best_cand)
+                if isinstance(expr, _ConstVal):
+                    tgt = _resolve_state_target(expr.value)
+                    if tgt is not None:
+                        new_fail = tgt
+                        recovered_edges.append(
+                            {
+                                "from_addr": blk.address,
+                                "to_addr": tgt,
+                                "condition": f"!{cond_mnem}",
+                                "state_value": f"0x{expr.value:x}",
                             }
                         )
 
@@ -2058,8 +2475,9 @@ def detect_and_unflatten_cff(
     # Drop consumed trampoline blocks
     final_blocks = [b for b in rewired_blocks if b.address not in consumed_trampolines]
     all_dispatch_blocks = list(best_cand.dispatch_blocks)
-    if best_cand.pre_dispatcher is not None and best_cand.pre_dispatcher not in all_dispatch_blocks:
-        all_dispatch_blocks.append(best_cand.pre_dispatcher)
+    for latch_addr in sorted(best_cand.shared_latches):
+        if latch_addr not in all_dispatch_blocks:
+            all_dispatch_blocks.append(latch_addr)
     for t_addr in sorted(consumed_trampolines):
         if t_addr not in all_dispatch_blocks:
             all_dispatch_blocks.append(t_addr)

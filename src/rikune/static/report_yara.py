@@ -196,6 +196,28 @@ def recommend_next_actions(
                 "Deobfuscate extracted JavaScript bundle files after deriving them from the archive.",
             )
 
+    # 2b. AI/ML artifacts (PyTorch/Pickle, Safetensors, GGUF, ONNX)
+    if "ai_artifact_detected" in kinds or "ai_artifact" in metadata.extra:
+        ai_extra = metadata.extra.get("ai_artifact")
+        ai_type = str(ai_extra.get("artifact_type", "AI artifact")) if isinstance(ai_extra, dict) else "AI artifact"
+        _add(
+            1,
+            "ai_inspect",
+            f"rikune ai-inspect {sample_ref}",
+            f"Detected {ai_type}; run read-only AI artifact security & metadata inspection (zero code execution).",
+        )
+
+    # 2c. Kernel/GPU/IR bytecode (eBPF/BTF, LLVM Bitcode, CUDA Fatbin/PTX)
+    if "kernel_ir_detected" in kinds or "kernel_ir" in metadata.extra:
+        kir_extra = metadata.extra.get("kernel_ir")
+        kir_type = str(kir_extra.get("artifact_type", "kernel/IR bytecode")) if isinstance(kir_extra, dict) else "kernel/IR bytecode"
+        _add(
+            1,
+            "kernel_ir_inspect",
+            f"rikune kernel-ir {sample_ref}",
+            f"Detected {kir_type}; disassemble eBPF/PTX/bitcode and inspect BTF/GPU kernel metadata.",
+        )
+
     # 3. Windows PE malware indicators
     pe_signals = [k for k in ("win_api_hashing", "win_evasion", "pe_overlay") if k in kinds]
     if fmt == "pe" and (pe_signals or "win_malware" in metadata.extra):

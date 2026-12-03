@@ -35,6 +35,11 @@ from rikune.core.models import (
     XrefEntry,
     YaraMatchHit,
 )
+from rikune.core.plugins import (
+    PluginRegistry,
+    PluginTriageOutput,
+    scaffold_plugin_template,
+)
 from rikune.core.store import SQLiteStore
 from rikune.core.workspace import SampleWorkspace
 from rikune.graph.deobf_cfg import DeobfCfgResult, deobfuscate_cfg
@@ -52,7 +57,8 @@ from rikune.graph.project_link import ProjectLinkReport, link_project_samples
 from rikune.graph.slicer import rank_functions, slice_call_graph
 from rikune.graph.taint_audit import StaticTaintAuditReport, audit_static_taint
 from rikune.graph.type_recovery import TypeRecoveryReport, recover_struct_types
-from rikune.static.app_bundle import AppBundleReport, inspect_app_bundle
+from rikune.static.ai_artifact import AiArtifactReport, detect_ai_artifact, inspect_ai_artifact
+from rikune.static.app_bundle import AppBundleReport, detect_app_bundle, inspect_app_bundle
 from rikune.static.axml import parse_apk_manifest, parse_axml_bytes
 from rikune.static.crypto_ops import CryptoTransformResult, crypto_transform
 from rikune.static.dex_disasm import (
@@ -66,6 +72,7 @@ from rikune.static.dotnet_il import disassemble_dotnet_method, list_dotnet_metho
 from rikune.static.formats import extract_pe64_pdata, parse_binary_metadata
 from rikune.static.heuristics import build_static_triage
 from rikune.static.js_deobf import JsDeobfResult, deobfuscate_js_file
+from rikune.static.kernel_ir import KernelIrReport, detect_kernel_ir, inspect_kernel_ir
 from rikune.static.lang_symbols import (
     LanguageMetadata,
     enrich_functions_with_lang_symbols,
@@ -254,8 +261,113 @@ class RikuneEngine:
         self.backends.register(self._bridge_backend)
         self.backends.register(FastNativeBackend())
 
+        self.plugins = PluginRegistry(plugin_dir=self.config.home / "plugins")
+        self._register_builtin_plugins()
+        self.plugins.discover_external()
+        self.plugins.apply_backends(self.backends, self.config)
+
         self._metadata_cache: dict[str, BinaryMetadata] = {}
         self._lang_cache: dict[str, LanguageMetadata] = {}
+
+    def _register_builtin_plugins(self) -> None:
+        """Statically register core domain inspectors (PyInstaller-safe, zero reflection overhead)."""
+        from collections.abc import Callable
+
+        class _BuiltinInspector:
+            def __init__(
+                self,
+                name: str,
+                description: str,
+                priority: int,
+                checker: Callable[[Path, BinaryMetadata], bool],
+                runner: Callable[[Path, BinaryMetadata | None, dict[str, Any]], dict[str, Any]],
+            ) -> None:
+                self.name = name
+                self.version = "2.7.0"
+                self.description = description
+                self.priority = priority
+                self._checker = checker
+                self._runner = runner
+
+            def can_handle(self, path: Path, metadata: BinaryMetadata) -> bool:
+                return self._checker(path, metadata)
+
+            def triage(self, path: Path, metadata: BinaryMetadata) -> PluginTriageOutput | None:
+                return None
+
+            def inspect(
+                self, path: Path, metadata: BinaryMetadata | None = None, **options: Any
+            ) -> dict[str, Any]:
+                return self._runner(path, metadata, options)
+
+        builtins = [
+            _BuiltinInspector(
+                "win_malware",
+                "Windows PE API hashing, evasion stubs, overlay & .rsrc inspector",
+                10,
+                lambda _p, m: m.file_format == "pe",
+                lambda p, m, o: inspect_win_malware(p, metadata=m).model_dump(),
+            ),
+            _BuiltinInspector(
+                "macho_meta",
+                "macOS/iOS Mach-O Objective-C 2.0, Swift 5+ & Code-Signature Entitlements",
+                15,
+                lambda _p, m: m.file_format == "macho",
+                lambda p, _m, o: inspect_macho_metadata(
+                    p,
+                    arch=o.get("arch"),
+                    max_classes=int(o.get("max_classes", 200)),
+                    max_cfstrings=int(o.get("max_cfstrings", 200)),
+                ).model_dump(),
+            ),
+            _BuiltinInspector(
+                "app_bundle",
+                "PyInstaller, Electron ASAR, Hermes .hbc, Flutter Dart AOT & .pyc inspector",
+                20,
+                lambda p, _m: detect_app_bundle(p) is not None,
+                lambda p, _m, o: inspect_app_bundle(p, query=o.get("query")).model_dump(),
+            ),
+            _BuiltinInspector(
+                "ai_artifact",
+                "Read-only PyTorch/Pickle security auditor, Safetensors, GGUF & ONNX inspector",
+                25,
+                lambda p, _m: detect_ai_artifact(p) is not None,
+                lambda p, _m, o: inspect_ai_artifact(
+                    p, max_tensors=int(o.get("max_tensors", 30))
+                ).model_dump(),
+            ),
+            _BuiltinInspector(
+                "kernel_ir",
+                "Linux eBPF/BTF disassembler, LLVM Bitcode & CUDA Fatbin/PTX inspector",
+                30,
+                lambda p, _m: detect_kernel_ir(p) is not None,
+                lambda p, _m, o: inspect_kernel_ir(
+                    p,
+                    max_insns=int(o.get("max_insns", 128)),
+                    max_btf_types=int(o.get("max_btf_types", 100)),
+                ).model_dump(),
+            ),
+            _BuiltinInspector(
+                "protocol",
+                "Schema-less Protobuf, TLV framing & PCAP/PCAPNG wire protocol inspector",
+                40,
+                lambda _p, m: m.file_format == "raw",
+                lambda p, _m, o: inspect_protocol_file(
+                    p, mode=o.get("mode", "auto"), max_items=int(o.get("max_items", 100))
+                ).model_dump(),
+            ),
+            _BuiltinInspector(
+                "js_deobf",
+                "Zero-Node safe JavaScript deobfuscator & business signal extractor",
+                45,
+                lambda p, _m: p.suffix.lower() in (".js", ".mjs", ".cjs"),
+                lambda p, _m, o: deobfuscate_js_file(
+                    p, beautify=bool(o.get("beautify", True))
+                ).model_dump(),
+            ),
+        ]
+        for b in builtins:
+            self.plugins.register_inspector(b, source="builtin")
 
     def close(self) -> None:
         self.jobs.shutdown(wait=False)
@@ -284,6 +396,7 @@ class RikuneEngine:
             "unpackers": {
                 "upx": is_upx_available(),
             },
+            "plugins": self.plugins.status().model_dump(),
             "rules_dir": str(self.config.rules_dir) if self.config.rules_dir else None,
             "sample_count": len(self.store.list_samples(limit=1000)),
         }
@@ -371,7 +484,7 @@ class RikuneEngine:
                 }
             )
         )
-        return build_static_triage(sample, path, meta)
+        return build_static_triage(sample, path, meta, plugin_registry=self.plugins)
 
     def search_strings(
         self,
@@ -1590,6 +1703,62 @@ class RikuneEngine:
             yara_rule=yara_rule,
             fmt=fmt,
         )
+
+    def ai_inspect(
+        self,
+        sample_id_or_path: str,
+        *,
+        max_tensors: int = 30,
+    ) -> AiArtifactReport:
+        """Read-only security & metadata inspection of AI/ML artifacts (PyTorch/Pickle, Safetensors, GGUF, ONNX)."""
+        sample = self.workspace.resolve(sample_id_or_path)
+        path = self.workspace.sample_path(sample)
+        return inspect_ai_artifact(path, max_tensors=max_tensors)
+
+    def kernel_ir_inspect(
+        self,
+        sample_id_or_path: str,
+        *,
+        max_insns: int = 128,
+        max_btf_types: int = 100,
+    ) -> KernelIrReport:
+        """Zero-dep inspection of Linux eBPF/BTF, LLVM Bitcode (.bc), and CUDA Fatbin/PTX."""
+        sample = self.workspace.resolve(sample_id_or_path)
+        path = self.workspace.sample_path(sample)
+        return inspect_kernel_ir(path, max_insns=max_insns, max_btf_types=max_btf_types)
+
+    def plugin_manage(
+        self,
+        action: Literal["list", "inspect", "run", "scaffold"],
+        *,
+        plugin: str | None = None,
+        sample: str | None = None,
+        kind: Literal["inspector", "backend", "stub", "tool"] = "inspector",
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Manage or invoke Microkernel plugins (built-in inspectors, entry_points, and ~/.rikune/plugins/*.py)."""
+        if action == "list":
+            return self.plugins.status().model_dump()
+        if action == "scaffold":
+            pname = plugin or "custom_inspector"
+            return {
+                "plugin": pname,
+                "kind": kind,
+                "plugin_dir": str(self.config.home / "plugins"),
+                "template": scaffold_plugin_template(pname, kind=kind),
+            }
+        if action == "inspect":
+            if not plugin or not sample:
+                raise ValueError("Both 'plugin' and 'sample' are required for action='inspect'.")
+            rec = self.workspace.resolve(sample)
+            path = self.workspace.sample_path(rec)
+            meta = self.get_metadata(rec.sha256)
+            return self.plugins.run_inspector(plugin, path, meta, **(params or {}))
+        if action == "run":
+            if not plugin:
+                raise ValueError("'plugin' is required for action='run'.")
+            return self.plugins.run_tool(plugin, self, sample=sample, **(params or {}))
+        raise ValueError(f"Unsupported plugin_manage action: {action!r}")
 
     # ------------------------------------------------------------------
     # Live Symbol Overlay (Annotations)
