@@ -1,11 +1,11 @@
 {
-  "version": "2.7.0",
+  "version": "2.8.0",
   "description": "Universal cross-platform reverse-engineering & binary analysis engine (CLI + MCP)",
   "homepage": "https://github.com/Last-emo-boy/rikune",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/Last-emo-boy/rikune/releases/download/v2.7.0/rikune-windows-x86_64.exe#/rikune.exe"
+      "url": "https://github.com/Last-emo-boy/rikune/releases/download/v2.8.0/rikune-windows-x86_64.exe#/rikune.exe"
     }
   },
   "bin": "rikune.exe",

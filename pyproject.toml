@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rikune"
-version = "2.7.0"
+version = "2.8.0"
 description = "Universal cross-platform reverse-engineering & binary analysis engine (Windows/Linux/macOS, Mobile/APK/iOS, WASM/JS/Bundles, Protocols/Firmware, Auditing & Emulation) via CLI and MCP."
 readme = "README.md"
 license = "MIT"

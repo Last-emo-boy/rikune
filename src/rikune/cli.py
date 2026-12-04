@@ -1316,21 +1316,18 @@ def trace_slice_cmd(
 @app.command("report")
 def report_cmd(
     sample: str = typer.Argument(..., help="Sample SHA-256, prefix, or path."),
-    fmt: str = typer.Option("markdown", "--fmt", "-f", help="markdown | html"),
+    fmt: str = typer.Option("markdown", "--fmt", "-f", help="markdown | html | sarif | stix | <exporter_plugin>"),
     yara: bool = typer.Option(True, "--yara/--no-yara", help="Include yara-x-validated defensive YARA rule."),
     rule_name: str | None = typer.Option(None, "--rule-name", help="Custom YARA rule identifier."),
     output: Path | None = typer.Option(None, "--output", "-o", help="Optional output file path."),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
-    """Generate an evidence-backed Markdown/HTML audit report and validated defensive YARA rule."""
-    if fmt not in ("markdown", "html"):
-        raise typer.BadParameter(f"Unsupported --fmt: {fmt} (expected markdown | html)")
-    fmt_lit: Literal["markdown", "html"] = fmt  # type: ignore[assignment]
+    """Generate an evidence-backed Markdown/HTML/SARIF/STIX (or custom ExporterPlugin) audit report and validated YARA rule."""
     eng = _engine()
     try:
         res = eng.audit_report(
             sample,
-            fmt=fmt_lit,
+            fmt=fmt,
             include_yara=yara,
             rule_name=rule_name,
         )
@@ -1380,23 +1377,29 @@ def kernel_ir_cmd(
 
 @app.command("plugins")
 def plugins_cmd(
-    action: str = typer.Argument("list", help="list | inspect | run | scaffold"),
-    plugin: str | None = typer.Option(None, "--plugin", "-p", help="Plugin name (for inspect/run/scaffold)."),
+    action: str = typer.Argument("list", help="list | doctor | enable | disable | inspect | run | scaffold"),
+    plugin: str | None = typer.Option(None, "--plugin", "-p", help="Plugin name (for enable/disable/inspect/run/scaffold)."),
     sample: str | None = typer.Option(None, "--sample", "-s", help="Target sample path or SHA-256 (for inspect/run)."),
-    kind: str = typer.Option("inspector", "--kind", "-k", help="Plugin kind for scaffold: inspector | backend | stub | tool"),
+    kind: str = typer.Option(
+        "inspector",
+        "--kind",
+        "-k",
+        help="Scaffold kind: inspector | backend | stub | tool | deobf_pass | exporter | hook | rule_yaml",
+    ),
     output: Path | None = typer.Option(None, "--output", "-o", help="Write scaffolded plugin template to a file."),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
-    """Manage or invoke Microkernel plugins (built-in inspectors, entry_points, and ~/.rikune/plugins/*.py)."""
-    if action not in ("list", "inspect", "run", "scaffold"):
-        raise typer.BadParameter(f"Unsupported action: {action} (expected list | inspect | run | scaffold)")
-    if kind not in ("inspector", "backend", "stub", "tool"):
-        raise typer.BadParameter(f"Unsupported --kind: {kind}")
-    act_lit: Literal["list", "inspect", "run", "scaffold"] = action  # type: ignore[assignment]
-    kind_lit: Literal["inspector", "backend", "stub", "tool"] = kind  # type: ignore[assignment]
+    """Manage, diagnose, enable/disable, or invoke Microkernel plugins (Python & zero-code YAML rules)."""
+    valid_actions = ("list", "doctor", "enable", "disable", "inspect", "run", "scaffold")
+    valid_kinds = ("inspector", "backend", "stub", "tool", "deobf_pass", "exporter", "hook", "rule_yaml")
+    if action not in valid_actions:
+        raise typer.BadParameter(f"Unsupported action: {action} (expected {' | '.join(valid_actions)})")
+    if kind not in valid_kinds:
+        raise typer.BadParameter(f"Unsupported --kind: {kind} (expected {' | '.join(valid_kinds)})")
+    act_lit: Literal["list", "inspect", "run", "scaffold", "enable", "disable", "doctor"] = action  # type: ignore[assignment]
     eng = _engine()
     try:
-        res = eng.plugin_manage(act_lit, plugin=plugin, sample=sample, kind=kind_lit)
+        res = eng.plugin_manage(act_lit, plugin=plugin, sample=sample, kind=kind)  # type: ignore[arg-type]
         if action == "scaffold" and output is not None:
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_text(str(res["template"]), encoding="utf-8")

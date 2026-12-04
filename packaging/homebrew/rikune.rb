@@ -1,7 +1,7 @@
 class Rikune < Formula
   desc "Universal cross-platform reverse-engineering & binary analysis engine (CLI + MCP)"
   homepage "https://github.com/Last-emo-boy/rikune"
-  version "2.7.0"
+  version "2.8.0"
   license "MIT"
 
   on_macos do

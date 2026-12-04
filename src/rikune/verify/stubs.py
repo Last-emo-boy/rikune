@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 import struct
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -165,7 +165,39 @@ _ARM64_ARG_REGS = (
     UC_ARM64_REG_X7,
 )
 
+@dataclass(slots=True)
+class StubContext:
+    """Architecture-independent context passed to custom Unicorn API stub callbacks."""
+
+    uc: Any
+    arch: str
+    symbol: str
+    stub_engine: StubEngine
+
+    def read_arg(self, index: int) -> int:
+        return self.stub_engine.read_arg(index)
+
+    def read_cstr(self, addr: int, max_len: int = 512) -> str:
+        return self.stub_engine.read_cstr(addr, max_len=max_len).decode(
+            "utf-8", errors="replace"
+        )
+
+    def read_bytes(self, addr: int, length: int) -> bytes:
+        if addr == 0 or length <= 0:
+            return b""
+        return bytes(self.uc.mem_read(addr, min(length, MAX_MEM_OP)))
+
+    def write_bytes(self, addr: int, data: bytes) -> None:
+        if addr == 0 or not data:
+            return
+        self.stub_engine.write_mem(addr, data)
+
+    def alloc_heap(self, size: int) -> int:
+        return self.stub_engine.alloc_heap(size)
+
+
 StubHandler = Callable[["StubEngine", Uc], int | None]
+CustomStubHandler = Callable[[StubContext], int | None]
 
 
 @dataclass(slots=True)
@@ -273,6 +305,7 @@ class StubEngine:
         self.heap_end = heap_end
 
         self._handlers: dict[str, StubHandler] = dict(_BUILTIN_STUBS)
+        self._custom_stubs: dict[str, CustomStubHandler] = {}
         self._slots_by_name: dict[str, StubSlot] = {}
         self._slots_by_addr: dict[int, StubSlot] = {}
         self._next_slot_index = 0
@@ -519,21 +552,63 @@ class StubEngine:
             "stdin": stdin_var,
         }
 
+    @property
+    def call_log(self) -> list[dict[str, Any]]:
+        """Alias for ``self.calls`` exposing recorded stub invocations."""
+        return self.calls
+
     def register_stub(self, name: str, handler: StubHandler) -> None:
         """Register or override a Python stub handler by canonical symbol name."""
         canonical = normalize_symbol_name(name) or name
         self._handlers[canonical] = handler
 
+    def register_custom_stub(self, symbol: str, handler: CustomStubHandler) -> None:
+        """Register or override a custom API stub receiving a ``StubContext``."""
+        canonical = normalize_symbol_name(symbol) or symbol.strip()
+        if not canonical:
+            raise ValueError("Custom stub symbol name must be non-empty")
+        if not callable(handler):
+            raise TypeError(f"Custom stub handler for '{symbol}' must be callable")
+        self._custom_stubs[canonical] = handler
+        existing = self._slots_by_name.get(canonical)
+        if existing is not None:
+            existing.implemented = True
+
+    def register_custom_stubs(self, mapping: Mapping[str, Any]) -> int:
+        """Register custom API stubs from a ``PluginRegistry.apply_stubs`` dict or flat mapping."""
+        if not isinstance(mapping, Mapping):
+            return 0
+        count = 0
+        api_stubs = mapping.get("api_stubs")
+        if isinstance(api_stubs, Mapping):
+            for sym, fn in api_stubs.items():
+                if isinstance(sym, str) and callable(fn):
+                    self.register_custom_stub(sym, fn)
+                    count += 1
+        for key, value in mapping.items():
+            if key == "api_stubs":
+                continue
+            if isinstance(key, str) and callable(value):
+                self.register_custom_stub(key, value)
+                count += 1
+        return count
+
     def allocate_stub_slot(self, raw_name: str) -> int | None:
-        """Allocate (or reuse) a 16-byte trap slot for a known stub symbol."""
+        """Allocate (or reuse) a trap slot for a known or custom-registered stub symbol."""
         canonical = normalize_symbol_name(raw_name)
+        if not canonical:
+            return None
+        has_custom = canonical in self._custom_stubs
         handler = self._handlers.get(canonical)
-        if handler is None:
+        if not has_custom and handler is None:
             return None
         existing = self._slots_by_name.get(canonical)
         if existing is not None:
+            if has_custom:
+                existing.implemented = True
             return existing.address
-        return self._commit_slot(canonical, raw_name, handler)
+        effective_handler: StubHandler = handler if handler is not None else (lambda _eng, _uc: 0)
+        return self._commit_slot(canonical, raw_name, effective_handler, implemented=True)
 
     def _ensure_hook(self) -> None:
         if self._hook_installed:
@@ -673,15 +748,21 @@ class StubEngine:
                 canonical = normalize_symbol_name(raw_name)
                 if not is_auth_stub and canonical in patched_symbols:
                     continue
+                has_custom = canonical in self._custom_stubs
                 handler = self._handlers.get(canonical)
-                if handler is None:
+                if not has_custom and handler is None:
                     continue
+                effective_handler: StubHandler = (
+                    handler if handler is not None else (lambda _eng, _uc: 0)
+                )
                 stub_addr = int(sec.virtual_address) + i * entry_size
                 try:
                     self.uc.mem_write(stub_addr, _make_ret_slot(self.arch)[:entry_size])
                 except UcError:
                     continue
-                self._slots_by_addr[stub_addr] = StubSlot(stub_addr, canonical, raw_name, handler)
+                self._slots_by_addr[stub_addr] = StubSlot(
+                    stub_addr, canonical, raw_name, effective_handler
+                )
                 self.patched_imports[raw_name] = stub_addr
                 patched_slots.add(stub_addr)
                 patched_symbols.add(canonical)
@@ -867,6 +948,31 @@ class StubEngine:
         if slot is None:
             return
         try:
+            custom_handler = self._custom_stubs.get(slot.canonical_name)
+            if custom_handler is not None:
+                ctx = StubContext(
+                    uc=emu,
+                    arch=self.arch,
+                    symbol=slot.canonical_name,
+                    stub_engine=self,
+                )
+                raw_ret = custom_handler(ctx)
+                custom_ret = 0 if raw_ret is None else int(raw_ret)
+                self.write_return(custom_ret)
+                self.total_calls += 1
+                if len(self.calls) < 512:
+                    self.calls.append(
+                        {
+                            "symbol": slot.canonical_name,
+                            "raw_symbol": slot.raw_name,
+                            "address": int(address),
+                            "return_value": custom_ret & self.reg_mask,
+                            "implemented": True,
+                            "custom_stub": True,
+                        }
+                    )
+                return
+
             ret_val = slot.handler(self, emu)
             if ret_val is not None:
                 self.write_return(ret_val)
@@ -1207,6 +1313,8 @@ __all__ = [
     "SYNTHETIC_MOD_STRIDE",
     "SYNTHETIC_NTDLL_BASE_32",
     "SYNTHETIC_NTDLL_BASE_64",
+    "CustomStubHandler",
+    "StubContext",
     "StubEngine",
     "StubHandler",
     "StubSlot",

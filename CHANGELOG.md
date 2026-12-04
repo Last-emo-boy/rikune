@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.8.0 — Complete Microkernel Closure: Live Stub/Cipher Plugins, Lifecycle Hooks, Zero-Code YAML Rules, Plugin Governance & SARIF/STIX Exporters
+
+Zero new external dependencies and zero new MCP tools (still 51 crisp primitives) — closing every Microkernel gap and unifying Rikune's extensibility:
+
+- **Live `StubPlugin` Injection into Unicorn & Crypto (`verify/stubs.py`, `verify/unicorn_emu.py`, `static/crypto_ops.py`)**:
+  - Added architecture-independent `StubContext` (`read_arg`, `read_cstr`, `read_bytes`, `write_bytes`, `alloc_heap`) and `StubEngine.register_custom_stub` / `register_custom_stubs`, automatically injected into every `RikuneEngine.emulate()` run (supporting new symbols and overriding built-in stubs).
+  - Added thread-safe custom cipher registry (`register_custom_cipher` / `unregister_custom_cipher` / `list_custom_ciphers`) so `StubPlugin`s can plug custom/modified ciphers directly into `rikune crypto` / `crypto_transform`.
+- **Full 7-Protocol Microkernel + Zero-Code YAML Rules + Governance (`core/plugins.py`, CLI `rikune plugins`, MCP `plugin_manage`)**:
+  - Added 3 lifecycle protocols alongside `InspectorPlugin`/`BackendPlugin`/`StubPlugin`/`ToolPlugin`: **`DeobfPassPlugin`** (wired live into `js_deobfuscate` & `deobf_cfg`), **`ExporterPlugin`** (wired live into `audit_report` / `rikune report`), and **`PostAnnotationHook`** (fired live on `annotate()`).
+  - Added zero-dependency pure-Python **Declarative YAML/JSON Rule Plugins** (`~/.rikune/plugins/*.yaml|*.yml|*.json`): declare magic bytes, offsets, extensions, markers, severity, and next-action hints without writing Python.
+  - Added persistent `enable` / `disable` plugin governance (`_config.json`), `rikune plugins doctor` health diagnostics, and 8-kind `scaffold` templates (7 Python kinds + `rule_yaml`).
+- **Unified Built-in Domain Plugins & SARIF 2.1.0 / STIX 2.1 Exporters (`core/builtin_plugins.py`, `static/exporters.py`, `static/heuristics.py`)**:
+  - Slimmed `heuristics.py` by 220+ lines into a unified Microkernel triage pipeline dispatching all 9 built-in domain inspectors (`managed`, `win_malware`, `macho_meta`, `app_bundle`, `ai_artifact`, `kernel_ir`, `firmware`, `protocol`, `js_deobf`) plus external Python & YAML plugins through one single source of truth.
+  - Added built-in **SARIF 2.1.0** (`rikune report --fmt sarif`, GitHub Code Scanning compatible) and deterministic **STIX 2.1** (`rikune report --fmt stix`, threat intel bundle with YARA indicators) `ExporterPlugin`s.
+
 ## 2.7.0 — Microkernel Plugin Architecture, AI Model Security Auditor, eBPF/BTF/LLVM/CUDA Inspector & RISC-V/Win32/ObjC Native Emulation
 
 Zero new external dependencies — pure Python + existing cross-platform wheels, evolving Rikune into a **Microkernel + Lightweight Plugin Engine** (**51 real executable MCP/CLI primitives**):

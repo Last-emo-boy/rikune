@@ -1532,6 +1532,7 @@ def emulate_function(
     pre_calls: list[dict[str, Any]] | None = None,
     hook_returns: dict[int, int] | None = None,
     hook_skips: dict[int, int] | None = None,
+    custom_stubs: dict[str, Any] | None = None,
 ) -> EmulationResult:
     """Micro-emulate a function inside an isolated Unicorn CPU context mapped from the real binary."""
     arch = arch_override or metadata.arch
@@ -1618,6 +1619,8 @@ def emulate_function(
             )
         if arch_l in ("arm64", "aarch64"):
             objc_stub = _attach_objc_msgsend_stub(uc, mapped, stub_engine)
+        if custom_stubs:
+            stub_engine.register_custom_stubs(custom_stubs)
         if want_peb and _is_x86_family(arch):
             stub_engine.setup_peb(
                 image_base=img_base,
@@ -2012,6 +2015,7 @@ def emulate_bytes(
     stop_on_smc: bool = False,
     hook_returns: dict[int, int] | None = None,
     hook_skips: dict[int, int] | None = None,
+    custom_stubs: dict[str, Any] | None = None,
 ) -> EmulationResult:
     """Micro-emulate standalone raw machine code (shellcode or extracted function bytes)."""
     arch_l = arch.lower()
@@ -2079,6 +2083,8 @@ def emulate_bytes(
             )
         if arch_l in ("arm64", "aarch64"):
             objc_stub = _attach_objc_msgsend_stub(uc, mapped, stub_engine)
+        if custom_stubs:
+            stub_engine.register_custom_stubs(custom_stubs)
         if setup_peb and _is_x86_family(arch):
             stub_engine.setup_peb(
                 image_base=base_address,

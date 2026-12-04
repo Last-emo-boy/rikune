@@ -1176,11 +1176,11 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
     @server.tool(name="audit_report", annotations=READ_ONLY)
     def audit_report_tool(
         sample: str,
-        fmt: Literal["markdown", "html"] = "markdown",
+        fmt: str = "markdown",
         include_yara: bool = True,
         rule_name: str | None = None,
     ) -> dict[str, Any]:
-        """Generate an evidence-backed Markdown or XSS-safe HTML audit report and yara-x-validated defensive YARA rule."""
+        """Generate an evidence-backed audit report (markdown, html, sarif, stix, or any registered ExporterPlugin format) and yara-x-validated defensive YARA rule."""
         resolved = eng.workspace.resolve(sample)
         res = eng.audit_report(
             resolved.sha256,
@@ -1232,13 +1232,15 @@ def create_mcp_server(engine: RikuneEngine | None = None) -> MCPServer:
 
     @server.tool(name="plugin_manage", annotations=READ_ONLY)
     def plugin_manage_tool(
-        action: Literal["list", "inspect", "run", "scaffold"] = "list",
+        action: Literal["list", "doctor", "enable", "disable", "inspect", "run", "scaffold"] = "list",
         plugin: str | None = None,
         sample: str | None = None,
-        kind: Literal["inspector", "backend", "stub", "tool"] = "inspector",
+        kind: Literal[
+            "inspector", "backend", "stub", "tool", "deobf_pass", "exporter", "hook", "rule_yaml"
+        ] = "inspector",
         params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """List, inspect, execute, or scaffold Rikune Microkernel plugins (built-in inspectors, entry_points, and ~/.rikune/plugins/*.py)."""
+        """List, diagnose (doctor), enable/disable, inspect, execute, or scaffold Rikune Microkernel plugins (Python & zero-code YAML rules)."""
         res = eng.plugin_manage(
             action,
             plugin=plugin,

@@ -45,7 +45,7 @@ class GeneratedYaraRule(BaseModel):
 
 
 class AuditReportResult(BaseModel):
-    format: Literal["markdown", "html"]
+    format: str
     sample_sha256: str
     filename: str
     content: str

@@ -15,11 +15,48 @@ crackmes, and crypto RE benchmarks:
 from __future__ import annotations
 
 import struct
+import threading
+from collections.abc import Callable
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from rikune.static.crypto_scan import AES_INV_SBOX, AES_RCON, AES_SBOX, SM4_SBOX
+
+CustomCipherFn = Callable[[Literal["encrypt", "decrypt"], bytes, bytes, bytes | None], bytes]
+
+_CUSTOM_CIPHERS: dict[str, CustomCipherFn] = {}
+_CUSTOM_CIPHERS_LOCK = threading.RLock()
+
+
+def _normalize_cipher_name(name: str) -> str:
+    return name.strip().lower().replace("_", "-")
+
+
+def register_custom_cipher(name: str, fn: CustomCipherFn) -> None:
+    """Register a custom cipher plugin callback under a normalized lowercase algorithm name."""
+    norm = _normalize_cipher_name(name)
+    if not norm:
+        raise ValueError("Custom cipher name must be non-empty")
+    if not callable(fn):
+        raise TypeError(f"Custom cipher handler for '{name}' must be callable")
+    with _CUSTOM_CIPHERS_LOCK:
+        _CUSTOM_CIPHERS[norm] = fn
+
+
+def unregister_custom_cipher(name: str) -> bool:
+    """Remove a previously registered custom cipher by name; returns True if it existed."""
+    norm = _normalize_cipher_name(name)
+    if not norm:
+        return False
+    with _CUSTOM_CIPHERS_LOCK:
+        return _CUSTOM_CIPHERS.pop(norm, None) is not None
+
+
+def list_custom_ciphers() -> list[str]:
+    """Return sorted names of all currently registered custom cipher plugins."""
+    with _CUSTOM_CIPHERS_LOCK:
+        return sorted(_CUSTOM_CIPHERS)
 
 CryptoAlgorithm = Literal[
     "aes-ecb",
@@ -45,6 +82,11 @@ class CryptoTransformResult(BaseModel):
     output_size: int
     output_hex: str
     output_ascii: str | None = None
+    notes: list[str] = Field(default_factory=list)
+
+    @property
+    def output_length(self) -> int:
+        return self.output_size
 
 
 def _xor_bytes(a: bytes, b: bytes) -> bytes:
@@ -487,6 +529,24 @@ def crypto_transform(
             data, iv, 8, lambda b: _rc5_block(b, s_tbl, decrypt=is_dec, rounds=r_cnt, endian=end), decrypt=is_dec
         )
     else:
+        with _CUSTOM_CIPHERS_LOCK:
+            custom_fn = _CUSTOM_CIPHERS.get(alg)
+        if custom_fn is not None:
+            raw_out = custom_fn(operation, data, key, iv)
+            if not isinstance(raw_out, (bytes, bytearray)):
+                raise TypeError(
+                    f"Custom cipher '{alg}' must return bytes, got {type(raw_out).__name__}"
+                )
+            out_bytes = bytes(raw_out)
+            return CryptoTransformResult(
+                algorithm=alg,
+                operation=operation,
+                input_size=len(data),
+                output_size=len(out_bytes),
+                output_hex=out_bytes.hex(),
+                output_ascii=_printable_preview(out_bytes),
+                notes=["Executed via custom cipher plugin"],
+            )
         raise ValueError(
             f"Unsupported algorithm '{algorithm}'. Supported: aes-ecb, aes-cbc, aes-ctr, "
             "sm4-ecb, sm4-cbc, chacha20, rc4, xtea-ecb, xtea-cbc, tea-ecb, rc5-ecb, rc5-cbc, xor"

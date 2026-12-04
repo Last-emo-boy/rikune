@@ -14,6 +14,7 @@ from rikune.backends.fast_native import FastNativeBackend
 from rikune.backends.ghidra import GhidraBackend
 from rikune.backends.rizin import RizinBackend, parse_address
 from rikune.config import RikuneConfig
+from rikune.core.builtin_plugins import register_builtin_plugins
 from rikune.core.guard import ResponseGuard
 from rikune.core.jobs import JobRunner
 from rikune.core.models import (
@@ -37,7 +38,7 @@ from rikune.core.models import (
 )
 from rikune.core.plugins import (
     PluginRegistry,
-    PluginTriageOutput,
+    ScaffoldKind,
     scaffold_plugin_template,
 )
 from rikune.core.store import SQLiteStore
@@ -57,10 +58,14 @@ from rikune.graph.project_link import ProjectLinkReport, link_project_samples
 from rikune.graph.slicer import rank_functions, slice_call_graph
 from rikune.graph.taint_audit import StaticTaintAuditReport, audit_static_taint
 from rikune.graph.type_recovery import TypeRecoveryReport, recover_struct_types
-from rikune.static.ai_artifact import AiArtifactReport, detect_ai_artifact, inspect_ai_artifact
-from rikune.static.app_bundle import AppBundleReport, detect_app_bundle, inspect_app_bundle
+from rikune.static.ai_artifact import AiArtifactReport, inspect_ai_artifact
+from rikune.static.app_bundle import AppBundleReport, inspect_app_bundle
 from rikune.static.axml import parse_apk_manifest, parse_axml_bytes
-from rikune.static.crypto_ops import CryptoTransformResult, crypto_transform
+from rikune.static.crypto_ops import (
+    CryptoTransformResult,
+    crypto_transform,
+    register_custom_cipher,
+)
 from rikune.static.dex_disasm import (
     disassemble_dex_method,
     extract_apk_entry,
@@ -72,7 +77,7 @@ from rikune.static.dotnet_il import disassemble_dotnet_method, list_dotnet_metho
 from rikune.static.formats import extract_pe64_pdata, parse_binary_metadata
 from rikune.static.heuristics import build_static_triage
 from rikune.static.js_deobf import JsDeobfResult, deobfuscate_js_file
-from rikune.static.kernel_ir import KernelIrReport, detect_kernel_ir, inspect_kernel_ir
+from rikune.static.kernel_ir import KernelIrReport, inspect_kernel_ir
 from rikune.static.lang_symbols import (
     LanguageMetadata,
     enrich_functions_with_lang_symbols,
@@ -262,112 +267,25 @@ class RikuneEngine:
         self.backends.register(FastNativeBackend())
 
         self.plugins = PluginRegistry(plugin_dir=self.config.home / "plugins")
-        self._register_builtin_plugins()
+        register_builtin_plugins(self.plugins)
         self.plugins.discover_external()
         self.plugins.apply_backends(self.backends, self.config)
+        self._stub_registry: dict[str, Any] = {}
+        self._refresh_stub_plugins()
 
         self._metadata_cache: dict[str, BinaryMetadata] = {}
         self._lang_cache: dict[str, LanguageMetadata] = {}
 
-    def _register_builtin_plugins(self) -> None:
-        """Statically register core domain inspectors (PyInstaller-safe, zero reflection overhead)."""
-        from collections.abc import Callable
-
-        class _BuiltinInspector:
-            def __init__(
-                self,
-                name: str,
-                description: str,
-                priority: int,
-                checker: Callable[[Path, BinaryMetadata], bool],
-                runner: Callable[[Path, BinaryMetadata | None, dict[str, Any]], dict[str, Any]],
-            ) -> None:
-                self.name = name
-                self.version = "2.7.0"
-                self.description = description
-                self.priority = priority
-                self._checker = checker
-                self._runner = runner
-
-            def can_handle(self, path: Path, metadata: BinaryMetadata) -> bool:
-                return self._checker(path, metadata)
-
-            def triage(self, path: Path, metadata: BinaryMetadata) -> PluginTriageOutput | None:
-                return None
-
-            def inspect(
-                self, path: Path, metadata: BinaryMetadata | None = None, **options: Any
-            ) -> dict[str, Any]:
-                return self._runner(path, metadata, options)
-
-        builtins = [
-            _BuiltinInspector(
-                "win_malware",
-                "Windows PE API hashing, evasion stubs, overlay & .rsrc inspector",
-                10,
-                lambda _p, m: m.file_format == "pe",
-                lambda p, m, o: inspect_win_malware(p, metadata=m).model_dump(),
-            ),
-            _BuiltinInspector(
-                "macho_meta",
-                "macOS/iOS Mach-O Objective-C 2.0, Swift 5+ & Code-Signature Entitlements",
-                15,
-                lambda _p, m: m.file_format == "macho",
-                lambda p, _m, o: inspect_macho_metadata(
-                    p,
-                    arch=o.get("arch"),
-                    max_classes=int(o.get("max_classes", 200)),
-                    max_cfstrings=int(o.get("max_cfstrings", 200)),
-                ).model_dump(),
-            ),
-            _BuiltinInspector(
-                "app_bundle",
-                "PyInstaller, Electron ASAR, Hermes .hbc, Flutter Dart AOT & .pyc inspector",
-                20,
-                lambda p, _m: detect_app_bundle(p) is not None,
-                lambda p, _m, o: inspect_app_bundle(p, query=o.get("query")).model_dump(),
-            ),
-            _BuiltinInspector(
-                "ai_artifact",
-                "Read-only PyTorch/Pickle security auditor, Safetensors, GGUF & ONNX inspector",
-                25,
-                lambda p, _m: detect_ai_artifact(p) is not None,
-                lambda p, _m, o: inspect_ai_artifact(
-                    p, max_tensors=int(o.get("max_tensors", 30))
-                ).model_dump(),
-            ),
-            _BuiltinInspector(
-                "kernel_ir",
-                "Linux eBPF/BTF disassembler, LLVM Bitcode & CUDA Fatbin/PTX inspector",
-                30,
-                lambda p, _m: detect_kernel_ir(p) is not None,
-                lambda p, _m, o: inspect_kernel_ir(
-                    p,
-                    max_insns=int(o.get("max_insns", 128)),
-                    max_btf_types=int(o.get("max_btf_types", 100)),
-                ).model_dump(),
-            ),
-            _BuiltinInspector(
-                "protocol",
-                "Schema-less Protobuf, TLV framing & PCAP/PCAPNG wire protocol inspector",
-                40,
-                lambda _p, m: m.file_format == "raw",
-                lambda p, _m, o: inspect_protocol_file(
-                    p, mode=o.get("mode", "auto"), max_items=int(o.get("max_items", 100))
-                ).model_dump(),
-            ),
-            _BuiltinInspector(
-                "js_deobf",
-                "Zero-Node safe JavaScript deobfuscator & business signal extractor",
-                45,
-                lambda p, _m: p.suffix.lower() in (".js", ".mjs", ".cjs"),
-                lambda p, _m, o: deobfuscate_js_file(
-                    p, beautify=bool(o.get("beautify", True))
-                ).model_dump(),
-            ),
-        ]
-        for b in builtins:
-            self.plugins.register_inspector(b, source="builtin")
+    def _refresh_stub_plugins(self) -> None:
+        """Collect enabled StubPlugin Unicorn stubs and custom crypto ciphers."""
+        reg: dict[str, Any] = {"api_stubs": {}, "ciphers": {}}
+        self.plugins.apply_stubs(reg)
+        self._stub_registry = reg
+        ciphers = reg.get("ciphers")
+        if isinstance(ciphers, dict):
+            for cname, cfn in ciphers.items():
+                if isinstance(cname, str) and callable(cfn):
+                    register_custom_cipher(cname, cfn)
 
     def close(self) -> None:
         self.jobs.shutdown(wait=False)
@@ -1161,6 +1079,16 @@ class RikuneEngine:
         sample = self.workspace.resolve(sample_id_or_path)
         path = self.workspace.sample_path(sample)
         res = deobfuscate_js_file(path, beautify=beautify, max_output_chars=max_output_chars)
+        plugin_code, applied_passes = self.plugins.run_deobf_passes(
+            "js", res.deobfuscated_code, context={"sample_sha256": sample.sha256, "path": str(path)}
+        )
+        if applied_passes and isinstance(plugin_code, str):
+            res = res.model_copy(
+                update={
+                    "deobfuscated_code": plugin_code[:max_output_chars],
+                    "transforms_applied": [*res.transforms_applied, *[f"plugin:{p}" for p in applied_passes]],
+                }
+            )
         if derive and res.deobfuscated_code:
             out_name = filename or f"{Path(sample.filename).stem}.deobf.js"
             child = self.derive_sample(
@@ -1452,7 +1380,21 @@ class RikuneEngine:
             cfg_res = self.backends.get("fast").cfg(path, sample.sha256, resolved)
         anns = self.store.list_annotations(sample.sha256)
         known = be.list_functions(path, sample.sha256)
-        return deobfuscate_cfg(cfg_res, annotations=anns, known_functions=known)
+        cfg_res, _ = self.plugins.run_deobf_passes(
+            "cfg", cfg_res, context={"sample_sha256": sample.sha256, "target": target}
+        )
+        res = deobfuscate_cfg(cfg_res, annotations=anns, known_functions=known)
+        new_pseudo, mba_passes = self.plugins.run_deobf_passes(
+            "mba", res.lifted_pseudocode, context={"sample_sha256": sample.sha256, "target": target}
+        )
+        if mba_passes and isinstance(new_pseudo, str):
+            res = res.model_copy(
+                update={
+                    "lifted_pseudocode": new_pseudo,
+                    "summary": [*res.summary, f"Applied plugin MBA pass(es): {', '.join(mba_passes)}"],
+                }
+            )
+        return res
 
     def recover_types(
         self,
@@ -1678,11 +1620,11 @@ class RikuneEngine:
         self,
         sample_id_or_path: str,
         *,
-        fmt: Literal["markdown", "html"] = "markdown",
+        fmt: str = "markdown",
         include_yara: bool = True,
         rule_name: str | None = None,
     ) -> AuditReportResult:
-        """Build an evidence-backed Markdown/HTML audit report and optional yara-x-validated defensive YARA rule."""
+        """Build an evidence-backed Markdown/HTML/SARIF/STIX (or custom ExporterPlugin) audit report and optional validated YARA rule."""
         sample = self.workspace.resolve(sample_id_or_path)
         path = self.workspace.sample_path(sample)
         triage = self.static_triage(sample.sha256)
@@ -1696,12 +1638,38 @@ class RikuneEngine:
                 annotations=anns,
                 rule_name=rule_name,
             )
-        return build_audit_report(
+        fmt_norm = fmt.strip().lower()
+        if fmt_norm in ("markdown", "html"):
+            fmt_lit: Literal["markdown", "html"] = "html" if fmt_norm == "html" else "markdown"
+            return build_audit_report(
+                triage,
+                annotations=anns,
+                lineage=lineage,
+                yara_rule=yara_rule,
+                fmt=fmt_lit,
+            )
+        exporter = self.plugins.get_exporter(fmt_norm)
+        if exporter is None:
+            avail = ["markdown", "html", *self.plugins.list_exporter_formats()]
+            raise ValueError(f"Unsupported report format {fmt!r}. Available: {', '.join(avail)}")
+        exported = exporter.export(
             triage,
-            annotations=anns,
-            lineage=lineage,
+            anns,
+            lineage,
+            yara_source=yara_rule.yara_source if yara_rule else None,
+        )
+        return AuditReportResult(
+            format=exporter.format_name,
+            sample_sha256=triage.sample.sha256,
+            filename=triage.sample.filename,
+            content=exported,
             yara_rule=yara_rule,
-            fmt=fmt,
+            summary={
+                "exporter": exporter.name,
+                "extension": exporter.extension,
+                "finding_count": len(triage.findings),
+                "annotation_count": len(anns),
+            },
         )
 
     def ai_inspect(
@@ -1729,16 +1697,30 @@ class RikuneEngine:
 
     def plugin_manage(
         self,
-        action: Literal["list", "inspect", "run", "scaffold"],
+        action: Literal["list", "inspect", "run", "scaffold", "enable", "disable", "doctor"],
         *,
         plugin: str | None = None,
         sample: str | None = None,
-        kind: Literal["inspector", "backend", "stub", "tool"] = "inspector",
+        kind: ScaffoldKind = "inspector",
         params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Manage or invoke Microkernel plugins (built-in inspectors, entry_points, and ~/.rikune/plugins/*.py)."""
+        """Manage, diagnose, enable/disable, or invoke Microkernel plugins (Python & zero-code YAML rules)."""
         if action == "list":
             return self.plugins.status().model_dump()
+        if action == "doctor":
+            return self.plugins.doctor().model_dump()
+        if action == "enable":
+            if not plugin:
+                raise ValueError("'plugin' is required for action='enable'.")
+            changed = self.plugins.enable_plugin(plugin)
+            self._refresh_stub_plugins()
+            return {"plugin": plugin, "enabled": True, "changed": changed}
+        if action == "disable":
+            if not plugin:
+                raise ValueError("'plugin' is required for action='disable'.")
+            changed = self.plugins.disable_plugin(plugin)
+            self._refresh_stub_plugins()
+            return {"plugin": plugin, "enabled": False, "changed": changed}
         if action == "scaffold":
             pname = plugin or "custom_inspector"
             return {
@@ -1784,7 +1766,9 @@ class RikuneEngine:
             verified=verified,
             source=source,
         )
-        return self.store.add_annotation(record)
+        saved = self.store.add_annotation(record)
+        self.plugins.fire_post_annotation(sample.sha256, saved)
+        return saved
 
     def list_annotations(
         self,
@@ -1909,6 +1893,7 @@ class RikuneEngine:
             smc_cross_section=smc_cross_section,
             dump_dirty_sections=bool(derive_dirty_image_filename),
             set_oep=set_oep,
+            custom_stubs=self._stub_registry or None,
         )
 
         if record_decoded_as_annotation and result.ok:

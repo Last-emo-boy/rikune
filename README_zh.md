@@ -192,8 +192,10 @@ rikune solve-z3 -v x -b 32 -a "(= (bvxor x #x5a5a5a5a) #x13371337)" --json
 rikune managed ./app.apk --action manifest --json
 rikune js-deobf ./bundle.min.js --derive --json
 rikune protocol ./capture.pcapng --mode auto --json
-rikune report ./target.bin --fmt html -o audit_report.html
-rikune export ./target.exe --format ida -o apply_symbols.py   # ida | ghidra | rizin | markdown | json
+rikune report ./target.bin --fmt html -o audit_report.html     # markdown | html | sarif | stix | <exporter_plugin>
+rikune plugins doctor --json                                    # list | doctor | enable | disable | inspect | run | scaffold
+rikune plugins scaffold -k rule_yaml -p my_proto -o ~/.rikune/plugins/my_proto.yaml
+rikune export ./target.exe --format ida -o apply_symbols.py     # ida | ghidra | rizin | markdown | json
 ```
 
 ---
