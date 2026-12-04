@@ -57,7 +57,7 @@ Changelog = "https://github.com/Last-emo-boy/rikune/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 symbolic = [
-  "angr>=9.2.120",
+  "angr>=9.2.213",
   "z3-solver>=4.13.0",
 ]
 dev = [
